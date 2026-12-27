@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UTEU-Bullet Editor</title>
+<link rel="icon" type="image/png" href="assets/red-soul.png">
+<link rel="preload" href="assets/fzxs.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="pixel.css">
+</head>
+<body>
+<!-- Lucide 0.468.0
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+  <symbol id="ui-plus" viewBox="0 0 24 24"><path d="M5 12h14" />
+  <path d="M12 5v14" /></symbol>
+  <symbol id="ui-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></symbol>
+  <symbol id="ui-file-output" viewBox="0 0 24 24"><path d="M14 2v4a2 2 0 0 0 2 2h4" />
+  <path d="M4 7V4a2 2 0 0 1 2-2 2 2 0 0 0-2 2" />
+  <path d="M4.063 20.999a2 2 0 0 0 2 1L18 22a2 2 0 0 0 2-2V7l-5-5H6" />
+  <path d="m5 11-3 3" />
+  <path d="m5 17-3-3h10" /></symbol>
+  <symbol id="ui-code-xml" viewBox="0 0 24 24"><path d="m18 16 4-4-4-4" />
+  <path d="m6 8-4 4 4 4" />
+  <path d="m14.5 4-5 16" /></symbol>
+  <symbol id="ui-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
+  <path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" />
+  <path d="M7 3v4a1 1 0 0 0 1 1h7" /></symbol>
+  <symbol id="ui-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></symbol>
+  <symbol id="ui-camera" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+  <circle cx="12" cy="13" r="3" /></symbol>
+  <symbol id="ui-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+  <path d="M3 3v5h5" />
+  <path d="M12 7v5l4 2" /></symbol>
+  <symbol id="ui-trash-2" viewBox="0 0 24 24"><path d="M3 6h18" />
+  <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+  <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+  <line x1="10" x2="10" y1="11" y2="17" />
+  <line x1="14" x2="14" y1="11" y2="17" /></symbol>
+  <symbol id="ui-eraser" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+  <path d="M22 21H7" />
+  <path d="m5 11 9 9" /></symbol>
+  <symbol id="ui-folder-plus" viewBox="0 0 24 24"><path d="M12 10v6" />
+  <path d="M9 13h6" />
+  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+  <symbol id="ui-import" viewBox="0 0 24 24"><path d="M12 3v12" />
+  <path d="m8 11 4 4 4-4" />
+  <path d="M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-4" /></symbol>
+  <symbol id="ui-square-arrow-out-up-right" viewBox="0 0 24 24"><path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6" />
+  <path d="m21 3-9 9" />
+  <path d="M15 3h6v6" /></symbol>
+  <symbol id="ui-settings-2" viewBox="0 0 24 24"><path d="M20 7h-9" />
+  <path d="M14 17H5" />
+  <circle cx="17" cy="17" r="3" />
+  <circle cx="7" cy="7" r="3" /></symbol>
+  <symbol id="ui-clapperboard" viewBox="0 0 24 24"><path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z" />
+  <path d="m6.2 5.3 3.1 3.9" />
+  <path d="m12.4 3.4 3.1 4" />
+  <path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></symbol>
+  <symbol id="ui-blocks" viewBox="0 0 24 24"><rect width="7" height="7" x="14" y="3" rx="1" />
+  <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" /></symbol>
+  <symbol id="ui-skip-back" viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20" />
+  <line x1="5" x2="5" y1="19" y2="5" /></symbol>
+  <symbol id="ui-bookmark-plus" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+  <line x1="12" x2="12" y1="7" y2="13" />
+  <line x1="15" x2="9" y1="10" y2="10" /></symbol>
+  <symbol id="ui-audio-lines" viewBox="0 0 24 24"><path d="M2 10v3" />
+  <path d="M6 6v11" />
+  <path d="M10 3v18" />
+  <path d="M14 8v7" />
+  <path d="M18 5v13" />
+  <path d="M22 10v3" /></symbol>
+  <symbol id="ui-hand" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
+  <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
+  <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" />
+  <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></symbol>
+  <symbol id="ui-square-pen" viewBox="0 0 24 24"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+  <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" /></symbol>
+  <symbol id="ui-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6" /></symbol>
+  <symbol id="ui-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+  <symbol id="ui-clipboard" viewBox="0 0 24 24"><rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /></symbol>
+  <symbol id="ui-undo-2" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5" />
+  <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" /></symbol>
+  <symbol id="ui-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2" />
+  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+  <path d="M7 21H5a2 2 0 0 1-2-2v-2" /></symbol>
+  <symbol id="ui-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+  <symbol id="ui-sliders-horizontal" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4" />
+  <line x1="10" x2="3" y1="4" y2="4" />
+  <line x1="21" x2="12" y1="12" y2="12" />
+  <line x1="8" x2="3" y1="12" y2="12" />
+  <line x1="21" x2="16" y1="20" y2="20" />
+  <line x1="12" x2="3" y1="20" y2="20" />
+  <line x1="14" x2="14" y1="2" y2="6" />
+  <line x1="8" x2="8" y1="10" y2="14" />
+  <line x1="16" x2="16" y1="18" y2="22" /></symbol>
+  <symbol id="ui-folder-tree" viewBox="0 0 24 24"><path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+  <path d="M3 5a2 2 0 0 0 2 2h3" />
+  <path d="M3 3v13a2 2 0 0 0 2 2h3" /></symbol>
+  <symbol id="ui-heart" viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" /></symbol>
+  <symbol id="ui-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+  <circle cx="12" cy="12" r="3" /></symbol>
+  <symbol id="ui-eye-off" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+  <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+  <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+  <path d="m2 2 20 20" /></symbol>
+  <symbol id="ui-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3" /></symbol>
+  <symbol id="ui-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1" />
+  <rect x="6" y="4" width="4" height="16" rx="1" /></symbol>
+  <symbol id="ui-grip-vertical" viewBox="0 0 24 24"><circle cx="9" cy="12" r="1" />
+  <circle cx="9" cy="5" r="1" />
+  <circle cx="9" cy="19" r="1" />
+  <circle cx="15" cy="12" r="1" />
+  <circle cx="15" cy="5" r="1" />
+  <circle cx="15" cy="19" r="1" /></symbol>
+  <symbol id="ui-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" /></symbol>
+  <symbol id="ui-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+  <path d="m15 5 4 4" /></symbol>
+  <symbol id="ui-x" viewBox="0 0 24 24"><path d="M18 6 6 18" />
+  <path d="m6 6 12 12" /></symbol>
+</svg>
+<div id="app">
+  <aside id="preset-panel" aria-labelledby="preset-title">
+      <div class="tween-heading">
+        <h2 id="preset-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-blocks"/></svg>预设</h2>
+        <button id="preset-add" type="button" class="primary"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"/></svg><span>新建预设</span></button>
+        <button id="preset-place" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-square-arrow-out-up-right"/></svg><span>放入场景</span></button>
+        <button id="preset-save" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-save"/></svg><span>保存预设</span></button>
+        <button id="preset-open" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg><span>载入预设</span></button>
+        <button id="preset-manage" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg><span>管理预设</span></button>
+        <button id="preset-delete" type="button" class="danger"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash-2"/></svg><span>删除预设</span></button>
+        <input id="preset-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <div class="preset-fields"><label>预设名称<input id="preset-name" type="text" maxlength="60"></label>
+      <label>所属分组<input id="preset-group" type="text" maxlength="40" placeholder="未分组"></label></div>
+      <div id="preset-list"></div>
+      <div id="preset-context-menu" hidden>
+        <button id="preset-context-edit" type="button">编辑预设</button>
+      </div>
+      <p id="preset-message" class="hint" role="status"></p>
+  </aside>
+  <aside id="object-panel" aria-label="场景对象">
+    <h2><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg>对象 <span id="bone-count"></span></h2>
+    <button id="scene-arena" type="button" aria-pressed="false"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>战斗框</span></button>
+    <div style="display:flex;gap:5px;margin-bottom:5px">
+      <button id="scene-soul" type="button" style="flex:1;text-align:left"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-heart"/></svg><span>灵魂</span></button>
+      <button id="scene-soul-vis" type="button" aria-label="显示灵魂" aria-pressed="true" title="显示或隐藏灵魂及其音效"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg></button>
+    </div>
+    <ol id="bone-list"></ol>
+  </aside>
+  <aside id="panel">
+    <h2 class="panel-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-sliders-horizontal"/></svg>参数栏</h2>
+    <nav class="inspector-tabs" aria-label="编辑面板">
+      <button type="button" data-inspector="properties" aria-controls="inspect-properties" aria-pressed="true">属性</button>
+      <button type="button" data-inspector="tweens" aria-controls="inspect-tweens" aria-pressed="false">缓动</button>
+      <button type="button" data-inspector="mods" aria-controls="inspect-mods" aria-pressed="false">调制</button>
+      <button type="button" id="loop-tab" data-inspector="loop" aria-controls="inspect-loop" aria-pressed="false" disabled>For 效果</button>
+    </nav>
+
+    <div class="inspector-body">
+
+    <section id="inspect-arena" hidden aria-label="战斗框">
+      <div class="grid3">
+        <label>x<input id="a-x" type="number" step="any"></label>
+        <label>y<input id="a-y" type="number" step="any"></label>
+        <label>角度<input id="a-angle" type="number" step="any"></label>
+        <label>up<input id="a-up" type="number" min="10" step="any"></label>
+        <label>down<input id="a-down" type="number" min="10" step="any"></label>
+        <span></span>
+        <label>left<input id="a-left" type="number" min="10" step="any"></label>
+        <label>right<input id="a-right" type="number" min="10" step="any"></label>
+        <span></span>
+      </div>
+      <div class="hint" id="a-rect"></div>
+      <div class="row-btns">
+        <button id="a-tw" title="选中框并编辑它的缓动">编辑框缓动</button>
+        <button id="a-reset">恢复默认</button>
+      </div>
+    </section>
+
+    <section id="inspect-properties" aria-label="骨头属性">
+      <div class="no-selection">
+        <img src="assets/red-soul.png" alt="">
+        <strong>请选择一个对象</strong>
+        <span>在画布或时间轴中选择对象<br>即可编辑参数</span>
+        <div class="tips"><div>放置资源 <kbd>左 Alt</kbd></div><div>播放 / 暂停 <kbd>Space</kbd></div><div>逐帧预览 <kbd>← →</kbd></div></div>
+      </div>
+      <fieldset id="props" disabled>
+        <legend id="props-title">未选中</legend>
+        <label id="parent-binding-panel" hidden>父物体<select id="parent-binding"></select></label>
+        <div class="property-group">
+          <h3>位置与形状</h3>
+          <div class="grid3">
+            <label>X<input id="i-x" type="number" step="any"></label>
+            <label>Y<input id="i-y" type="number" step="any"></label>
+            <label>角度<input id="i-angle" type="number" step="any"></label>
+            <label>长度<input id="i-length" type="number" min="0" step="any"></label>
+          </div>
+          <div class="checks" id="pair-options" hidden>
+            <label><input type="checkbox" id="pair-gap-locked" checked> 间隙锁定</label>
+          </div>
+          <div class="grid3" id="bone-extra"></div>
+        </div>
+        <div class="property-group">
+          <h3>生成</h3>
+          <div class="grid2">
+            <label>生成帧<input id="i-time" type="number" min="0" step="1"></label>
+            <label>持续帧数<input id="i-duration" type="number" step="1"></label>
+          </div>
+          <div id="emitter-fields" hidden>
+            <div class="grid3">
+              <label>周期 a（帧）<input id="emitter-interval" type="number" min="1" step="1"></label>
+              <label>余数 b<input id="emitter-phase" type="number" min="0" step="1"></label>
+              <label>发射次数<input id="emitter-count" type="number" min="1" max="5000" step="1"></label>
+            </div>
+            <div class="hint">t % a == b，t 从发射器生成帧算起。</div>
+            <div id="emitter-target-drop">
+              <span>发射对象</span>
+              <button id="emitter-target-button" type="button" aria-expanded="false" aria-controls="emitter-target-grid"></button>
+              <div id="emitter-target-grid" role="group" aria-label="发射对象" hidden></div>
+              <select id="emitter-target" hidden aria-label="发射对象值"></select>
+            </div>
+            <div id="emitter-status" class="hint" role="status"></div>
+            <button id="edit-emissions" type="button">编辑发射对象</button>
+          </div>
+        </div>
+        <div class="property-group">
+          <h3>移动</h3>
+          <div class="grid2">
+            <label>自旋<input id="i-rotate" type="number" step="0.1"></label>
+            <label>水平速度<input id="i-hspeed" type="number" step="0.5"></label>
+            <label>垂直速度<input id="i-vspeed" type="number" step="0.5"></label>
+          </div>
+        </div>
+        <div class="property-group collision-properties">
+          <h3>碰撞与显示</h3>
+          <label>伤害类型<select id="i-type">
+            <option value="0">0 白（伤害）</option>
+            <option value="1">1 蓝（移动时伤害）</option>
+            <option value="2">2 橙（静止时伤害）</option>
+            <option value="3">3 绿（回血）</option>
+            <option value="4">4 黄（伤害）</option>
+          </select></label>
+          <div class="checks">
+            <label><input type="checkbox" id="i-out"> 绘制在战斗框外</label>
+            <label><input type="checkbox" id="i-auto"> 碰撞后销毁</label>
+          </div>
+        </div>
+        <label id="media-binding" hidden>GameMaker 资源名<input id="media-gml-name" type="text"></label>
+        <button id="preset-edit-mods" class="mini" type="button" hidden>编辑预设对象调制</button>
+        <div class="hint" id="props-hint"></div>
+      </fieldset>
+    </section>
+
+    <section id="inspect-loop" aria-label="For 效果" hidden>
+      <form id="loop-form" autocomplete="off">
+        <div id="loop-target" class="hint"></div>
+        <label id="loop-template-source">从对象复制模板<select name="source"></select></label>
+        <label>次数<input name="count" type="number" min="1" max="5000" step="1" required></label>
+        <label>排列<select name="mode">
+          <option value="linear">线性重复</option><option value="radial">径向重复</option>
+          <option value="grid">网格重复</option><option value="formula">自定义公式</option>
+        </select></label>
+        <div id="loop-pattern-fields"></div>
+        <div id="loop-formula-fields">
+          <label>相对 X<input name="x" type="text" autocomplete="off" placeholder="例如 80*cos(i*2*pi/n)"></label>
+          <label>相对 Y<input name="y" type="text" autocomplete="off" placeholder="例如 80*sin(i*2*pi/n)"></label>
+          <label>相对角度<input name="angle" type="text" autocomplete="off" placeholder="例如 360*i/n"></label>
+          <div id="loop-extra-formulas"></div>
+          <label>添加参数公式<select id="loop-formula-param"></select></label>
+          <p class="hint">i 从 0 开始，n 是次数，base 是当前参数的原值。相对参数的 base 为 0。For 随机结果按副本固定，并随布局导出。</p>
+        </div>
+        <div id="loop-template-fields"></div>
+        <p id="loop-error" role="alert"></p>
+        <div class="mod-actions"><button id="loop-remove" type="button" hidden>移除效果</button><button id="loop-cancel" type="button">取消</button><button type="submit">应用</button></div>
+      </form>
+    </section>
+
+    <section id="inspect-tweens" hidden aria-label="缓动">
+      <div class="tw" id="twq-box">
+        <details id="twq-heading" open>
+          <summary>缓动队列 <span id="twq-target"></span></summary>
+          <button class="mini" id="btn-twq-add" type="button" title="添加一条缓动">+ 缓动</button>
+          <div id="twq-list"></div>
+        </details>
+        <div class="hint" id="twq-hint"></div>
+      </div>
+    </section>
+
+    <section id="inspect-mods" hidden aria-label="调制">
+        <details id="modq-box" open>
+          <summary>调制队列 <span id="modq-target"></span></summary>
+          <div class="section-head">
+            <button class="mini" type="button" data-mod-add="formula">+ 公式</button>
+            <button class="mini" type="button" data-mod-add="random">+ 随机</button>
+          </div>
+          <div id="modq-list"></div>
+        </details>
+      <div class="hint" id="modq-hint"></div>
+      <section id="formula-inspector" aria-label="调制编辑器" hidden></section>
+    </section>
+
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="toolbar">
+      <button id="btn-add" class="primary" title="长按左 Alt 预览，松开放置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"/></svg><span>新建对象</span></button>
+      <button id="btn-copy" title="复制 · 快捷键 Ctrl+C" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"/></svg><span>复制</span></button>
+      <button id="btn-paste" title="粘贴 · 快捷键 Ctrl+V" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clipboard"/></svg><span>粘贴</span></button>
+      <button id="btn-batch" type="button" disabled title="按帧间隔重复选中的对象"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg><span>批量生成</span></button>
+      <button id="btn-del" class="danger" title="删除 · 快捷键 Delete" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash-2"/></svg><span>删除</span></button>
+      <div class="sep"></div>
+      <button id="btn-undo" title="撤销 · 快捷键 Ctrl+Z" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-undo-2"/></svg><span>撤销</span></button>
+      <div class="sep"></div>
+      <button id="quick-code" title="查看 GML 源码" type="button"><svg class="ui-icon" aria-hidden="true"><use href="#ui-code-xml"/></svg><span>源码</span></button>
+      <div class="spacer"></div>
+      <details class="toolbar-menu">
+        <summary><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg>视图设置<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"/></svg></summary>
+        <div class="toolbar-popover wide">
+      <label class="inline"><input type="checkbox" id="opt-grid" checked>网格</label>
+      <div class="snap-row">
+        <label class="inline"><input type="checkbox" id="opt-snap">坐标吸附</label>
+        <input id="opt-snapstep" type="number" min="1" max="200" step="1" value="10" title="吸附步长（像素）">
+        <span class="snap-unit">px</span>
+      </div>
+      <div class="snap-row">
+        <label class="inline"><input type="checkbox" id="opt-angsnap">角度吸附</label>
+        <select id="opt-angstep" style="width:70px"><option value="15">15°</option><option value="45">45°</option><option value="90">90°</option></select>
+      </div>
+      <label class="inline"><input type="checkbox" id="opt-out">越界提示</label>
+      <label class="inline"><input type="checkbox" id="opt-twopoint" title="两点式：拖端点时固定另一端，同时改变 length 与原点">两点式</label>
+      <label class="inline" id="lbl-twopoint-angle" style="opacity:.45"><input type="checkbox" id="opt-twopoint-angle" disabled title="开启后端点可自由拖动，角度随之改变（受角度吸附影响）">拖拽改角度</label>
+        </div>
+      </details>
+
+      <div class="export-tools">
+        <details class="toolbar-menu">
+          <summary><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg>项目<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"/></svg></summary>
+          <div class="toolbar-popover">
+            <button id="btn-download" class="primary"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-output"/></svg><span>导出 GML</span></button>
+            <button id="btn-code"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-code-xml"/></svg><span>查看 GML</span></button>
+            <div class="menu-sep"></div>
+            <button id="btn-save-json"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-save"/></svg><span>保存项目 JSON</span></button>
+            <button id="btn-open-json"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg><span>打开项目 JSON</span></button>
+            <button id="open-library" hidden><svg class="ui-icon" aria-hidden="true"><use href="#ui-folder-open"/></svg>打开项目库目录</button>
+            <input id="project-file" type="file" accept=".json,application/json" hidden>
+            <div id="project-status" class="hint" role="status"></div>
+            <div class="menu-sep"></div>
+            <button id="btn-snap-save"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-camera"/></svg><span>保存快照</span></button>
+            <label class="menu-field">快照<select id="snap-list" title="本地快照（最多保留 10 个）"></select></label>
+            <button id="btn-snap-restore"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-history"/></svg><span>恢复快照</span></button>
+            <button id="btn-snap-del" class="danger"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash-2"/></svg><span>删除快照</span></button>
+            <div class="menu-sep"></div>
+            <button id="btn-clear" class="danger"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eraser"/></svg><span>清空项目</span></button>
+          </div>
+        </details>
+      </div>
+      <button id="quick-save" type="button" title="保存项目 JSON · Ctrl+S"><svg class="ui-icon" aria-hidden="true"><use href="#ui-save"/></svg><span>保存</span></button>
+      <button id="quick-export" type="button"><svg class="ui-icon" aria-hidden="true"><use href="#ui-file-output"/></svg><span>导出 GML</span></button>
+    </div>
+    <div id="stage-tools">
+      <nav class="workspace-tabs" aria-label="工作区">
+        <button id="tab-scene" type="button" aria-pressed="true"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clapperboard"/></svg><span>场景</span></button>
+        <button id="tab-presets" type="button" aria-pressed="false" aria-controls="preset-panel"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-blocks"/></svg><span>预设</span></button>
+      </nav>
+      <label id="file-label" title="修改项目文件名"><input id="export-name" type="text" aria-label="项目文件名" value="bone_layout" spellcheck="false"><span>.json</span></label>
+      <span id="canvas-pos">X  —   Y  —</span>
+      <label class="inline view-zoom" title="Ctrl+滚轮缩放，按住中键拖动平移">
+        <input type="range" id="opt-zoom" min="0.5" max="4" step="0.25" value="2" style="width:88px">
+        <span id="zoom-v" style="color:#ffd166;min-width:34px">2x</span>
+      </label>
+      <button id="reset-view-position" type="button" title="适应画布" aria-label="适应画布"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>适应画布</span></button>
+    </div>
+    <div id="stage">
+      <canvas id="cv"></canvas>
+    </div>
+    <div id="timeline">
+      <div id="tl-grip" title="上下拖动调整时间轴高度，双击恢复默认"></div>
+      <div id="tl-head">
+        <button id="tl-play" aria-pressed="false" title="空格：播放 / 暂停"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-play"/></svg><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pause"/></svg><span>播放</span></button>
+
+        <button id="tl-zero" aria-label="归零" title="Home：回到 t=0"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-skip-back"/></svg><span>归零</span></button>
+        <span id="tl-time">t = 0</span>
+
+        <label class="inline"><span class="unit-label">时间单位</span><select id="tl-unit" aria-label="时间单位">
+          <option value="frames">帧</option><option value="seconds">秒</option><option value="beats">节拍</option>
+        </select></label>
+        <label class="inline" title="输入帧号后回车，精确跳到该帧">跳到
+          <input id="tl-goto" type="number" min="0" step="1" style="width:64px">
+        </label>
+        <label class="inline"><input type="checkbox" id="tl-loop" checked>循环</label>
+        <label id="tl-speed-label" class="inline" title="播放倍速"><span class="unit-label">速度</span>
+          <select aria-label="播放速度" id="tl-speed" style="width:60px">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+          </select>
+        </label>
+        <label class="inline" title="时间轴缩放：拖滑块，或 Ctrl+滚轮（以鼠标为中心）"><span class="unit-label">缩放</span>
+          <input aria-label="时间轴缩放" id="tl-zoom" type="range" min="0" max="1000" step="1" value="100" style="width:70px">
+          <span id="tl-zoom-v" style="min-width:30px;display:inline-block">1.0x</span>
+        </label>
+        <details id="range-menu" class="toolbar-menu"><summary>区间 ▴</summary><div class="toolbar-popover">
+        <button id="tl-set-a" title="把当前帧设为 A 点（快捷键 I）">A: –</button>
+        <button id="tl-set-b" title="把当前帧设为 B 点（快捷键 O）">B: –</button>
+        <button id="tl-clear-ab" title="清除 A/B 区间" disabled>清区间</button>
+        </div></details>
+        <div id="tl-snap-tools">
+          <label class="inline" title="按住 Alt 临时关闭"><input type="checkbox" id="tl-snap" checked><span class="snap-label">自动</span>吸附</label>
+          <details id="tl-snap-menu">
+            <summary aria-label="设置自动吸附目标" title="设置自动吸附目标">▴</summary>
+            <div class="toolbar-popover">
+              <label><input type="checkbox" data-snap-target="elements" checked>元素左右边界</label>
+              <label><input type="checkbox" data-snap-target="markers" checked>普通标签</label>
+              <label id="tl-snap-beat-grid"><input type="checkbox" data-snap-target="beatGrid" checked>节拍网格</label>
+              <label><input type="checkbox" data-snap-target="playhead" checked>播放头</label>
+              <label><input type="checkbox" data-snap-target="loop" checked>A/B 区间端点</label>
+              <label id="tl-snap-second-grid"><input type="checkbox" data-snap-target="grid" checked>整秒刻度</label>
+            </div>
+          </details>
+        </div>
+        <button id="tl-add-marker" aria-label="添加标签" type="button" title="在播放头位置添加标签"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-bookmark-plus"/></svg><span>标签</span></button>
+        <button id="tl-beats" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-audio-lines"/></svg><span>BPM</span></button>
+
+        <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel">只看选中</label>
+        <label class="inline" title="时间轴总长（帧）：超出总长的骨头不会自动加长总长">总长
+          <input id="tl-total" type="number" min="10" max="60000" step="60" value="600" style="width:72px">
+        </label>
+        <details id="timeline-settings" class="toolbar-menu"><summary>轨道选项 ▴</summary><div class="toolbar-popover">
+        <label class="inline" title="开启后，关闭「绘制在战斗框外」的对象只显示框内部分"><input type="checkbox" id="tl-arena-mask">战斗框遮罩</label>
+        <label class="inline" title="切换选中对象时保留已经展开的缓动和调制子轨"><input type="checkbox" id="tl-keep-open" checked>保留展开</label>
+        <label class="inline" title="仅显示选中对象的缓动子轨；关闭时不显示"><input type="checkbox" id="tl-tw-all" checked>缓动子轨</label>
+        </div></details>
+      </div>
+      <div id="tl-scroll"><canvas id="tl-ruler" aria-label="时间轴刻度"></canvas><canvas id="tl-cv" tabindex="-1" title="中键拖动上下左右平移 · Ctrl / ⌘ + 中键上下调整轨道高度 · 行首眼睛控制显隐，耳机控制独奏 · Q/E 裁剪 · Ctrl+B 分割音频"></canvas></div>
+
+      <div id="tl-tip"></div>
+      <div id="tw-pop">
+        <div class="tw-pop-head"><b id="tw-pop-title">缓动</b><span style="color:#767c8c">Enter 应用 · Esc 关闭</span></div>
+        <div id="tw-pop-fields" class="twq-row"></div>
+        <div id="tw-pop-bez" hidden>
+          <label><span>预设</span><select id="bez-preset"></select></label>
+          <label><span>控制点</span>
+            <input aria-label="x1" type="number" min="0" max="1" step="any">
+            <input aria-label="y1" type="number" step="any">
+            <input aria-label="x2" type="number" min="0" max="1" step="any">
+            <input aria-label="y2" type="number" step="any">
+          </label>
+          <canvas id="bez-preview" width="168" height="64" aria-label="贝塞尔曲线预览"></canvas>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="mini" id="tw-pop-del" type="button">删除这条</button>
+          <button class="mini" id="tw-pop-close" type="button" style="margin-left:auto">关闭</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <aside id="resources" aria-label="资源管理器">
+    <h2><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-tree"/></svg>资源管理器</h2>
+    <div class="res-box res-actions-box">
+      <div class="resource-actions">
+        <button id="resource-folder" type="button" title="在当前文件夹下新建"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-plus"/></svg><span>新建文件夹</span></button>
+        <button id="resource-import" type="button" title="导入音频和贴图，也可以把文件拖到资源管理器"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-import"/></svg><span>导入</span></button>
+        <input id="resource-files" type="file" accept="image/*,audio/*,.mp3,.wav,.ogg,.opus,.flac,.m4a,.aac" multiple hidden>
+      </div>
+    </div>
+    <div class="res-box res-tree-box">
+      <div id="resource-tree" class="resource-tree"></div>
+    </div>
+    <div id="resource-message" class="hint" role="status"></div>
+  </aside>
+</div>
+<div id="toast" role="status" hidden></div>
+
+<dialog id="batch-dialog" aria-labelledby="batch-title">
+  <form id="batch-form">
+    <h2 id="batch-title">批量生成</h2>
+    <label>新增组数<input id="batch-count" type="number" required min="1" step="1" value="10"></label>
+    <label>每组间隔（帧）<input id="batch-interval" type="number" required min="1" step="1" value="5"></label>
+    <label>首组帧偏移<input id="batch-offset" type="number" min="0" step="1" placeholder="留空时等于每组间隔"></label>
+    <p id="batch-preview" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button id="batch-cancel" type="button">取消</button>
+      <button id="batch-generate" class="primary" type="submit">生成</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="resource-preview" aria-labelledby="resource-preview-title">
+  <h2 id="resource-preview-title"></h2>
+  <div id="resource-preview-content"></div>
+  <p id="resource-preview-message" class="hint" role="status" hidden></p>
+  <form method="dialog" class="dialog-actions">
+    <button id="resource-preview-download" type="button">下载原文件</button>
+    <button value="close" autofocus>关闭</button>
+  </form>
+</dialog>
+
+<dialog id="resource-folder-dialog" aria-labelledby="folder-title">
+  <form id="resource-folder-form">
+    <h2 id="folder-title">新建子文件夹</h2>
+    <div id="folder-parent" class="hint"></div>
+    <label>文件夹名称<input id="folder-name" type="text" required autofocus></label>
+    <div id="folder-error" class="hint warn" role="status"></div>
+    <div class="dialog-actions">
+      <button id="folder-cancel" type="button">取消</button>
+      <button id="folder-create" type="submit" class="primary">新建</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="emission-dialog" aria-labelledby="emission-title">
+  <form id="emission-form">
+    <h2 id="emission-title">编辑发射对象</h2>
+    <label>生成事件<select id="emission-shot"></select></label>
+    <div id="emission-fields"></div>
+    <div class="tween-heading">
+      <strong>缓动</strong>
+      <button id="emission-twq-add" type="button">添加缓动</button>
+    </div>
+    <p id="emission-tween-hint" class="hint"></p>
+    <div id="emission-twq-list"></div>
+    <div class="dialog-actions">
+      <button id="emission-reset" type="button">恢复默认</button>
+      <button id="emission-cancel" type="button">取消</button>
+      <button type="submit" class="primary">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="preset-manager" aria-labelledby="preset-manager-title">
+  <form method="dialog">
+    <h2 id="preset-manager-title">预设管理</h2>
+    <div id="preset-manager-list"></div>
+    <div class="dialog-actions">
+      <button class="primary">关闭</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="code-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.8);z-index:100;align-items:center;justify-content:center;">
+  <div style="background:#1c1e24;border:1px solid #3a3f4b;border-radius:8px;width:min(860px,92vw);height:min(640px,88vh);display:flex;flex-direction:column;padding:14px;gap:10px;">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <strong style="font-size:13px;">导出的 GML</strong>
+      <span style="color:#767c8c;font-size:11px;">粘贴到回合对象 Step_0.gml 中使用</span>
+      <div style="flex:1"></div>
+      <button id="modal-copy">复制</button>
+      <button id="modal-close">关闭</button>
+    </div>
+    <textarea id="code-text" readonly spellcheck="false"
+      style="flex:1;width:100%;resize:none;background:#121318;color:#cfd4df;border:1px solid #2f333d;border-radius:6px;padding:10px;font:var(--ui-size)/1.6 FZXS,Consolas,'Courier New',monospace;outline:none;"></textarea>
+  </div>
+</div>
+
+<dialog id="timeline-marker-dialog" class="timeline-dialog">
+  <form id="timeline-marker-form">
+    <h2>时间轴标签</h2>
+    <label>位置<input name="frame" type="number" min="0" step="1" required></label>
+    <label>名称<input name="label" maxlength="64" required></label>
+    <div class="mod-actions">
+      <button id="timeline-marker-delete" type="button">删除</button>
+      <button id="timeline-marker-cancel" type="button">取消</button>
+      <button type="submit">保存</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="timeline-beat-dialog" class="timeline-dialog">
+  <form id="timeline-beat-form">
+    <h2>节拍速度</h2>
+    <p id="timeline-beat-help"></p>
+    <textarea name="tempos" aria-label="BPM 列表" placeholder="0 120&#10;480 150"></textarea>
+    <p id="timeline-beat-error" role="alert"></p>
+    <div class="mod-actions">
+      <button id="timeline-beat-cancel" type="button">取消</button>
+      <button type="submit">应用 BPM</button>
+    </div>
+  </form>
+</dialog>
+<form id="mod-form" hidden>
+    <h2 id="mod-pop-title">调制</h2>
+    <div data-mod-kind="formula">
+      <label class="formula-source">公式
+        <span class="formula-source-wrap">
+          <input name="expr" spellcheck="false" autocomplete="off" aria-describedby="mod-pop-err">
+          <pre id="formula-highlight" aria-hidden="true"></pre>
+        </span>
+      </label>
+      <div id="formula-numbers" aria-label="拖动公式数字"></div>
+      <label>下限<input name="min" type="number" step="any" placeholder="不限"></label>
+      <label>上限<input name="max" type="number" step="any" placeholder="不限"></label>
+      <p>t 为调制区间帧数，time 为回合帧数。b&lt;ID&gt;.x 和 ax 等引用属性的缓动值。</p>
+      <p>随机函数在预览和实机中各自采样。</p>
+    </div>
+    <label>属性<select name="prop"></select></label>
+    <label>延迟<input name="delay" type="number" min="0" step="1"></label>
+    <label>时长（0 为至结束）<input name="dur" type="number" min="0" step="1"></label>
+    <label>权重<input name="weight" type="number" step="any"></label>
+    <label>淡入时长<input name="fadein" type="number" min="0" step="1"></label>
+    <label>淡出时长<input name="fadeout" type="number" min="0" step="1"></label>
+    <div data-mod-kind="random">
+      <label>换值间隔<input name="interval" type="number" min="1" step="1"></label>
+      <label>平滑（0 为逐帧独立）<input name="smooth" type="number" min="0" step="1"></label>
+      <label>幅度<input name="dist" type="number" min="0" step="any"></label>
+      <p>预览示意，实机不可逐帧复现。</p>
+    </div>
+    <p id="mod-pop-err" role="alert"></p>
+    <div class="mod-actions"><button id="mod-pop-close" type="button">取消</button><button type="submit">应用</button></div>
+</form>
+<script src="dock.js"></script>
+<script type="module" src="editor.js"></script>
+</body>
+</html>

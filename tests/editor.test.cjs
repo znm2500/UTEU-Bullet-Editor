@@ -1,0 +1,1167 @@
+const assert = require('node:assert/strict');
+const { cp, mkdir, mkdtemp, readFile, rm, utimes, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join, resolve } = require('node:path');
+const { test } = require('node:test');
+const { chromium } = require('playwright');
+
+const arena = { x: 320, y: 320, up: 65, down: 65, left: 65, right: 65, tws: [] };
+const normal = (id, extra = {}) => ({ id, kind: 'normal', x: 100, y: 100, angle: 90, rotate: 0,
+  hspeed: 0, vspeed: 0, time: 0, duration: 60, length: 60, type: 0, out: false, tws: [], ...extra });
+const emitter = (id, target, extra = {}) => ({ ...normal(id), kind: 'emitter', angle: 0,
+  emitCount: 1, emitInterval: 5, emitOffset: 0, emitPhase: 0, emitOrientationVersion: 1,
+  emitTarget: target, ...extra });
+const project = (bones, extra = {}) => ({ editor: 'BoneEditor_Animora', version: 1, arena,
+  bones, presets: [], nextId: 100, total: 600, ...extra });
+const preset = { id: 12, name: '骨头预设', arena: { ...arena, x: 0, y: 0 }, bones: [normal(13)] };
+const fixture = { format: 'animora-emitter-preset', version: 2, workspaces: [preset], dependencies: [] };
+
+function testWav(samples = 800) {
+  const wav = Buffer.alloc(44 + samples, 128);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + samples, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(8000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(samples, 40);
+  return wav;
+}
+
+async function openPresetEditor(page) {
+  await page.locator('#tab-presets').click();
+}
+
+
+const { startServer, connectLibrary } = require('./harness.cjs');
+
+test('editor workspace regressions and disk library', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'uteu-test-'));
+  const source = resolve(__dirname, '../src');
+  const server = await startServer(source);
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const address = 'http://127.0.0.1:' + server.address().port + '/';
+  await Promise.all(['projects', 'presets'].map((folder) => mkdir(join(root, folder))));
+  browser = await chromium.launch({ channel: 'chrome' });
+
+  async function openPage(initial, options = {}) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, ...options });
+
+    page.setDefaultTimeout(5500);
+    await connectLibrary(page, root);
+    page.on('pageerror', error => console.error(error));
+    if (initial) {
+      await page.addInitScript((data) => {
+        const key = 'uteu_v1';
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(data));
+      }, initial);
+    }
+    await page.goto(address);
+    await page.waitForFunction(() => !!window.__tlDebug);
+    return page;
+  }
+
+
+  await t.test('desktop actions fit at minimum size and export the displayed GML', async () => {
+    const page = await openPage(project([normal(1)]));
+    try {
+      await page.evaluate(() => document.fonts.ready);
+      assert.ok(await page.evaluate(() => [...document.fonts].some(font => font.family === 'FZXS' && font.status === 'loaded')));
+      assert.match(await page.locator('#btn-add').evaluate(el => getComputedStyle(el).fontFamily), /^FZXS/);
+      assert.equal(await page.locator('#toolbar > :first-child').getAttribute('id'), 'btn-add');
+      const colors = await page.evaluate(() => {
+        const style = id => getComputedStyle(document.getElementById(id));
+        return [style('btn-add').borderWidth, style('btn-add').borderColor, style('btn-add').borderRadius,
+          style('tab-scene').borderColor, style('tab-scene').color, style('stage').backgroundColor];
+      });
+      assert.deepEqual(colors, ['5px', 'rgb(255, 255, 255)', '0px', 'rgb(255, 255, 0)', 'rgb(255, 255, 0)', 'rgb(0, 0, 0)']);
+      for (const [width,height] of [[1024,650], [1280,760], [1440,936]]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForFunction(() => {
+          const box = id => document.getElementById(id).getBoundingClientRect();
+          const viewport = box('stage');
+          const canvas = box('cv');
+          return canvas.left >= viewport.left &&
+            canvas.right <= viewport.right && canvas.top >= viewport.top && canvas.bottom <= viewport.bottom;
+        });
+        assert.ok(await page.locator('#tl-head').evaluate(e => e.clientHeight < 50));
+        assert.ok(await page.locator('#toolbar').evaluate(e => e.scrollWidth <= e.clientWidth));
+      }
+      await page.locator('#quick-code').click();
+      const source = await page.locator('#code-text').inputValue();
+      assert.match(source, /Battle_MakeBone/);
+      await page.locator('#modal-close').click();
+      await page.locator('#export-name').fill('新弹幕');
+      await page.locator('#quick-export').click();
+      const result = await (await page.waitForFunction(() => window.lastExport)).jsonValue();
+      assert.equal(result.name, '新弹幕.gml');
+      assert.equal(Buffer.from(result.base64, 'base64').toString('utf8'), source);
+      page.once('dialog', d => d.dismiss());
+      await page.locator('.export-tools summary').click();
+      await page.locator('#btn-clear').click();
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones.length), 1);
+    } finally { await page.close(); }
+  });
+
+  await t.test('rejects incomplete project import before replacing objects', async () => {
+    const page = await openPage(project([normal(1)]));
+    try {
+      const messages = [];
+      page.on('dialog', async (dialog) => { messages.push(dialog.message()); await dialog.accept(); });
+      const rejected = page.waitForEvent('dialog', { predicate: (dialog) => dialog.type() === 'alert' });
+      await page.locator('#project-file').setInputFiles({
+        name: 'bad.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify({ arena: {}, bones: [{ id: 99, kind: 'normal' }] }))
+      });
+      await rejected;
+      assert.match(messages.at(-1), /读取失败/);
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map((bone) => bone.id)), [1]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('keeps copied nested emitters and overrides independent', async () => {
+    const parent = emitter(1, 'emitter:2', { emitOverrides: { '0.0': {
+      kind: 'normal', values: { length: 40 }, tws: [] }
+    } });
+    const page = await openPage(project([parent, emitter(2, 'normal', { emitTemplate: true })]));
+    try {
+      await page.locator('#bone-list [data-id="1"] .main').click();
+      await page.locator('#bone-list [data-id="2"] .main').click({ modifiers: ['Control'] });
+      await page.locator('#btn-copy').click();
+      await page.locator('#btn-paste').click();
+      const copied = await page.evaluate(() => {
+        const [parent, , copy, child] = window.__tlDebug.state.bones;
+        return { target: copy.emitTarget, child: child.id, shared: parent.emitOverrides === copy.emitOverrides };
+      });
+      assert.equal(copied.target, 'emitter:' + copied.child);
+      assert.equal(copied.shared, false);
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /Battle_MakeBone/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('blocks deletion of referenced presets without breaking export', async () => {
+    const page = await openPage(project([emitter(1, 'preset:12')], { presets: [preset] }));
+    try {
+      let warning;
+      page.on('dialog', async (dialog) => { warning = dialog.message(); await dialog.accept(); });
+      await openPresetEditor(page);
+      await page.locator('#preset-delete').click();
+      assert.match(warning, /仍被.*引用/);
+      await page.locator('#tab-scene').click();
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /Battle_MakeBone/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('snapshot undo restores timeline length', async () => {
+    const page = await openPage();
+    try {
+      page.on('dialog', (dialog) => dialog.accept());
+      const total = page.locator('#tl-total');
+      const setTotal = async (value) => { await total.fill(String(value)); await total.press('Enter'); };
+      await setTotal(600);
+      await page.locator('#btn-snap-save').evaluate((button) => button.click());
+      await setTotal(1200);
+      await page.locator('#btn-snap-restore').evaluate((button) => button.click());
+      assert.equal(await total.inputValue(), '600');
+      await page.locator('#btn-undo').click();
+      assert.equal(await total.inputValue(), '1200');
+    } finally { await page.close(); }
+  });
+
+  await t.test('imports audio and textures into external resources and previews after reload', async () => {
+    const page = await openPage();
+    try {
+      await page.locator('#resource-tree [data-kind="normal"]').click();
+      await page.locator('#resource-files').setInputFiles({
+        name: '试听.wav', mimeType: 'application/octet-stream', buffer: testWav()
+      });
+      await page.locator('#resource-tree [data-asset]').getByText('试听.wav').waitFor();
+      const png = await readFile(join(source, 'spr_bone.png'));
+      const transfer = await page.evaluateHandle((bytes) => {
+        const input = new DataTransfer();
+        input.items.add(new File([new Uint8Array(bytes)], '贴图.png', { type: 'image/png' }));
+        return input;
+      }, [...png]);
+      await page.locator('#resources').dispatchEvent('drop', { dataTransfer: transfer });
+      const texture = page.locator('#resource-tree [data-asset]').getByText('贴图.png');
+      await texture.click();
+      const dialog = page.locator('#resource-preview');
+      await page.waitForFunction(() => document.querySelector('#resource-preview img')?.naturalWidth > 0);
+      assert.equal(await dialog.locator('h2').textContent(), '贴图.png');
+      await dialog.getByRole('button', { name: '关闭' }).click();
+      await page.reload();
+      const external = page.locator('#resource-tree summary[data-folder="imports"]');
+      if (!await external.evaluate((item) => item.parentElement.open)) await external.click();
+      await page.locator('#resource-tree [data-asset]').getByText('试听.wav').click();
+      await page.waitForFunction(() => document.querySelector('#resource-preview audio')?.duration === 0.1);
+      assert.equal(await dialog.locator('audio').evaluate((audio) => audio.controls), true);
+      const download = page.waitForFunction(() => window.lastExport).then(handle => handle.jsonValue());
+      await dialog.getByRole('button', { name: '下载原文件' }).click();
+      assert.equal((await download).name, '试听.wav');
+      await dialog.getByRole('button', { name: '关闭' }).click();
+      await dialog.locator('audio').waitFor({ state: 'detached' });
+    } finally { await page.close(); }
+  });
+
+  await t.test('loads the bundled legacy preset once across reloads', async () => {
+    const file = join(root, 'presets', '环绕箭头骨.json');
+    await cp(join(source, '..', 'presets', '环绕箭头骨.json'), file);
+    const page = await openPage();
+    try {
+      await openPresetEditor(page);
+      const names = page.locator('#preset-list [data-preset-id]');
+      assert.equal(await names.count(), 1);
+      assert.match(await names.first().textContent(), /环绕箭头骨/);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.equal((code.match(/Battle_MakeBoneArrow\(/g) || []).length, 7);
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('uteu_v1'))
+        ?.presets?.length === 1);
+      await page.reload();
+      await openPresetEditor(page);
+      assert.equal(await names.count(), 1);
+    } finally {
+      await page.close();
+      await rm(file, { force: true });
+    }
+  });
+
+  await t.test('places media and battle presets as objects and exports GameMaker calls', async () => {
+    const page = await openPage();
+    try {
+      const root = page.locator('#resource-tree');
+      const canvas = page.locator('#cv');
+      await root.locator('summary[data-folder="objects/patterns"]').click();
+      await root.locator('summary[data-folder="objects/souls"]').click();
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      for (const [kind, x, y] of [['boneWall', 320, 380], ['blaster', 240, 295], ['platform', 320, 348],
+        ['soulRed', 290, 312], ['soulBlue', 350, 316]]) {
+        await root.locator('[data-kind="' + kind + '"]').dragTo(canvas, { targetPosition: { x: x * zoom, y: y * zoom } });
+      }
+      await page.locator('#resource-files').setInputFiles(join(source, 'spr_bone.png'));
+      await root.locator('[data-asset]').filter({ hasText: 'spr_bone.png' }).dragTo(canvas, {
+        targetPosition: { x: 405 * zoom, y: 276 * zoom }
+      });
+      await page.locator('#resource-files').setInputFiles({
+        name: 'snd_preview.wav', mimeType: 'audio/wav', buffer: testWav(8000)
+      });
+      await root.locator('[data-asset]').filter({ hasText: 'snd_preview.wav' }).dragTo(page.locator('#tl-scroll'), {
+        targetPosition: { x: 180, y: 10 }
+      });
+      const model = await page.evaluate(() => window.__tlDebug.state.bones);
+      assert.deepEqual(model.map((b) => b.kind), ['boneWall', 'blaster', 'platform', 'soulRed', 'soulBlue', 'texture', 'audio']);
+      assert.equal(model.at(-1).assetName, 'snd_preview.wav');
+      assert.equal(model.at(-2).gmlAsset, 'spr_bone');
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      for (const call of ['Battle_MakeBoneWallBottom(', 'Battle_MakeGB(', 'Battle_MakePlatform(',
+        'Battle_SetSoul(battle_soul_red)', 'Battle_SetSoul(battle_soul_blue)', 'Sprite_Create(', 'audio_play_sound(']) {
+        assert.ok(code.includes(call), call);
+      }
+      await page.evaluate(() => {
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          if (this.src.startsWith('blob:')) {
+            this.muted = true;
+            window.testVoice = this;
+          }
+          return play.call(this);
+        };
+      });
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => window.testVoice?.currentTime > 0.03 && !window.testVoice.paused);
+      await page.locator('#tl-play').click();
+      assert.equal(await page.evaluate(() => window.testVoice.paused), true);
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('uteu_v1'))
+        ?.bones?.length === 7);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug?.state.bones.length === 7);
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /asset_get_index\("spr_bone"\)/);
+      if (process.env.UTEU_OBJECT_SCREENSHOT) {
+        const time = page.locator('#tl-goto');
+        await time.fill('54');
+        await time.press('Enter');
+        await page.screenshot({ path: process.env.UTEU_OBJECT_SCREENSHOT });
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('plays red movement and blue gravity and jumping in the preview', async () => {
+    const page = await openPage();
+    try {
+      const root = page.locator('#resource-tree');
+      const canvas = page.locator('#cv');
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      await root.locator('summary[data-folder="objects/souls"]').click();
+      async function centerOf(color) {
+        const result = await page.waitForFunction((target) => {
+          const el = document.querySelector('#cv');
+          const ctx = el.getContext('2d');
+          const { data } = ctx.getImageData(0, 0, el.width, el.height);
+          let x = 0, y = 0, count = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i] !== target[0] || data[i + 1] !== target[1] || data[i + 2] !== target[2]) continue;
+            const pixel = i / 4;
+            x += pixel % el.width;
+            y += Math.floor(pixel / el.width);
+            count++;
+          }
+          return count ? [x / count, y / count] : null;
+        }, color);
+        return result.jsonValue();
+      }
+      await root.locator('[data-kind="soulRed"]').dragTo(canvas, { targetPosition: { x: 320 * zoom, y: 320 * zoom } });
+      const red = [255, 0, 0];
+      const initial = await centerOf(red);
+      assert.ok(initial);
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => document.querySelector('#tl-time').textContent !== 't = 0');
+      await page.keyboard.down('ArrowRight');
+      await page.waitForFunction(() => Number(document.querySelector('#tl-time').textContent.split('=').at(-1)) >= 20);
+      await page.keyboard.up('ArrowRight');
+      assert.ok((await centerOf(red))[0] > initial[0] + 10);
+      await page.locator('#tl-play').click();
+      await page.locator('#tl-zero').click();
+      await root.locator('summary[data-folder="objects/patterns"]').click();
+      await root.locator('[data-kind="platform"]').dragTo(canvas, { targetPosition: { x: 320 * zoom, y: 350 * zoom } });
+      await root.locator('[data-kind="soulBlue"]').dragTo(canvas, { targetPosition: { x: 320 * zoom, y: 320 * zoom } });
+      const blue = [0, 0, 255];
+      const start = await centerOf(blue);
+      assert.ok(start);
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => Number(document.querySelector('#tl-time').textContent.split('=').at(-1)) >= 34);
+      const landed = await centerOf(blue);
+      assert.ok(landed[1] > start[1] + 15);
+      assert.ok(landed[1] < start[1] + 30, 'blue soul landed on the platform before reaching the arena floor');
+      await page.keyboard.down('ArrowUp');
+      const jumped = await page.waitForFunction(({ target, floor }) => {
+        const c = document.querySelector('#cv');
+        const data = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] === target[0] && data[i + 1] === target[1] && data[i + 2] === target[2] &&
+              Math.floor(i / (4 * c.width)) < floor - 15) return true;
+        }
+        return false;
+      }, { target: blue, floor: landed[1] });
+      assert.equal(await jumped.jsonValue(), true);
+      await page.keyboard.up('ArrowUp');
+      await page.locator('#tl-play').click();
+      await page.locator('#bone-extra [data-key="gravityDir"]').selectOption('0');
+      await page.locator('#tl-zero').click();
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => Number(document.querySelector('#tl-time').textContent.split('=').at(-1)) >= 35);
+      assert.ok((await centerOf(blue))[0] > start[0] + 30);
+    } finally { await page.close(); }
+  });
+
+  await t.test('uses GameMaker sprites and schedules the original battle effects and gravity command', async () => {
+    const wall = normal(1, { kind: 'boneWall', time: 0, pause: 6, side: 0, followBoard: 0, duration: 20, length: 30 });
+    const blaster = normal(2, { kind: 'blaster', x: 228, y: 296, angle: 0, targetAngle: 0,
+      targetX: 0, targetY: 0, scaleX: 1, scaleY: 1, pause: 4, moveTime: 3, duration: 20 });
+    const red = normal(3, { kind: 'soulRed', x: 320, y: 371, duration: -1 });
+    const platform = normal(4, { kind: 'platform', x: 345, y: 346, duration: 120, sticky: 1, bounce: 0, angle: 0 });
+    const page = await openPage(project([wall, blaster, red, platform]));
+    try {
+      const root = page.locator('#resource-tree');
+      await root.locator('summary[data-folder="objects/souls"]').click();
+      const track = page.locator('#tl-scroll');
+      const x = await page.evaluate(() => window.__tlDebug.x(2, window.__tlDebug.metrics()));
+      await root.locator('[data-kind="soulGravity"]').dragTo(track, { targetPosition: { x, y: 10 } });
+      const direction = page.locator('#bone-extra [data-key="gravityDir"]');
+      const impact = page.locator('#bone-extra [data-key="impactSpeed"]');
+      assert.equal(await direction.inputValue(), '270');
+      assert.equal(await impact.inputValue(), '10');
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /BlueSoulControl\(DIR\.DOWN, 10\);/);
+      const trackKinds = await page.evaluate(() => window.__tlDebug.rows().find((row) => row.key === 'soul')
+        .items.map((item) => item.b.kind));
+      assert.deepEqual(trackKinds, ['soulRed', 'soulGravity']);
+      await page.evaluate(() => {
+        window.testEffects = [];
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          this.muted = true;
+          window.testEffects.push(this.src.split('/').pop());
+          return play.call(this);
+        };
+      });
+      await page.locator('#tl-zero').click();
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => window.testEffects.includes('snd_gb_release.wav'));
+      const effects = await page.evaluate(() => window.testEffects);
+      assert.deepEqual(effects, ['snd_exclamation.wav', 'snd_gb_charge.wav', 'snd_dong.ogg', 'snd_bone_out.wav',
+        'snd_gb_release.wav']);
+      const images = await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => entry.name));
+      assert.ok(images.some((url) => url.endsWith('spr_battle_platform_green-0.png')), images.join('\n'));
+      assert.ok(images.some((url) => url.endsWith('spr_battle_soul-0.png')), images.join('\n'));
+      await page.locator('#tl-play').click();
+      assert.equal((await page.request.get(new URL('/assets/gm/snd_gb_release.wav', page.url()).href))
+        .headers()['content-type'], 'audio/wav');
+      if (process.env.UTEU_GM_SCREENSHOT) await page.screenshot({ path: process.env.UTEU_GM_SCREENSHOT });
+    } finally { await page.close(); }
+  });
+
+  await t.test('matches GameMaker GB alarm frames, beam fade and off-room removal', async () => {
+    const gb = normal(1, { kind: 'blaster', time: 0, x: 430, y: 240, angle: 90, targetAngle: 0,
+      targetX: 50, targetY: 0, scaleX: 1, scaleY: 1, type: 2, pause: 3, moveTime: 4, duration: 9, releaseStay: 4 });
+    const page = await openPage(project([gb]));
+    try {
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Battle_MakeGB\(430, 240, 480, 240, 90, 0, 1, 1, 2, 3, 9, 4\);\s+\w+\.time_release_stay = 4;/);
+      const frames = [0, 1, 15, 16, 21, 22, 23, 30, 31, 45, 53, 54];
+      const samples = await page.evaluate(async (frames) => {
+        const debug = window.__tlDebug;
+        const canvas = document.querySelector('#cv');
+        const ctx = canvas.getContext('2d');
+        const inspect = async (frame) => {
+          for (let retry = 0; retry < 60; retry++) {
+            const sprites = [];
+            const original = ctx.drawImage;
+            ctx.drawImage = function (image, ...args) {
+              const beam = image.width === 16 && args.length === 8;
+              if (image.width === 60 || beam) {
+                const transform = ctx.getTransform();
+                sprites.push({ kind: beam ? (args[0] === 0 ? 'beamCap' : 'beam') : 'head',
+                  w: args.at(-2), h: args.at(-1), alpha: ctx.globalAlpha,
+                  x: transform.e, rotation: Math.atan2(transform.b, transform.a), zoom: Math.hypot(transform.a, transform.b),
+                  tinted: image instanceof HTMLCanvasElement });
+              }
+              original.apply(this, arguments);
+            };
+            try { debug.seek(frame); } finally { ctx.drawImage = original; }
+            const active = debug.view(debug.state.bones[0]).active;
+            const head = sprites.find((s) => s.kind === 'head');
+            const beam = sprites.find((s) => s.kind === 'beam');
+            const beamCap = sprites.find((s) => s.kind === 'beamCap');
+            if (head && (frame < 16 || frame >= 45 || beam && beamCap)) return { active, head, beam, beamCap };
+            await new Promise(requestAnimationFrame);
+          }
+          throw new Error('GB sprite unavailable at frame ' + frame);
+        };
+        const result = {};
+        for (const frame of frames) result[frame] = await inspect(frame);
+        return result;
+      }, frames);
+      const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 0.001, actual + ' vs ' + expected);
+      assert.equal(samples[0].head.rotation, 0);
+      assert.ok(samples[1].head.rotation < 0);
+      assert.equal(samples[15].beam, undefined);
+      near(samples[16].beam.h, 16 * 0.8 * 1.8 / 8);
+      near(samples[16].beamCap.w, 6);
+      near(samples[16].beamCap.h, samples[16].beam.h);
+      assert.ok(samples[16].head.tinted && samples[16].beam.tinted);
+      near(samples[22].head.x, samples[21].head.x - samples[22].head.zoom);
+      near(samples[23].head.x, samples[21].head.x - 3 * samples[23].head.zoom);
+      near(samples[31].beam.alpha, (1 + Math.cos(Math.PI / 15)) / 2);
+      near(samples[31].beam.h, 16 * 0.8 * (1.8 + Math.sin(7 * 0.25) / Math.PI) * samples[31].beam.alpha);
+      assert.equal(samples[45].beam, undefined);
+      assert.equal(samples[53].active, true);
+      assert.equal(samples[54].active, false);
+      if (process.env.UTEU_GB_SCREENSHOT) {
+        await page.evaluate(() => window.__tlDebug.seek(21));
+        await page.screenshot({ path: process.env.UTEU_GB_SCREENSHOT });
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('edits GB target-relative entry and drags each timeline phase', async () => {
+    const gb = normal(1, { kind: 'blaster', time: 30, x: 201, y: 421, angle: 15,
+      targetX: 0, targetY: -100, targetAngle: 60, moveTime: 30, pause: 30, releaseStay: 20, duration: 50 });
+    const page = await openPage(project([gb], { total: 320 }));
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    try {
+      await page.locator('#bone-list .row[data-id="1"] .main').click();
+      assert.equal(await page.locator('#i-y').inputValue(), '321');
+      assert.equal(await page.locator('#i-angle').inputValue(), '60');
+      assert.equal(await page.locator('#bone-extra [data-key="targetY"]').inputValue(), '100');
+      assert.equal(await page.locator('#bone-extra [data-key="targetAngle"]').inputValue(), '-45');
+      await page.locator('#i-x').fill('250');
+      await page.locator('#i-y').fill('300');
+      await page.locator('#i-angle').fill('90');
+      await page.locator('#bone-extra [data-key="targetX"]').fill('-80');
+      await page.locator('#bone-extra [data-key="targetY"]').fill('40');
+      await page.locator('#bone-extra [data-key="targetAngle"]').fill('-30');
+      assert.match(await page.evaluate(() => window.__tlDebug.export()),
+        /Battle_MakeGB\(170, 340, 250, 300, 60, 90,/);
+
+      const timeline = page.locator('#tl-cv');
+      const box = await timeline.boundingBox();
+      const dragPhase = async (frame, label, expected) => {
+        const point = await page.evaluate((frame) => {
+          const debug = window.__tlDebug;
+          const m = debug.metrics();
+          const lane = debug.rows().findIndex((row) => row.items?.some((item) => item.b.id === 1));
+          const edge = frame % 2 === 0 ? 3 : debug.lane - 3;
+          return { x: debug.x(frame, m), y: debug.ruler + lane * debug.lane + edge, dx: m.ppf * 5 };
+        }, frame);
+        await page.mouse.move(box.x + point.x, box.y + point.y);
+        assert.match(await page.locator('#tl-tip').textContent(), label);
+        await page.keyboard.down('Alt');
+        try {
+          await page.mouse.down();
+          await page.mouse.move(box.x + point.x + point.dx, box.y + point.y, { steps: 3 });
+          await page.mouse.up();
+        } finally { await page.keyboard.up('Alt'); }
+        const actual = await page.evaluate(() => {
+          const { time, moveTime, pause, releaseStay, duration } = window.__tlDebug.state.bones[0];
+          return [time, moveTime, pause, releaseStay, duration];
+        });
+        assert.deepEqual(actual, expected);
+      };
+      await dragPhase(30, /生成帧/, [35, 30, 30, 20, 50]);
+      await dragPhase(65, /移动帧数/, [35, 35, 30, 20, 50]);
+      await dragPhase(102, /移动完成后的等待帧数/, [35, 35, 35, 20, 50]);
+      await dragPhase(136, /开火后停留帧数/, [35, 35, 35, 25, 50]);
+      await dragPhase(191, /退场至光束淡出的帧数/, [35, 35, 35, 25, 55]);
+      const [body, fadeStart, fadeEnd] = await page.evaluate(() => {
+        const debug = window.__tlDebug;
+        const m = debug.metrics();
+        const row = debug.rows().findIndex((r) => r.items?.some((item) => item.b.id === 1));
+        const canvas = document.querySelector('#tl-cv');
+        const ctx = canvas.getContext('2d');
+        const dpr = canvas.width / m.w;
+        const y = debug.ruler + (row + 0.2) * debug.lane;
+        return [177, 201, 208].map((frame) => ctx.getImageData(Math.floor(debug.x(frame, m) * dpr),
+          Math.floor(y * dpr), 1, 1).data[2]);
+      });
+      assert.ok(body > fadeStart && fadeStart > fadeEnd, [body, fadeStart, fadeEnd].join(', '));
+      assert.deepEqual(errors, []);
+      if (process.env.UTEU_GB_TIMELINE_SCREENSHOT) {
+        await page.evaluate(() => window.__tlDebug.seek(128));
+        await page.mouse.move(0, 0);
+        await page.screenshot({ path: process.env.UTEU_GB_TIMELINE_SCREENSHOT });
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('clips inside-only objects to the rotated battle box in preview', async () => {
+    const page = await openPage(project([
+      normal(1, { x: 320, y: 310, angle: 0, length: 260, type: 1, out: false }),
+      normal(2, { x: 320, y: 350, angle: 0, length: 260, type: 2, out: true })
+    ], { arena: { ...arena, angle: 45 } }));
+    try {
+      await page.locator('#timeline-settings > summary').click();
+      const mask = page.getByRole('checkbox', { name: '战斗框遮罩' });
+      const count = () => page.evaluate(() => {
+        const canvas = document.querySelector('#cv');
+        const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        let blue = 0, orange = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] === 20 && data[i + 1] === 196 && data[i + 2] === 255) blue++;
+          if (data[i] === 248 && data[i + 1] === 148 && data[i + 2] === 29) orange++;
+        }
+        return { blue, orange };
+      });
+      assert.equal(await mask.isChecked(), false);
+      await page.waitForFunction(async () => {
+        const image = new Image();
+        image.src = 'spr_bone.png';
+        await image.decode();
+        return true;
+      });
+      const open = await count();
+      assert.ok(open.blue > 0 && open.orange > 0);
+      await mask.check();
+      const clipped = await count();
+      assert.ok(clipped.blue > open.blue * 0.58 && clipped.blue < open.blue * 0.75, JSON.stringify({ open, clipped }));
+      assert.equal(clipped.orange, open.orange);
+      await mask.uncheck();
+      assert.deepEqual(await count(), open);
+    } finally { await page.close(); }
+  });
+
+  await t.test('keeps the permanent soul track separate from numbered lanes', async () => {
+    const red = normal(1, { kind: 'soulRed', duration: -1, track: 8 });
+    const blue = normal(2, { kind: 'soulBlue', duration: -1, time: 40, x: 210, track: 10, gravityDir: 0 });
+    const page = await openPage(project([red, blue, normal(3)]));
+    try {
+      const tracks = () => page.evaluate(() => window.__tlDebug.rows().map((row) =>
+        ({ key: row.key, items: row.items?.map(({ b, t, end }) => [b.id, t, Number.isFinite(end) ? end : null]) })));
+      assert.deepEqual((await tracks()).find((row) => row.key === 'soul').items, [[1, 0, 40], [2, 40, null]]);
+      assert.deepEqual((await tracks()).find((row) => row.key === 'lane0').items, [[3, 0, 60]]);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Battle_SetSoul\(battle_soul_blue\).*dir = 0;/);
+      assert.doesNotMatch(code, /with \(battle_soul_blue\) \{ x = 210/);
+      assert.equal(await page.locator('#bone-list [data-id="1"], #bone-list [data-id="2"]').count(), 0);
+      const soulLane = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return { x: d.x(50, d.metrics()), y: d.ruler + (d.rows().findIndex(row => row.soul) + 0.5) * d.lane };
+      });
+      await page.locator('#tl-cv').click({ position: soulLane });
+      assert.equal(await page.locator('#btn-del').isEnabled(), true);
+      await page.keyboard.press('Delete');
+      assert.deepEqual((await tracks()).find((row) => row.key === 'soul').items, [[1, 0, null]]);
+      await page.keyboard.press('Control+z');
+      await page.locator('#bone-list [data-id="3"] .main').click();
+      await page.locator('#tl-only-sel').check();
+      assert.deepEqual((await tracks()).find((row) => row.key === 'soul').items, [[1, 0, 40], [2, 40, null]]);
+      await openPresetEditor(page);
+      assert.deepEqual((await tracks()).find((row) => row.key === 'soul').items, [[-1, 0, null]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('fills the soul track with red before the first switch and mutes the hidden soul', async () => {
+    const blue = normal(1, { kind: 'soulBlue', time: 20, x: 320, y: 371, resetPosition: 1, gravityDir: 270,
+      impactSpeed: 10, duration: -1 });
+    const page = await openPage(project([blue]));
+    try {
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.rows().find((r) => r.soul).items
+        .map(({ b, t, end }) => [b.kind, t, Number.isFinite(end) ? end : null])), [['soulRed', 0, 20], ['soulBlue', 20, null]]);
+      await page.evaluate(() => {
+        window.soulSounds = [];
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          if (this.src.endsWith('snd_dong.ogg')) window.soulSounds.push(this.src);
+          this.muted = true;
+          return play.call(this);
+        };
+      });
+      const toggle = page.locator('#scene-soul-vis');
+      const play = page.locator('#tl-play');
+      await toggle.click();
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+      await play.click();
+      await page.waitForFunction(() => Number(document.querySelector('#tl-goto').value) >= 32);
+      assert.equal(await page.evaluate(() => window.soulSounds.length), 0);
+      await play.click();
+      await page.locator('#tl-zero').click();
+      await toggle.click();
+      await play.click();
+      await page.waitForFunction(() => window.soulSounds.length === 1);
+    } finally { await page.close(); }
+  });
+
+  await t.test('keeps the timeline time display the same width across values and units', async () => {
+    const page = await openPage(project([], { total: 60000, tempos: [{ frame: 0, bpm: 600 }] }));
+    try {
+      const time = page.locator('#tl-time');
+      const width = (await time.boundingBox()).width;
+      for (const [unit, end] of [['frames', '59999'], ['seconds', '999.98'], ['beats', '9999.83']]) {
+        await page.locator('#tl-unit').selectOption(unit);
+        const goto = page.locator('#tl-goto');
+        for (const value of ['0', end]) {
+          await goto.fill(value);
+          await goto.press('Tab');
+          assert.equal(await time.textContent(), 't = ' + value + ({ frames: '', seconds: 's', beats: '拍' })[unit]);
+          assert.equal((await time.boundingBox()).width, width);
+          assert.equal(await time.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+        }
+      }
+      if (process.env.UTEU_TIME_WIDTH_SCREENSHOT) {
+        await page.locator('#tl-head').screenshot({ path: process.env.UTEU_TIME_WIDTH_SCREENSHOT });
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('drags selected timeline clips together without overlaps and collapses selection on click', async () => {
+    const page = await openPage(project([
+      normal(1, { time: 40, duration: 60, track: 0 }),
+      normal(2, { time: 60, duration: 60, track: 1 }),
+      normal(3, { time: 160, duration: 60, track: 1 }),
+      normal(4, { time: 155, duration: 62, track: 0 })
+    ]));
+    try {
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.location().url + ' ' + message.text()); });
+      await page.locator('#tl-snap').uncheck();
+      const canvas = page.locator('#tl-cv');
+      const box = await canvas.boundingBox();
+      const { first, second, dx } = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        const m = d.metrics();
+        const point = (track, frame) => ({
+          x: d.x(frame, m),
+          y: d.ruler + (d.rows().findIndex(row => row.kind === 'lane' && row.lane === track) + 0.5) * d.lane
+        });
+        return { first: point(0, 70), second: point(1, 90), dx: 65 * m.ppf };
+      });
+      const selection = async () => (await page.locator('.row.selected[data-id]').evaluateAll(rows =>
+        rows.map(row => Number(row.dataset.id)))).sort((a, b) => a - b);
+      const screenshot = async name => {
+        if (process.env.UTEU_MULTI_DRAG_SCREENSHOTS) {
+          await page.screenshot({ path: join(process.env.UTEU_MULTI_DRAG_SCREENSHOTS, name + '.png') });
+        }
+      };
+      await canvas.click({ position: first });
+      await canvas.click({ position: second, modifiers: ['Control'] });
+      assert.deepEqual(await selection(), [1, 2]);
+      await screenshot('selection');
+
+      await page.mouse.move(box.x + first.x, box.y + first.y);
+      await page.mouse.down();
+      await page.mouse.move(box.x + first.x + dx, box.y + first.y, { steps: 5 });
+      await screenshot('drag-preview');
+      await page.mouse.up();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map(b => [b.id, b.time, b.track])),
+        [[1, 80, 0], [2, 100, 1], [3, 160, 1], [4, 155, 0]]);
+      assert.deepEqual(await selection(), [1, 2]);
+      await screenshot('drop');
+
+      await canvas.click({ position: { ...first, x: first.x + dx * 40 / 65 } });
+      assert.deepEqual(await selection(), [1]);
+      await screenshot('single-selection');
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  await t.test('resizes adjacent soul segments without moving the red start or a later switch', async () => {
+    const page = await openPage(project([
+      normal(1, { kind: 'soulRed', time: 0, duration: -1 }),
+      normal(2, { kind: 'soulGravity', time: 90, duration: -1 }),
+      normal(3, { kind: 'soulRed', time: 220, duration: -1 })
+    ]));
+    try {
+      const box = await page.locator('#tl-cv').boundingBox();
+      const point = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        const m = d.metrics();
+        const lane = d.rows().findIndex((row) => row.soul);
+        return { x: d.x(45, m), y: d.ruler + (lane + 0.5) * d.lane, dx: 30 * m.ppf };
+      });
+      const times = () => page.evaluate(() => window.__tlDebug.rows().find((r) => r.soul).items
+        .map(({ t, end }) => [t, Number.isFinite(end) ? end : null]));
+      await page.mouse.move(box.x + point.x, box.y + point.y);
+      await page.mouse.down();
+      await page.mouse.move(box.x + point.x + point.dx, box.y + point.y, { steps: 4 });
+      await page.mouse.up();
+      assert.deepEqual(await times(), [[0, 120], [120, 220], [220, null]]);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual(await times(), [[0, 90], [90, 220], [220, null]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('zooms down to a single frame and autoscrolls all four edges while dragging', async () => {
+    const page = await openPage(project(Array.from({ length: 18 }, (_, track) =>
+      normal(track + 1, { time: 275, duration: 90, track }))));
+    try {
+      const setZoom = (value) => page.locator('#tl-zoom').evaluate((element, value) => {
+        element.value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+      }, value);
+      await setZoom(1000);
+      assert.equal(await page.evaluate(() => window.__tlDebug.metrics().viewSpan), 1);
+      await setZoom(400);
+      const scroller = page.locator('#tl-scroll');
+      const viewport = await scroller.boundingBox();
+      const metrics = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        const m = d.metrics();
+        return { ...m, objectX: d.x(320, m), y: d.ruler + (d.rows().findIndex(row => row.lane === 0) + 0.5) * d.lane };
+      });
+      await page.mouse.move(viewport.x + metrics.objectX, viewport.y + metrics.y);
+      await page.mouse.down();
+      await page.mouse.move(viewport.x + metrics.x1 - 3, viewport.y + viewport.height - 4, { steps: 4 });
+      await page.waitForFunction((off) => window.__tlDebug.metrics().off > off + 5 &&
+        document.querySelector('#tl-scroll').scrollTop > 12, metrics.off);
+      const advanced = await page.evaluate(() => [window.__tlDebug.metrics().off, document.querySelector('#tl-scroll').scrollTop]);
+      await page.mouse.move(viewport.x + metrics.x0 + 3, viewport.y + 4, { steps: 4 });
+      await page.waitForFunction(([off, top]) => window.__tlDebug.metrics().off < off - 5 &&
+        document.querySelector('#tl-scroll').scrollTop < top, advanced);
+      await page.mouse.up();
+    } finally { await page.close(); }
+  });
+
+  await t.test('trims external music from its real endpoint without changing timeline zoom', async () => {
+    const page = await openPage();
+    try {
+      await page.locator('#resource-files').setInputFiles({
+        name: 'trim.wav', mimeType: 'audio/wav', buffer: testWav(8000)
+      });
+      await page.locator('#resource-tree [data-asset]').filter({ hasText: 'trim.wav' })
+        .dragTo(page.locator('#tl-scroll'), { targetPosition: { x: 270, y: 10 } });
+      await page.waitForFunction(() => window.__tlDebug.rows().some((r) =>
+        r.items?.some((i) => i.b.kind === 'audio' && i.end - i.t === 60)));
+      const canvas = await page.locator('#tl-cv').boundingBox();
+      const trim = async (from, to) => {
+        const point = await page.evaluate(({ from, to }) => {
+          const d = window.__tlDebug;
+          const m = d.metrics();
+          const b = d.state.bones.find((b) => b.kind === 'audio');
+          const lane = d.rows().findIndex((r) => r.items?.some((i) => i.b === b));
+          return { x: d.x(b.time + from, m) - 1, dx: (to - from) * m.ppf, y: d.ruler + (lane + 0.5) * d.lane };
+        }, { from, to });
+        await page.mouse.move(canvas.x + point.x, canvas.y + point.y);
+        await page.mouse.down();
+        await page.keyboard.down('Alt');
+        await page.mouse.move(canvas.x + point.x + point.dx, canvas.y + point.y, { steps: 4 });
+        await page.mouse.up();
+        await page.keyboard.up('Alt');
+      };
+      const original = await page.evaluate(() => window.__tlDebug.metrics().viewSpan);
+      await trim(60, 40);
+      assert.equal(await page.locator('#i-duration').inputValue(), '40');
+      await trim(40, 85);
+      assert.equal(await page.locator('#i-duration').inputValue(), '-1');
+      assert.equal(await page.evaluate(() => window.__tlDebug.metrics().viewSpan), original);
+      await page.locator('#i-time').fill('10');
+      await page.locator('#tl-total').fill('45');
+      await page.locator('#tl-total').press('Enter');
+      assert.equal(await page.evaluate(() => window.__tlDebug.rows().flatMap((r) => r.items || [])
+        .find((i) => i.b.kind === 'audio').end), 45);
+      assert.match(await page.evaluate(() => window.__tlDebug.export()),
+        /if \(time == 45\)\s*\{\s*if [^\n]+audio_stop_sound/);
+      await page.evaluate(() => {
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          if (this.src.startsWith('blob:')) window.testTrimmedVoice = this;
+          this.muted = true;
+          return play.call(this);
+        };
+      });
+      await page.locator('#tl-loop').uncheck();
+      await page.locator('#tl-zero').click();
+      await page.locator('#tl-play').click();
+      await page.waitForFunction(() => window.testTrimmedVoice && !window.testTrimmedVoice.paused);
+      await page.waitForFunction(() => document.querySelector('#tl-time').textContent === 't = 45' &&
+        document.querySelector('#tl-play').textContent.includes('播放'));
+      assert.equal(await page.evaluate(() => window.testTrimmedVoice.paused), true);
+    } finally { await page.close(); }
+  });
+
+  await t.test('rotates Arena by handle and by tween, and exports and reloads the angle', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.locator('#scene-arena').click();
+      const canvas = await page.locator('#cv').boundingBox();
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      const cx = canvas.x + 320 * zoom, cy = canvas.y + 320 * zoom;
+      const reach = 65 * zoom + 22;
+      await page.mouse.move(cx, cy - reach);
+      await page.mouse.down();
+      await page.mouse.move(cx + reach, cy, { steps: 8 });
+      await page.mouse.up();
+      const angle = () => page.evaluate(() => window.__tlDebug.arenaView().angle);
+      assert.ok(Math.abs((await angle()) + 90) <= 1, 'Arena follows the rotational handle');
+      await page.locator('#a-angle').fill('30');
+      await page.locator('#a-tw').click();
+      await page.locator('#btn-twq-add').click();
+      const row = page.locator('#twq-list .twq-row').last();
+      await row.locator('.twq-prop').selectOption('angle');
+      await row.locator('.twq-type').selectOption('LINEAR');
+      await row.locator('.twq-dur').fill('30');
+      await row.locator('.twq-dur').press('Tab');
+      await row.locator('.twq-to').fill('90');
+      await row.locator('.twq-to').press('Tab');
+      const time = page.locator('#tl-goto');
+      await time.fill('15');
+      await time.press('Enter');
+      assert.equal(await angle(), 60);
+      const matrix = await page.evaluate(() => {
+        const ctx = document.querySelector('#cv').getContext('2d');
+        const stroke = ctx.strokeRect;
+        let result;
+        ctx.strokeRect = function (...args) {
+          if (ctx.lineWidth === 5) {
+            const t = ctx.getTransform();
+            result = Math.round(Math.atan2(t.b, t.a) * 180 / Math.PI);
+          }
+          return stroke.apply(ctx, args);
+        };
+        window.__tlDebug.seek(15);
+        ctx.strokeRect = stroke;
+        return result;
+      });
+      assert.equal(matrix, -60);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /battle_board\.angle = 30;/);
+      assert.match(code, /Anim_Create\(battle_board, "angle", ANIM_TWEEN\.LINEAR/);
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('uteu_v1'))
+        ?.arena?.tws?.some((t) => t.prop === 'angle' && t.to === 90));
+      await page.reload();
+      await page.locator('#scene-arena').click();
+      assert.equal(await page.locator('#a-angle').inputValue(), '30');
+      if (process.env.UTEU_ARENA_SCREENSHOT) await page.screenshot({ path: process.env.UTEU_ARENA_SCREENSHOT });
+    } finally { await page.close(); }
+  });
+
+  await t.test('loads latest valid project and saves and imports JSON in both folders', async () => {
+    const oldest = join(root, 'projects', 'older.json');
+    const latest = join(root, 'projects', 'latest.json');
+    const invalid = join(root, 'projects', 'broken.json');
+    await Promise.all([
+      writeFile(oldest, JSON.stringify(project([normal(2)]))),
+      writeFile(latest, JSON.stringify(project([normal(3)], { total: 900 }))),
+      writeFile(invalid, '{'),
+      writeFile(join(root, 'presets', '骨头预设.json'), JSON.stringify(fixture))
+    ]);
+    await Promise.all([oldest, latest, invalid].map((file, index) => utimes(file, 1700000000 + index, 1700000000 + index)));
+    const page = await openPage();
+    try {
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map((bone) => bone.id)), [3]);
+      assert.equal(await page.locator('#tl-total').inputValue(), '900');
+      assert.match(await page.locator('#project-status').textContent(), /broken\.json/);
+      await openPresetEditor(page);
+      assert.match(await page.locator('#preset-list').textContent(), /骨头预设/);
+      await page.locator('#preset-name').fill('写入的预设');
+      await page.locator('#preset-save').click();
+      await page.waitForFunction(() => document.querySelector('#preset-message').textContent.includes('presets/'));
+      if (process.env.UTEU_TEST_SCREENSHOT) await page.screenshot({ path: process.env.UTEU_TEST_SCREENSHOT });
+      const savedPreset = join(root, 'presets', '写入的预设.json');
+      assert.equal(JSON.parse(await readFile(savedPreset, 'utf8')).workspaces[0].bones.length, 1);
+      await page.locator('#preset-file').setInputFiles(savedPreset);
+      await page.waitForFunction(() => document.querySelector('#preset-message').textContent === '已载入预设。');
+      await page.locator('#tab-scene').click();
+      await page.locator('#export-name').evaluate((field) => { field.value = '写入的工程'; });
+      await page.locator('#btn-save-json').evaluate((button) => button.click());
+      await page.waitForFunction(() => document.querySelector('#project-status').textContent.includes('projects/'));
+      const savedProject = join(root, 'projects', '写入的工程.json');
+      assert.equal(JSON.parse(await readFile(savedProject, 'utf8')).total, 900);
+      page.on('dialog', (dialog) => dialog.accept());
+      await page.locator('#project-file').setInputFiles(oldest);
+      await page.waitForFunction(() => window.__tlDebug.state.bones[0]?.id === 2);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug?.state.bones[0]?.id === 3);
+    } finally {
+      await page.close();
+      await Promise.all([oldest, latest, invalid, join(root, 'projects', '写入的工程.json')].map((file) => rm(file, { force: true })));
+    }
+  });
+
+  await t.test('keeps presets docked in the scene and drops presets and configured objects into the emitter grid', async () => {
+    const second = { ...preset, id: 16, name: '另一预设', bones: [normal(17)] };
+    const page = await openPage(project([normal(1, { length: 91 }), emitter(2, 'normal')], { presets: [preset, second] }));
+    try {
+      const panel = page.locator('#preset-panel');
+      assert.equal(await panel.locator('#preset-title .dock-grip').count(), 1);
+      assert.equal(await panel.isVisible(), true);
+      assert.equal(await page.locator('#tab-presets').isVisible(), true);
+      await panel.locator('[data-preset-id="12"]').click();
+      assert.equal(await page.locator('#tab-scene').getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('#preset-context-menu').isVisible(), false);
+      await panel.locator('[data-preset-id="16"]').click({ button: 'right' });
+      await page.locator('#preset-context-edit').click();
+      assert.equal(await page.locator('#tab-presets').getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('#preset-name').inputValue(), '另一预设');
+      await page.locator('#tab-scene').click();
+      await openPresetEditor(page);
+      assert.equal(await page.locator('#tab-presets').getAttribute('aria-pressed'), 'true');
+      await page.locator('#tab-scene').click();
+      await page.locator('#bone-list [data-id="2"] .main').click();
+      const target = page.locator('#emitter-target-button');
+      await target.click();
+      const grid = page.locator('#emitter-target-grid');
+      assert.equal(await grid.evaluate((el) => getComputedStyle(el).display), 'grid');
+      await grid.locator('[data-target="arrow"]').click();
+      assert.match(await target.textContent(), /箭头/);
+      await panel.locator('[data-preset-id="12"]').dragTo(target);
+      const applied = () => page.evaluate(() => window.__tlDebug.state.bones.find((b) => b.id === 2).emitTarget);
+      assert.equal(await applied(), 'preset:12');
+      await page.locator('#bone-list [data-id="1"]').dragTo(target);
+      assert.notEqual(await applied(), 'preset:12');
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Battle_MakeBone\([^\n]+, 91,/);
+      if (process.env.UTEU_EMITTER_GRID_SCREENSHOT) {
+        await target.click();
+        await page.screenshot({ path: process.env.UTEU_EMITTER_GRID_SCREENSHOT });
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('places presets as one scene object and round-trips the reference and transform', async () => {
+    const pattern = { ...preset, bones: [
+      normal(13, { x: 20, y: 0, angle: 0, time: 6 }),
+      emitter(14, 'normal', { x: 0, y: 0, time: 12, emitCount: 2 })
+    ] };
+    const data = project([], { presets: [pattern] });
+    const page = await openPage(data);
+    try {
+      await page.locator('#preset-place').click();
+      const instances = () => page.evaluate(() => window.__tlDebug.state.bones);
+      assert.equal((await instances()).length, 1);
+      assert.match((await instances())[0].kind, /^presetInstance$/);
+      assert.equal((await instances())[0].presetId, pattern.id);
+      assert.equal((await instances())[0].angle, 0);
+      await page.locator('#i-x').fill('300');
+      await page.locator('#i-y').fill('310');
+      await page.locator('#i-angle').fill('90');
+      await page.locator('#i-time').fill('20');
+      const code = () => page.evaluate(() => window.__tlDebug.export());
+      assert.match(await code(), /if \(time == 26\)[\s\S]*?Battle_MakeBone\(300, 290,/);
+      assert.match(await code(), /if \(time == 32\)[\s\S]*?Battle_MakeBone\(300, 310,/);
+      assert.match(await code(), /if \(time == 37\)[\s\S]*?Battle_MakeBone\(300, 310,/);
+      await page.locator('#export-name').evaluate((field) => { field.value = 'preset-instance-roundtrip'; });
+      await page.keyboard.press('Control+s');
+      await page.waitForFunction(() => document.querySelector('#project-status').textContent.includes('preset-instance-roundtrip.json'));
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug?.state.bones[0]?.kind === 'presetInstance');
+      assert.equal((await instances())[0].presetId, pattern.id);
+      assert.match(await code(), /Battle_MakeBone\(300, 290,/);
+      const canvas = page.locator('#cv');
+      await page.locator('#preset-list [data-preset-id="12"]').dragTo(canvas, { targetPosition: { x: 150, y: 150 } });
+      assert.equal((await instances()).length, 2);
+      assert.ok((await instances()).every((b) => b.kind === 'presetInstance' && b.presetId === 12));
+      assert.deepEqual((await instances()).map((b) => b.angle), [90, 0]);
+    } finally {
+      await page.close();
+      await rm(join(root, 'projects', 'preset-instance-roundtrip.json'), { force: true });
+    }
+  });
+
+  await t.test('names and groups tracks, binds to Arena and Soul, and edits precise numbers in a floating panel', async () => {
+    const page = await openPage(project([
+      normal(1, { x: 100.123456, track: 0 }),
+      normal(2, { time: 80, track: 1 }),
+      normal(3, { kind: 'soulRed', x: 300, y: 320, duration: -1, resetPosition: true }),
+      normal(4, { kind: 'soulRed', x: 360, y: 320, time: 30, duration: -1, resetPosition: true })
+    ], { arena: { ...arena, tws: [{ prop: 'x', type: 'LINEAR', from: 320, to: 380, delay: 0, dur: 60 }] } }));
+    try {
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+      const screenshot = async name => {
+        if (process.env.UTEU_TRACK_EDIT_SCREENSHOTS) {
+          await page.screenshot({ path: join(process.env.UTEU_TRACK_EDIT_SCREENSHOTS, name + '.png') });
+        }
+      };
+      const track = page.locator('#bone-list [data-lane="0"]');
+      const row = track.locator('[data-id="1"]');
+      await track.locator('summary').click({ position: { x: 6, y: 8 } });
+      assert.equal(await row.isVisible(), false);
+      await track.locator('summary').click({ position: { x: 6, y: 8 } });
+      assert.equal(await row.isVisible(), true);
+      page.once('dialog', dialog => dialog.accept('移动轨'));
+      await track.getByRole('button', { name: '重命名轨道' }).click();
+      page.once('dialog', dialog => dialog.accept('跟随物体'));
+      await row.getByRole('button', { name: '重命名对象' }).click();
+      assert.match(await row.locator('.main').textContent(), /跟随物体/);
+      await row.locator('.main').click();
+      const picker = page.locator('#parent-binding-panel .object-picker');
+      await picker.locator(':scope > summary').click();
+      const otherTrack = picker.locator('.object-track').filter({ hasText: '轨道 2' });
+      assert.equal(await otherTrack.getByRole('button', { hidden: true }).isVisible(), false);
+      await otherTrack.locator('summary').click();
+      assert.equal(await otherTrack.getByRole('button').isVisible(), true);
+      await screenshot('track-groups');
+      await picker.getByRole('button', { name: 'Arena', exact: true }).click();
+      const pose = frame => page.evaluate(frame => {
+        const debug = window.__tlDebug;
+        debug.seek(frame);
+        const bone = debug.state.bones[0];
+        return { id: bone.parentBinding?.id, x: debug.view(bone).x, localX: bone.x };
+      }, frame);
+      const arenaStart = await pose(0);
+      const arenaMove = await pose(30);
+      assert.equal(arenaMove.id, 'arena');
+      assert.ok(Math.abs(arenaMove.x - arenaStart.x - 30) < 0.000001);
+
+      await picker.locator(':scope > summary').click();
+      await picker.getByRole('button', { name: '灵魂', exact: true }).click();
+      const soulMove = await pose(30);
+      const soulStart = await pose(0);
+      assert.equal(soulMove.id, 'soul');
+      assert.ok(Math.abs(soulMove.x - soulStart.x - 60) < 0.000001);
+      assert.ok(Math.abs(soulMove.x - arenaMove.x) < 0.000001);
+
+      const field = page.locator('#i-x');
+      const floating = page.getByRole('textbox', { name: '编辑数值' });
+      const display = () => field.evaluate(input =>
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').get.call(input));
+      assert.equal(await display(), '70.12');
+      const width = (await field.boundingBox()).width;
+      await field.dblclick();
+      assert.equal(await floating.inputValue(), '70.1235');
+      assert.equal((await field.boundingBox()).width, width);
+      await screenshot('floating-number');
+      await floating.press('Escape');
+      assert.ok(Math.abs((await pose(0)).localX - 70.123456) < 0.000001);
+      await field.dblclick();
+      await floating.fill('123.45678');
+      await floating.press('Enter');
+      assert.equal((await pose(0)).localX, 123.4568);
+      assert.equal(await display(), '123.46');
+      assert.equal((await field.boundingBox()).width, width);
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /Battle_MakeBone\(123\.4568,/);
+
+      await page.waitForFunction(() => JSON.parse(localStorage.getItem('uteu_v1')).bones[0].x === 123.4568);
+      const saved = await page.evaluate(() => localStorage.getItem('uteu_v1'));
+      await page.reload();
+      await page.waitForFunction(() => !!window.__tlDebug);
+      assert.match(await track.locator('summary').textContent(), /移动轨/);
+      assert.match(await row.locator('.main').textContent(), /跟随物体/);
+      assert.equal((await pose(30)).id, 'soul');
+      assert.equal((await pose(30)).localX, 123.4568);
+      const imported = JSON.parse(saved);
+      imported.trackNames[0] = '导入轨道';
+      page.once('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({
+        name: 'bound-track.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(imported))
+      });
+      await track.locator('summary').filter({ hasText: '导入轨道' }).waitFor();
+      assert.equal((await pose(30)).id, 'soul');
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  await t.test('scrubs number fields, evaluates expressions, snaps with Ctrl and plays the project-save effect', async () => {
+    const page = await openPage(project([normal(1, { angle: 0 })]));
+    try {
+      await page.locator('#bone-list [data-id="1"] .main').click();
+      const field = page.locator('#i-x');
+      assert.equal(await field.evaluate((el) => getComputedStyle(el).cursor), 'ns-resize');
+      const model = () => page.evaluate(() => window.__tlDebug.state.bones[0]);
+      const dragValue = async (pixels, modifier) => {
+        const box = await field.boundingBox();
+        const x = box.x + 10, y = box.y + box.height / 2;
+        if (modifier) await page.keyboard.down(modifier);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x, y - pixels, { steps: 4 });
+        await page.mouse.up();
+        if (modifier) await page.keyboard.up(modifier);
+      };
+      await dragValue(24);
+      assert.equal((await model()).x, 104);
+      await dragValue(60, 'Shift');
+      assert.equal((await model()).x, 105);
+      await dragValue(12, 'Control');
+      assert.equal((await model()).x, 125);
+      await field.dblclick();
+      const floating = page.getByRole('textbox', { name: '编辑数值' });
+      assert.equal(await floating.evaluate((el) => el.selectionEnd - el.selectionStart), 3);
+      await floating.press('Tab');
+      await dragValue(24);
+      assert.equal((await model()).x, 129);
+      await field.fill('(8 + 2) * 7 / 2 - 5');
+      await field.press('Enter');
+      assert.equal((await model()).x, 30);
+      await field.fill('10 / 0');
+      await field.press('Tab');
+      assert.equal(await field.inputValue(), '30');
+      await field.fill('100');
+      await field.press('Tab');
+      const canvas = await page.locator('#cv').boundingBox();
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      await page.keyboard.down('Control');
+      await page.mouse.move(canvas.x + 100 * zoom, canvas.y + 100 * zoom);
+      await page.mouse.down();
+      await page.mouse.move(canvas.x + 113 * zoom, canvas.y + 112 * zoom, { steps: 4 });
+      await page.mouse.up();
+      await page.keyboard.up('Control');
+      assert.deepEqual([(await model()).x, (await model()).y], [115, 115]);
+      assert.equal(await page.locator('#opt-snap').isChecked(), false);
+      await page.evaluate(() => {
+        document.querySelector('#export-name').value = 'shortcut-save';
+        const play = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          if (this.src.endsWith('/snd_save.wav')) window.saveSoundCount = (window.saveSoundCount || 0) + 1;
+          this.muted = true;
+          return play.call(this);
+        };
+      });
+      await field.fill('100 + (20 / 2)');
+      await field.press('Control+s');
+      await page.waitForFunction(() => window.saveSoundCount === 1 && document.querySelector('#stage').classList.contains('save-flash'));
+      assert.equal(JSON.parse(await readFile(join(root, 'projects', 'shortcut-save.json'), 'utf8')).bones[0].x, 110);
+    } finally { await page.close(); }
+  });
+});

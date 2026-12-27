@@ -1,0 +1,88 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod library;
+
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
+
+fn root(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_library(app: AppHandle) -> Result<library::Library, String> {
+    library::list(&root(&app)?)
+}
+
+#[tauri::command]
+async fn save_json(
+    app: AppHandle,
+    folder: String,
+    name: String,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    library::save(&root(&app)?, &folder, &name, &data)
+}
+
+#[tauri::command]
+async fn store_asset(
+    app: AppHandle,
+    project: String,
+    name: String,
+    base64: String,
+) -> Result<String, String> {
+    library::store(&root(&app)?, &project, &name, &library::decode(&base64)?)
+}
+
+#[tauri::command]
+async fn export_file(
+    window: tauri::WebviewWindow,
+    name: String,
+    base64: String,
+) -> Result<bool, String> {
+    let name = Path::new(&name)
+        .file_name()
+        .ok_or("缺少导出文件名")?
+        .to_string_lossy();
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_file_name(name.as_ref());
+    if name.to_lowercase().ends_with(".gml") {
+        dialog = dialog.add_filter("GameMaker Language", &["gml"]);
+    }
+    let Some(file) = dialog.save_file().await else {
+        return Ok(false);
+    };
+    library::replace(file.path(), &library::decode(&base64)?)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn open_library(app: AppHandle) -> Result<(), String> {
+    let path = root(&app)?;
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            list_library,
+            save_json,
+            store_asset,
+            export_file,
+            open_library
+        ])
+        .run(tauri::generate_context!())
+        .expect("UTEU-Bullet Editor failed to start");
+}

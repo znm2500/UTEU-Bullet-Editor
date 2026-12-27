@@ -1,0 +1,11487 @@
+import { boneDefinitions, specialKinds, isSoul, isMediaObject, numberField, integerField } from './definitions.js';
+import { desktop, notify } from './desktop.js';
+
+/* =========================================================================
+   UTEU-Bullet Editor · 桌面弹幕编辑器
+   - 房间坐标：640×480，原点左上
+   - Arena：中心 (x,y) + 半宽 left/right + 半高 up/down（与 battle_board 一致）
+   - 骨头：对齐 Battle_MakeBone 参数；两端贴图头部 + 6px 白色中段，length 为生成函数参数
+   - 导出：带 if (time == N) 的回合 Step_0.gml 片段
+   ========================================================================= */
+(async function () {
+  'use strict';
+
+
+  const GAME_W = 640, GAME_H = 480, GRID = 10, BONE_W = 6, HEAD_H = 10;
+  const TL_TICKS = 23, TL_LABEL_HEIGHT = 17, TL_PAD_R = 8;
+  let TL_RULER = TL_TICKS;
+  let TL_LANE = 34;
+  const STORAGE_KEY = 'uteu_v1';
+  const TYPE_COLORS = ['#ffffff', 'rgb(20,196,255)', 'rgb(248,148,29)', 'rgb(0,255,0)', '#ffff00'];
+
+  /* 工程贴图 spr_bone（14×10，横向骨骼） */
+  const BONE_SPRITE_SRC = 'spr_bone.png';
+  const boneImg = new Image();
+  let boneTinted = null;
+
+  function buildBoneTinted(img) {
+    const list = [];
+    for (let t = 0; t < TYPE_COLORS.length; t++) {
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0);
+      if (t !== 0) {
+        g.globalCompositeOperation = 'multiply';
+        g.fillStyle = TYPE_COLORS[t];
+        g.fillRect(0, 0, c.width, c.height);
+        g.globalCompositeOperation = 'destination-in';
+        g.drawImage(img, 0, 0);
+      }
+      list.push(c);
+    }
+    return list;
+  }
+
+  boneImg.onload = function () {
+    boneTinted = buildBoneTinted(boneImg);
+    draw();
+  };
+  boneImg.src = BONE_SPRITE_SRC;
+
+  const gmAssetRoot = 'assets/gm/';
+  const gmSprites = {
+    spr_gb: [36, 21, 4], spr_gb_beam: [0, 8, 1], spr_battle_soul: [8, 8, 2],
+    spr_battle_platform_green: [2, 4, 1], spr_battle_platform_purple: [2, 4, 1],
+    spr_soul_light: [301, 325, 1], spr_soul_guangbiao: [12, 4, 2], spr_bone_1: [0, 5, 1]
+  };
+  const gmImages = new Map();
+  const gmTints = new Map();
+  // 工程贴图只设置了横向切线，所有切片均为 Stretch。
+  const gmHorizontalSlices = { spr_gb_beam: [6, 0], spr_bone_1: [6, 6] };
+
+  function drawHorizontalSlices(sprite, x, y, width, height, left, right) {
+    if (width <= 0 || height <= 0) return;
+    const borderScale = Math.min(1, width / (left + right));
+    const leftWidth = left * borderScale;
+    const rightWidth = right * borderScale;
+    const centerWidth = width - leftWidth - rightWidth;
+    const sw = sprite.width;
+    const sh = sprite.height;
+    ctx.drawImage(sprite, 0, 0, left, sh, x, y, leftWidth, height);
+    if (centerWidth > 0) {
+      ctx.drawImage(sprite, left, 0, sw - left - right, sh, x + leftWidth, y, centerWidth, height);
+    }
+    if (right) ctx.drawImage(sprite, sw - right, 0, right, sh, x + width - rightWidth, y, rightWidth, height);
+  }
+
+  function drawGmSprite(name, frame = 0, sx = 1, sy = sx, color = null) {
+    const [ox, oy, frames] = gmSprites[name];
+    const key = name + '-' + clamp(Math.floor(frame), 0, frames - 1);
+    if (!gmImages.has(key)) {
+      const img = new Image();
+      img.onload = draw;
+      gmImages.set(key, img);
+      img.src = gmAssetRoot + key + '.png';
+    }
+    const img = gmImages.get(key);
+    if (!img.naturalWidth) return false;
+    let sprite = img;
+    if (color) {
+      const tint = key + ':' + color;
+      if (!gmTints.has(tint)) {
+        const layer = document.createElement('canvas');
+        layer.width = img.naturalWidth;
+        layer.height = img.naturalHeight;
+        const g = layer.getContext('2d');
+        g.drawImage(img, 0, 0);
+        g.globalCompositeOperation = 'multiply';
+        g.fillStyle = color;
+        g.fillRect(0, 0, layer.width, layer.height);
+        g.globalCompositeOperation = 'destination-in';
+        g.drawImage(img, 0, 0);
+        gmTints.set(tint, layer);
+      }
+      sprite = gmTints.get(tint);
+    }
+    const slice = gmHorizontalSlices[name];
+    if (slice) drawHorizontalSlices(sprite, -ox * sx, -oy * sy, sprite.width * sx, sprite.height * sy, ...slice);
+    else ctx.drawImage(sprite, -ox * sx, -oy * sy, sprite.width * sx, sprite.height * sy);
+    return true;
+  }
+
+  /* 背景参考：战斗界面底部两行 UI（已裁切，黑底透明），仅作排版参考 */
+  const UI_REF_Y = 396;
+  const UI_REF_SRC = 'ui_ref.png';
+  const uiRefImg = new Image();
+  let uiRefReady = false;
+  uiRefImg.onload = function () { uiRefReady = true; draw(); };
+  uiRefImg.src = UI_REF_SRC;
+
+  const DEFAULT_ARENA = { x: 320, y: 320, angle: 0, up: 65, down: 65, left: 65, right: 65, tws: [] };
+
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+
+  const DEFAULT_TIMELINE_TOTAL = 600;
+  function defaultCamera() {
+    const fields = boneDefinitions.camera.parameters;
+    return { ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.default ?? 0])),
+      id: 'camera', kind: 'camera', time: 0, duration: -1, tws: [], movable: true };
+  }
+
+  function cameraPoseData(source = {}) {
+    return {
+      x: finiteModNumber(source.x, 0), y: finiteModNumber(source.y, 0),
+      angle: finiteModNumber(source.angle, 0),
+      scale: Math.max(0.01, finiteModNumber(source.scale, finiteModNumber(source.scale_x, finiteModNumber(source.scale_y, 1))))
+    };
+  }
+
+  function cameraTracks(items) {
+    return (Array.isArray(items) ? items : []).flatMap(item => {
+      if (!item || !['x', 'y', 'angle', 'scale', 'scale_x'].includes(item.prop)) return [];
+      return [{ ...item, prop: item.prop === 'scale_x' ? 'scale' : item.prop }];
+    });
+  }
+
+  function initializeCamera(workspace, saved = workspace.camera) {
+    const cues = workspace.bones.filter(b => b.kind === 'camera').sort((a, b) => a.time - b.time);
+    workspace.bones = workspace.bones.filter(b => b.kind !== 'camera');
+    const source = saved || (cues[0]?.time === 0 ? cues.shift() : {});
+    const camera = { ...defaultCamera(), ...cameraPoseData(source), movable: source.movable !== false };
+    camera.tws = cameraTracks(source.tws).map(t => normalizeCustom(camera, t));
+    if (source.mods) camera.mods = normalizedMods({ mods: cameraTracks(source.mods) }, modHostProps(camera));
+    const legacy = (Array.isArray(source.cues) ? source.cues : []).concat(cues);
+    if (legacy.length) camera.cues = legacy.map(cue => ({ kind: 'camera', time: cue.time, ...cameraPoseData(cue) }));
+    workspace.camera = camera;
+  }
+
+  const sceneState = { total: DEFAULT_TIMELINE_TOTAL, arena: Object.assign({}, DEFAULT_ARENA, { tws: [] }),
+    camera: defaultCamera(), bones: [] };
+  let state = sceneState;
+  const fallbackSoul = { id: -1, kind: 'soulRed', time: 0, duration: -1, angle: 0, type: 0, tws: [] };
+
+  function effectiveSoulCues(embedded, timeOf = cue => cue.time, visible = () => true) {
+    const cues = new Map();
+    for (const cue of state.bones.filter(isSoul).concat(embedded)) {
+      if (visible(cue)) cues.set(timeOf(cue), cue);
+    }
+    return [...cues].map(([t, b]) => ({ b, t })).sort((a, b) => a.t - b.t);
+  }
+
+  function soulAtTime(time) {
+    const visible = previewVisibility();
+    return effectiveSoulCues(emissionSchedule().soulCues, undefined,
+      cue => cue.emissionRoot == null || soulIsVisible(cue, visible))
+      .findLast(cue => cue.t <= time)?.b || fallbackSoul;
+  }
+
+  function soulIsVisible(soul, visible = previewVisibility()) {
+    return !soul.hidden && visible(boneById(soul.emissionRoot) || soul);
+  }
+  let presetLibrary = [];
+  let settings = { grid: true, snap: false, snapStep: 10, angleSnap: false, angleStep: 15, twoPoint: false, twoPointAngle: false, showOut: false };
+  let zoom = 2;
+  let autoFit = true;
+  function fitZoom() {
+    const available = Math.min((stageEl.clientWidth - 32) / GAME_W, (stageEl.clientHeight - 32) / GAME_H);
+    return clamp(Math.floor(available * 4) / 4, 0.5, 1);
+  }
+  let dpr = 1;
+  let selected = new Set();
+  let arenaSelected = false;
+  let nextId = 1;
+  let undoStack = [];
+  let drag = null;
+  let dragRowId = null;
+  let clipboard = [];
+  let copiedTweens = [];
+  let curTime = 0;
+  let playing = false;
+  let playLast = 0;
+  let playSpeed = 1;
+  let tlZoom = 1;
+  let tlOffset = 0;
+  let tlDrag = null;
+  let tlHover = null;
+  let tlHoverBoneId = null;
+  let abA = null, abB = null;
+  const TL_H_KEY = 'uteu_tlh';
+  const TL_H_DEFAULT = Math.min(186, Math.max(132, Math.round(window.innerHeight * 0.20))), TL_H_MIN = 44;
+  let tlHeight = TL_H_DEFAULT;
+  const TL_TOTAL_KEY = 'uteu_tltotal';
+
+  const $ = (id) => document.getElementById(id);
+
+  /* ---------------- 工具 ---------------- */
+  const S = (v) => v / zoom;                                // 屏幕像素 -> 游戏单位
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  let canvasSnap = false;
+  const coordinateSnap = () => settings.snap || canvasSnap;
+  const snapAbs = (v) => coordinateSnap() ? Math.round(v / settings.snapStep) * settings.snapStep : Math.round(v);
+  /* 吸附以 Arena 左上角为基准 */
+  const snapV = (v, axis) => {
+    if (!coordinateSnap()) return Math.round(v);
+    const r = arenaRect();
+    const base = axis === 'y' ? r.y : r.x;
+    return Math.round((v - base) / settings.snapStep) * settings.snapStep + base;
+  };
+  const normAngle = (a) => { a = a % 360; return a < 0 ? a + 360 : a; };
+  const snapAngle = (a) => settings.angleSnap ? normAngle(Math.round(a / settings.angleStep) * settings.angleStep) : normAngle(a);
+  const pointDir = (x1, y1, x2, y2) => normAngle(Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI);
+  const fmt = (n) => Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
+
+  function boneById(id) { return id === 'camera' ? state.camera : state.bones.find(b => b.id === id); }
+  function primaryBone() {
+    for (const id of selected) { const b = boneById(id); if (b) return b; }
+    return null;
+  }
+  function halfVisible(b) { return (b.length + 10) / 2; }   // image_xscale=(length+10)/14，可见长度=length+10
+
+  /* ---------------- 缓动（对应 Anim_Init 的 ANIM_TWEEN / ANIM_EASE） ---------------- */
+  function easeOutBounce(t) {
+    if (t < 1 / 2.75) return 7.5625 * t * t;
+    if (t < 2 / 2.75) { t -= 1.5 / 2.75; return 7.5625 * t * t + 0.75; }
+    if (t < 2.5 / 2.75) { t -= 2.25 / 2.75; return 7.5625 * t * t + 0.9375; }
+    t -= 2.625 / 2.75;
+    return 7.5625 * t * t + 0.984375;
+  }
+
+  function easeIn(type, t, over) {
+    const s = 1.70158 * (over || 1);
+    switch (type) {
+      case 'LINEAR': return t;
+      case 'SINE': return 1 - Math.cos(t * Math.PI / 2);
+      case 'QUAD': return t * t;
+      case 'CUBIC': return t * t * t;
+      case 'QUART': return t * t * t * t;
+      case 'QUINT': return t * t * t * t * t;
+      case 'EXPO': return t === 0 ? 0 : Math.pow(2, 10 * (t - 1));
+      case 'CIRC': return -(Math.sqrt(1 - t * t) - 1);
+      case 'BACK': return t * t * ((s + 1) * t - s);
+      case 'ELASTIC': {
+        if (t === 0) return 0;
+        if (t === 1) return 1;
+        const p = 0.3, sh = p / 4;
+        return -Math.pow(2, 10 * (t - 1)) * Math.sin((t - 1 - sh) * (2 * Math.PI) / p);
+      }
+      case 'BOUNCE': return 1 - easeOutBounce(1 - t);
+    }
+    return t;
+  }
+
+  function easeOut(type, t, over) {
+    const s = 1.70158 * (over || 1);
+    switch (type) {
+      case 'LINEAR': return t;
+      case 'SINE': return Math.sin(t * Math.PI / 2);
+      case 'QUAD': return -t * (t - 2);
+      case 'CUBIC': { const u = t - 1; return u * u * u + 1; }
+      case 'QUART': { const u = t - 1; return -(u * u * u * u - 1); }
+      case 'QUINT': { const u = t - 1; return u * u * u * u * u + 1; }
+      case 'EXPO': return t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
+      case 'CIRC': return Math.sqrt(1 - (t - 1) * (t - 1));
+      case 'BACK': { const u = t - 1; return u * u * ((s + 1) * u + s) + 1; }
+      case 'ELASTIC': {
+        if (t === 0) return 0;
+        if (t === 1) return 1;
+        const p = 0.3, sh = p / 4;
+        return Math.pow(2, -10 * t) * Math.sin((t - sh) * (2 * Math.PI) / p) + 1;
+      }
+      case 'BOUNCE': return easeOutBounce(t);
+    }
+    return t;
+  }
+
+  function easeValue(type, ease, t) {
+    t = clamp(t, 0, 1);
+    if (ease === 'IN') return easeIn(type, t, 1);
+    if (ease === 'OUT') return easeOut(type, t, 1);
+    if (t < 0.5) return easeIn(type, t * 2, 1.525) / 2;
+    return 0.5 + easeOut(type, t * 2 - 1, 1.525) / 2;
+  }
+
+  const DEFAULT_BEZ = [0.25, 0.1, 0.25, 1];
+  const BEZ_PRESETS = [
+    ['线性', [0, 0, 1, 1]],
+    ['缓入', [0.42, 0, 1, 1]],
+    ['缓出', [0, 0, 0.58, 1]],
+    ['缓入缓出', [0.42, 0, 0.58, 1]],
+    ['强缓入', [0.7, 0, 1, 1]],
+    ['强缓出', [0, 0, 0.3, 1]],
+    ['回弹', [0.34, 1.56, 0.64, 1]],
+    ['慢启动', [0.6, 0.04, 0.98, 0.34]]
+  ];
+  function bezCoord(a, b, t) {
+    const u = 1 - t;
+    return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t;
+  }
+  function bezierEase(bez, p) {
+    const b = Array.isArray(bez) && bez.length === 4 ? bez : DEFAULT_BEZ;
+    p = clamp(p, 0, 1);
+    if (p <= 0) return 0;
+    if (p >= 1) return 1;
+    let lo = 0, hi = 1, t = p;
+    for (let i = 0; i < 24; i++) {
+      t = (lo + hi) / 2;
+      if (bezCoord(b[0], b[2], t) > p) hi = t; else lo = t;
+    }
+    return bezCoord(b[1], b[3], t);
+  }
+  function twBez(tw) {
+    return Array.isArray(tw && tw.bez) && tw.bez.length === 4 ? tw.bez : DEFAULT_BEZ;
+  }
+  /* 统一取一条缓动在进度 p 处的曲线值（CUSTOM 走贝塞尔，其余走原生缓动） */
+  function twEaseValue(tw, p) {
+    if (tw && tw.type === 'CUSTOM') return bezierEase(twBez(tw), p);
+    return easeValue(tw ? tw.type : 'LINEAR', tw ? tw.ease : 'IN', p);
+  }
+
+  function customAllowed(host, prop) {
+    return host.kind !== 'presetInstance' && !isEmitter(host) && modHostProps(host).includes(prop);
+  }
+  function normalizeCustom(host, tw, arena = false) {
+    if (tw.type !== 'CUSTOM') return tw;
+    if (!(arena ? ARENA_PROPS : modHostProps(host)).includes(tw.prop)) {
+      tw.type = 'CIRC';
+      return tw;
+    }
+    tw.bez = twBez(tw).map((value, i) => {
+      value = finiteModNumber(value, DEFAULT_BEZ[i]);
+      return i % 2 ? value : clamp(value, 0, 1);
+    });
+    return tw;
+  }
+
+  function tweenProgress(tw, dt) {
+    const d = Math.max(1, tw.dur || 1);
+    return clamp((dt - (tw.delay || 0)) / d, 0, 1);
+  }
+
+  /* 灵魂位置缓动的默认起点：接着上一条红/蓝灵魂的位置走，避免切换瞬间瞬移 */
+  let soulBaseGuard = new Set();
+  function soulContinuityBase(host, prop) {
+    if ((prop !== 'x' && prop !== 'y') || host.resetPosition || soulBaseGuard.has(host.id)) return null;
+    const cues = state.bones.filter(function (b) { return b.kind === 'soulRed' || b.kind === 'soulBlue'; })
+      .sort(function (a, b) { return (a.time || 0) - (b.time || 0) || a.id - b.id; });
+    const index = cues.findIndex(function (b) { return b.id === host.id; });
+    if (index <= 0) return null;
+    const prev = cues[index - 1];
+    soulBaseGuard.add(host.id);
+    const pose = localObjectPose(prev, Math.max(0, (host.time || 0) - (prev.time || 0)));
+    soulBaseGuard.delete(host.id);
+    return pose[prop];
+  }
+
+  /* 缓动的初始值：显式 from 优先，否则取宿主生成时的属性值 */
+  function twBase(host, prop, baseOnly = false) {
+    if (host !== state.arena) {
+      const mode = boneMode(host);
+      if (isSoul(host)) {
+        const base = soulContinuityBase(host, prop);
+        if (base !== null) return base;
+      }
+      if (mode.edge) {
+        const [axis, side, sign, angle] = mode.edge;
+        if (prop === 'angle') return angle + (host.emissionAngle ?? 0);
+        if (prop === axis) {
+          const a = arenaView(host.time, !baseOnly);
+          const edge = mode.definition.placement[axis];
+          return a[axis] + sign * (a[side] - (edge.addHalfLength ? host.length / 2 : 0) - (edge.inset ?? 0)) +
+          (host.loopEdgeOffset ?? 0);
+        }
+        if (prop === (axis === 'x' ? 'hspeed' : 'vspeed')) return 0;
+      }
+      if (mode.pair && prop === 'angle') return mode.definition.parameters.angle.default + (host.emissionAngle ?? 0);
+      if (mode.pair && PAIR_LENGTH_KEYS.includes(prop)) {
+        return Math.max(0, host[prop] ?? pairParts(host)[PAIR_LENGTH_KEYS.indexOf(prop)].length);
+      }
+      return host[prop] ?? mode.definition.parameters[prop]?.default ?? 0;
+    }
+    return host[prop] || 0;
+  }
+  function twStart(host, tw, baseOnly = false) {
+    return typeof tw.from === 'number' ? tw.from : twBase(host, tw.prop, baseOnly);
+  }
+  /* 把某个属性的缓动整体平移 delta（to 与显式 from 一起动），曲线形状不变 */
+  function shiftTw(host, prop, delta) {
+    if (!delta) return;
+    (Array.isArray(host.tws) ? host.tws : []).forEach(function (t) {
+      if (!t || t.prop !== prop) return;
+      t.to += delta;
+      if (typeof t.from === 'number') t.from += delta;
+    });
+  }
+
+  /* 轨迹手柄编辑各轴最后结束的一项；同时结束时取队列中靠后的项。 */
+  function lastTween(b, prop) {
+    let last = null;
+    for (const t of b.tws || []) {
+      if (t && t.prop === prop && (!last || twSpan(t).e >= twSpan(last).e)) last = t;
+    }
+    return last;
+  }
+  function xTw(b) {
+    return lastTween(b, 'x');
+  }
+  function yTw(b) {
+    return lastTween(b, 'y');
+  }
+
+  /* 统一一条缓动的字段（旧存档兼容） */
+  function normTw(b, t) {
+    const o = Object.assign({ prop: 'x', dur: 60, delay: 0, type: 'CIRC', ease: 'OUT' }, t || {});
+    if (!boneTweenProps(b).some(function ([key]) { return key === o.prop; })) o.prop = 'angle';
+    if (typeof o.to !== 'number') o.to = twBase(b, o.prop);
+    if (typeof o.from === 'number' && isFinite(o.from)) o.from = o.from;
+    else delete o.from;
+    delete o.tx;
+    delete o.ty;
+    o.dur = Math.max(1, Math.round(o.dur || 1));
+    o.delay = Math.max(0, Math.round(o.delay || 0));
+    return normalizeCustom(b, o);
+  }
+
+  /* 旧版单一位置缓动（tx/ty）拆成 x、y 两条 */
+  function legacyPosTws(b, t) {
+    const base = {
+      dur: t.dur === undefined ? 60 : t.dur,
+      delay: t.delay || 0,
+      type: t.type || 'CIRC',
+      ease: t.ease || 'OUT'
+    };
+    const out = [];
+    out.push(normTw(b, Object.assign({}, base, {
+      prop: 'x', to: typeof t.tx === 'number' ? t.tx : b.x + 120
+    })));
+    out.push(normTw(b, Object.assign({}, base, {
+      prop: 'y', to: typeof t.ty === 'number' ? t.ty : b.y
+    })));
+    return out;
+  }
+
+  /* 战斗框位置、角度和四边宽度 */
+  const ARENA_PROPS = ['x', 'y', 'angle', 'up', 'down', 'left', 'right'];
+  function normArenaTw(a, t) {
+    const o = Object.assign({ prop: 'x', dur: 60, delay: 0, type: 'CIRC', ease: 'OUT' }, t || {});
+    if (ARENA_PROPS.indexOf(o.prop) < 0) o.prop = 'x';
+    if (typeof o.to !== 'number') o.to = a[o.prop];
+    if (typeof o.from === 'number' && isFinite(o.from)) o.from = o.from;
+    else delete o.from;
+    delete o.tx;
+    delete o.ty;
+    o.dur = Math.max(1, Math.round(o.dur || 1));
+    o.delay = Math.max(0, Math.round(o.delay || 0));
+    return normalizeCustom(a, o, true);
+  }
+  const formulaArity = new Map(Object.entries({ sin: 1, cos: 1, tan: 1, abs: 1, min: 2, max: 2, clamp: 3, floor: 1, ceil: 1, round: 1, sqrt: 1, pow: 2, lerp: 3, sign: 1, random: 1, random_range: 2, irandom: 1, irandom_range: 2, choose: 1 }));
+  const ARENA_ALIAS = { ax: 'x', ay: 'y', aangle: 'angle', aup: 'up', adown: 'down', aleft: 'left', aright: 'right' };
+  const BONE_REF_RE = /^b(\d+)\.(x|y|angle|length|hspeed|vspeed|rotate)$/;
+
+  const MOD_LABELS = { formula: '公式', random: '随机' };
+  const MOD_SPEED = { x: 'hspeed', y: 'vspeed', angle: 'rotate' };
+  const MOD_BONE_PROPS = ['x', 'y', 'angle', 'length', 'hspeed', 'vspeed', 'rotate'];
+
+  function modHostProps(host) {
+    if (!host) return [];
+    if (host === state.arena) return ARENA_PROPS;
+    if (host.kind === 'camera') return ['x', 'y', 'angle', 'scale'];
+    if (['parent', 'loop', 'presetInstance'].includes(host.kind) || isEmitter(host)) return ['x', 'y', 'angle'];
+    if (host.templateMotion ||
+        (specialKinds.has(host.kind) && !['platform', 'texture'].includes(host.kind))) return [];
+    const supported = boneTweenProps(host).map(([prop]) => prop);
+    const allowed = boneMode(host).pair ? ['hspeed', 'vspeed', 'rotate'] : MOD_BONE_PROPS;
+    return allowed.filter(prop => supported.includes(prop));
+  }
+
+  function finiteModNumber(value, fallback) {
+    return value !== null && value !== '' && Number.isFinite(Number(value)) ? Number(value) : fallback;
+  }
+
+  function normalizedMods(host, props = modHostProps(host)) {
+    const mods = [];
+    const ids = new Set();
+    for (const raw of Array.isArray(host.mods) ? host.mods : []) {
+      if (!raw || !props.includes(raw.prop) || !Object.hasOwn(MOD_LABELS, raw.kind)) continue;
+      const integer = (value, fallback, min) => clamp(Math.round(finiteModNumber(value, fallback)), min, 60000);
+      let id = integer(raw.id, 1, 1);
+      while (ids.has(id)) id++;
+      ids.add(id);
+      const kind = raw.kind;
+      const interval = integer(raw.interval, 12, 1);
+      mods.push({
+        id, kind, prop: raw.prop,
+        delay: integer(raw.delay ?? raw.start, 0, 0),
+        dur: integer(raw.dur, 60, 0),
+        weight: finiteModNumber(raw.weight, 1),
+        fadein: integer(raw.fadein ?? raw.fadeIn, 0, 0),
+        fadeout: integer(raw.fadeout ?? raw.fadeOut, 0, 0),
+        expr: typeof raw.expr === 'string' ? raw.expr : 'sin(t * 0.2) * 3',
+        min: finiteModNumber(raw.min ?? raw.clampMin, null), max: finiteModNumber(raw.max ?? raw.clampMax, null),
+        interval, smooth: Math.min(interval, integer(raw.smooth, 4, 0)),
+        dist: Math.max(0, finiteModNumber(raw.dist, 2))
+      });
+    }
+    return mods;
+  }
+
+  function modDuration(mod, host) {
+    if (mod.dur) return mod.dur;
+    return host === state.arena || host === state.camera ? Math.max(0, timelineTotal() - mod.delay) :
+      Number.isFinite(objectLifespan(host)) ? Math.max(0, objectLifespan(host) - mod.delay) : Infinity;
+  }
+
+  function hash01(x) {
+    const s = Math.sin(x * 127.1 + 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+  /* ---- 受限公式：tokenizer / parser / 求值 / 转译 GML ---- */
+  function formulaTokens(src) {
+    const out = [];
+    let i = 0;
+    while (i < src.length) {
+      const c = src[i];
+      if (/\s/.test(c)) { i++; continue; }
+      if (/[0-9.]/.test(c)) {
+        const match = /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i.exec(src.slice(i));
+        const n = match ? Number(match[0]) : NaN;
+        if (!Number.isFinite(n)) throw new Error('数字格式错误');
+        out.push({ t: 'num', v: n });
+        i += match[0].length;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(c)) {
+        let j = i;
+        while (j < src.length && /[A-Za-z0-9_.]/.test(src[j])) j++;
+        out.push({ t: 'id', v: src.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if ('+-*/%^(),'.indexOf(c) >= 0) { out.push({ t: c }); i++; continue; }
+      throw new Error('非法字符 ' + c);
+    }
+    return out;
+  }
+  function parseFormulaSrc(src) {
+    const ts = formulaTokens(src);
+    let i = 0;
+    const peek = function () { return ts[i]; };
+    const next = function () { return ts[i++]; };
+    const expect = function (t) {
+      const x = next();
+      if (!x || x.t !== t) throw new Error('缺少 ' + t);
+      return x;
+    };
+    function parseExpr() {
+      let a = parseTerm();
+      while (peek() && (peek().t === '+' || peek().t === '-')) {
+        const op = next().t;
+        a = { t: 'op', op: op, a: a, b: parseTerm() };
+      }
+      return a;
+    }
+    function parseTerm() {
+      let a = parseUnary();
+      while (peek() && (peek().t === '*' || peek().t === '/' || peek().t === '%')) {
+        const op = next().t;
+        a = { t: 'op', op: op, a: a, b: parseUnary() };
+      }
+      return a;
+    }
+    function parseUnary() {
+      if (peek() && peek().t === '-') { next(); return { t: 'neg', a: parseUnary() }; }
+      if (peek() && peek().t === '+') { next(); return parseUnary(); }
+      return parsePower();
+    }
+    function parsePower() {
+      const a = parsePrimary();
+      if (peek() && peek().t === '^') { next(); return { t: 'op', op: '^', a: a, b: parseUnary() }; }
+      return a;
+    }
+    function parsePrimary() {
+      const x = next();
+      if (!x) throw new Error('公式不完整');
+      if (x.t === 'num') return { t: 'num', v: x.v };
+      if (x.t === '(') { const a = parseExpr(); expect(')'); return a; }
+      if (x.t === 'id') {
+        if (peek() && peek().t === '(') {
+          next();
+          const args = [];
+          if (peek() && peek().t !== ')') {
+            args.push(parseExpr());
+            while (peek() && peek().t === ',') { next(); args.push(parseExpr()); }
+          }
+          expect(')');
+          return { t: 'call', name: x.v, args: args };
+        }
+        return { t: 'var', name: x.v };
+      }
+      throw new Error('意外的符号');
+    }
+    const ast = parseExpr();
+    if (i < ts.length) throw new Error('公式有多余内容');
+    return ast;
+  }
+  const formulaCache = new Map();
+  function parseFormula(src) {
+    const key = String(src || '');
+    if (formulaCache.has(key)) return formulaCache.get(key);
+    let res;
+    try {
+      if (key.length > 512) throw new Error('公式最多 512 个字符');
+      const ast = parseFormulaSrc(key);
+      validateFormulaAst(ast);
+      res = { ast, err: null };
+    }
+    catch (e) { res = { ast: null, err: e.message || String(e) }; }
+    if (formulaCache.size >= 256) formulaCache.clear();
+    formulaCache.set(key, res);
+    return res;
+  }
+  function formulaFn(name, args, random = Math.random) {
+    function randomInteger(first, last) {
+      const low = Math.floor(Math.min(first, last));
+      const high = Math.floor(Math.max(first, last));
+      return low + Math.floor(random() * (high - low + 1));
+    }
+    switch (name) {
+      case 'sin': return Math.sin(args[0]);
+      case 'cos': return Math.cos(args[0]);
+      case 'tan': return Math.tan(args[0]);
+      case 'abs': return Math.abs(args[0]);
+      case 'min': return Math.min.apply(null, args);
+      case 'max': return Math.max.apply(null, args);
+      case 'clamp': return Math.min(args[2], Math.max(args[1], args[0]));
+      case 'floor': return Math.floor(args[0]);
+      case 'ceil': return Math.ceil(args[0]);
+      case 'round': return Math.round(args[0]);
+      case 'sqrt': return Math.sqrt(Math.max(0, args[0]));
+      case 'pow': return Math.pow(args[0], args[1]);
+      case 'lerp': return args[0] + (args[1] - args[0]) * args[2];
+      case 'sign': return Math.sign(args[0]) || 0;
+      case 'random': return random() * (args[0] ?? 1);
+      case 'random_range': return args[0] + random() * (args[1] - args[0]);
+      case 'irandom': return randomInteger(0, args[0]);
+      case 'irandom_range': return randomInteger(args[0], args[1]);
+      case 'choose': return args[Math.floor(random() * args.length)];
+    }
+    return 0;
+  }
+  function evalFormulaAst(node, ctx) {
+    if (!node) return 0;
+    switch (node.t) {
+      case 'num': return node.v;
+      case 'var': return ctx.var(node.name);
+      case 'neg': return -evalFormulaAst(node.a, ctx);
+      case 'op': {
+        const a = evalFormulaAst(node.a, ctx);
+        const b = evalFormulaAst(node.b, ctx);
+        if (node.op === '+') return a + b;
+        if (node.op === '-') return a - b;
+        if (node.op === '*') return a * b;
+        if (node.op === '/') return b === 0 ? (ctx.strictDivision ? NaN : 0) : a / b;
+        if (node.op === '%') return b === 0 ? (ctx.strictDivision ? NaN : 0) : a % b;
+        if (node.op === '^') return Math.pow(a, b);
+        return 0;
+      }
+      case 'call': {
+        if (!formulaArity.has(node.name)) return 0;
+        return formulaFn(node.name, node.args.map(arg => evalFormulaAst(arg, ctx)), ctx.random);
+      }
+    }
+    return 0;
+  }
+
+  function validateFormulaAst(node, extra = []) {
+    if (node.t === 'var' && !['t', 'time', 'pi', 'e', 'scale', ...extra, ...MOD_BONE_PROPS, ...ARENA_PROPS].includes(node.name) &&
+        !Object.hasOwn(ARENA_ALIAS, node.name) && !BONE_REF_RE.test(node.name)) {
+      throw new Error('未知变量 ' + node.name);
+    }
+    if (node.t === 'call') {
+      const arity = formulaArity.get(node.name);
+      const actual = node.args.length;
+      if (arity === undefined) throw new Error('未知函数 ' + node.name);
+      if (node.name === 'random' ? actual > 1 :
+          ['min', 'max', 'choose'].includes(node.name) ? actual < arity : actual !== arity) {
+        throw new Error(node.name + ' 的参数数量不正确');
+      }
+      node.args.forEach(arg => validateFormulaAst(arg, extra));
+    }
+    if (node.a) validateFormulaAst(node.a, extra);
+    if (node.b) validateFormulaAst(node.b, extra);
+  }
+
+  function modValue(mod, dt, host) {
+    const local = dt - mod.delay;
+    const duration = modDuration(mod, host);
+    if (local < 0 || local > duration) return 0;
+    let raw;
+    if (mod.kind === 'formula') {
+      const ast = parseFormula(mod.expr).ast;
+      if (!ast) return 0;
+      raw = evalFormulaAst(ast, { var(name) {
+        if (name === 't') return local;
+        const time = twHostStart(host) + dt;
+        if (name === 'time') return time;
+        if (name === 'pi') return Math.PI;
+        if (name === 'e') return Math.E;
+        if (Object.hasOwn(ARENA_ALIAS, name)) return tweenValue(state.arena, ARENA_ALIAS[name], time);
+        const ref = BONE_REF_RE.exec(name);
+        if (!ref) return finiteModNumber(host[name], 0);
+        const other = boneById(Number(ref[1]));
+        if (!other) return 0;
+        const age = time - other.time;
+        if (age < 0 || (other.kind !== 'presetInstance' && age >= objectLifespan(other))) return 0;
+        return tweenValue(other, ref[2], age, exportSpeed(other, ref[2]), false);
+      } });
+      if (!Number.isFinite(raw)) raw = 0;
+      if (mod.min !== null) raw = Math.max(mod.min, raw);
+      if (mod.max !== null) raw = Math.min(mod.max, raw);
+    } else {
+      const interval = mod.smooth ? mod.interval : 1;
+      const k = Math.floor(local / interval);
+      const sample = index => (hash01(mod.id * 131.7 + index * 17.31) * 2 - 1) * mod.dist;
+      const next = sample(k);
+      raw = mod.smooth ? formulaFn('lerp', [sample(k - 1), next, Math.min(1, (local - k * interval) / mod.smooth)]) : next;
+    }
+    const inWeight = mod.fadein ? Math.min(1, local / mod.fadein) : 1;
+    const outWeight = mod.fadeout ? Math.min(1, (duration - local) / mod.fadeout) : 1;
+    return raw * mod.weight * inWeight * outWeight;
+  }
+
+  function modOffset(host, prop, dt) {
+    let total = 0;
+    for (const mod of host.mods || []) {
+      if (mod.prop === prop) total += modValue(mod, dt, host);
+    }
+    return total;
+  }
+
+  /* 预览时刻的框参数（未缓动的属性取基准值） */
+  function arenaView(time = curTime, includeMods = true) {
+    const a = state.arena;
+    return Object.fromEntries(ARENA_PROPS.map(function (key) {
+      return [key, tweenValue(a, key, time) + (includeMods ? modOffset(a, key, time) : 0)];
+    }));
+  }
+
+  /* ---------------- 时间轴 / 预览视图 ---------------- */
+  function objectLifespan(b) {
+    if (b === state.camera) return Infinity;
+    if (b.kind === 'camera') return 1;
+    if (Number.isSafeInteger(b.timelineCut)) return b.timelineCut;
+    if (isSoul(b)) return Infinity;
+    if (b.kind === 'audio') return audioEndFrame(b) - b.time;
+    if (b.kind === 'loop') return Math.min(b.duration < 0 ? Infinity : b.duration,
+      emissionBuilding ? Infinity : (emissionSchedule(), loopSpans.get(b.id) ?? 1));
+    if (b.kind === 'presetInstance') {
+      if (b.duration >= 0) return b.duration;
+      if (emissionBuilding) return Infinity;
+      const children = emissionSchedule().presetInstances.get(b.id) || [];
+      return children.reduce((duration, child) =>
+        Math.max(duration, child.time - b.time + (isSoul(child) ? 1 : objectLifespan(child))), 1);
+    }
+    if (b.duration < 0) return Infinity;
+    if (b.kind === 'boneWall') return b.duration + 2 * b.pause + 24;
+    if (b.kind === 'blaster') return blasterLifespan(b);
+    return b.duration;
+  }
+
+  function boneEnd(b) {
+    const life = objectLifespan(b);
+    return b.time + (Number.isFinite(life) ? life : 0);
+  }
+  /* 总长由用户设定；骨头/缓动超出总长时不会自动加长总长 */
+  function timelineTotal() { return state.total ?? DEFAULT_TIMELINE_TOTAL; }
+
+  const timeUnitLabels = { frames: '帧', seconds: '秒', beats: '拍' };
+  function timeUnit() {
+    return Object.hasOwn(timeUnitLabels, sceneState.timeUnit) ? sceneState.timeUnit : 'frames';
+  }
+  function timeUnitLabel() { return timeUnitLabels[timeUnit()]; }
+
+  // Beat coordinates are continuous across tempo changes and are zero-based.
+  function tempoCoordinate(value, inverse = false, tempos = state.tempos) {
+    let frame = 0, beat = 0, bpm = 120;
+    for (const tempo of tempos || []) {
+      const nextBeat = beat + (tempo.frame - frame) * bpm / 3600;
+      if (value < (inverse ? nextBeat : tempo.frame)) break;
+      frame = tempo.frame;
+      beat = nextBeat;
+      bpm = tempo.bpm;
+    }
+    return inverse ? frame + (value - beat) * 3600 / bpm : beat + (value - frame) * bpm / 3600;
+  }
+
+  function timeCoordinate(frame) {
+    return timeUnit() === 'seconds' ? frame / 60 : timeUnit() === 'beats' ? tempoCoordinate(frame) : frame;
+  }
+
+  function coordinateFrame(value) {
+    return timeUnit() === 'seconds' ? value * 60 : timeUnit() === 'beats' ? tempoCoordinate(value, true) : value;
+  }
+
+  function timeInputValue(frames, start = 0) {
+    if (!Number.isFinite(frames)) return '';
+    if (frames < 0) return String(frames);
+    const value = timeCoordinate(start + frames) - timeCoordinate(start);
+    return String(Number(value.toFixed(7)));
+  }
+
+  function readTimeValue(input, start = 0, fallback = NaN) {
+    if (String(input).trim() === '') return fallback;
+    const value = Number(input);
+    if (!Number.isFinite(value)) return fallback;
+    if (value < 0) return Math.round(value);
+    return Math.round(coordinateFrame(timeCoordinate(start) + value) - start);
+  }
+
+  function timeText(frames, start = 0) {
+    if (!Number.isFinite(frames)) return '∞';
+    const value = Number(timeInputValue(frames, start));
+    return fmt(value) + (timeUnit() === 'frames' ? 'f' : timeUnit() === 'seconds' ? 's' : '拍');
+  }
+
+  function configureTimeInput(input, value, start = 0, min = 0, max = Infinity) {
+    input.step = timeUnit() === 'frames' ? '1' : 'any';
+    input.min = timeInputValue(min, start);
+    input.max = timeInputValue(max, start);
+    setVal(input, timeInputValue(value, start));
+  }
+  /* 预览时刻相对生成时刻经过的帧数（限制在存活区间内） */
+  function viewDt(b) {
+    let dt = curTime - b.time;
+    if (dt < 0) dt = 0;
+    dt = Math.min(dt, objectLifespan(b));
+    return dt;
+  }
+  /* 某个速度属性在 dt 帧时的值（无缓动时取生成值） */
+  function twSpan(tw) {
+    const s = Math.max(0, tw.delay || 0);
+    return { s: s, e: s + Math.max(1, tw.dur || 1) };
+  }
+  function speedAt(b, prop, f, includeMods = true) {
+    return tweenValue(b, prop, f) + (includeMods ? modOffset(b, prop, f) : 0);
+  }
+  /* 速度按帧积分成位移（与游戏里每步 hspeed/vspeed/rotate 累加一致） */
+  function integrateSpeed(b, prop, f0, f1, includeMods = true) {
+    if (f1 <= f0) return 0;
+    if (!(b.tws || []).some(t => t && t.prop === prop) && (!includeMods || !(b.mods || []).some(m => m.prop === prop))) {
+      return twBase(b, prop) * (f1 - f0);
+    }
+    const controlled = (b.mods || []).some(mod => mod.prop === prop || exportSpeed(b, mod.prop) === prop) ||
+      (b.tws || []).some(t => t.type === 'CUSTOM' && (t.prop === prop || exportSpeed(b, t.prop) === prop));
+    if (controlled && includeMods) {
+      let sum = 0;
+      for (let frame = f0; frame < f1; frame++) sum += speedAt(b, prop, frame) * Math.min(1, f1 - frame);
+      return sum;
+    }
+    const n = Math.max(1, Math.min(600, Math.ceil(f1 - f0)));
+    const step = (f1 - f0) / n;
+    let acc = 0;
+    for (let i = 0; i < n; i++) acc += speedAt(b, prop, f0 + (i + 0.5) * step, includeMods) * step;
+    return acc;
+  }
+  function travel(b, prop, dt) { return integrateSpeed(b, prop, 0, dt); }
+
+  /* 位置/角度：引擎里 Anim_Step 每帧绝对赋值，缓动期间速度被覆盖；
+     延迟段照常按速度移动（缓动开始时瞬间跳到初始值）；缓动结束后速度从终值继续累加 */
+  function tweenValue(b, prop, dt, speedProp, includeSpeedMods = true) {
+    if (b.templateMotion && isMotionProperty(prop)) {
+      return templateMotionValue(b.templateMotion, prop, dt);
+    }
+    let active = null;
+    let finished = null;
+    let end = 0;
+    for (const t of b.tws || []) {
+      if (!t || t.prop !== prop) continue;
+      const span = twSpan(t);
+      if (dt < span.s) continue;
+      if (dt <= span.e) active = t;
+      else if (span.e >= end) {
+        end = span.e;
+        finished = t;
+      }
+    }
+    if (active) {
+      const start = twStart(b, active, !includeSpeedMods);
+      return start + (active.to - start) * twEaseValue(active, tweenProgress(active, dt));
+    }
+    /* 灵魂位置缓动只在区间内接管；区间结束后交还控制权，坐标重新生效 */
+    const value = finished
+      ? (isSoul(b) && (prop === 'x' || prop === 'y') ? (b[prop] ?? twBase(b, prop, !includeSpeedMods)) : finished.to)
+      : twBase(b, prop, !includeSpeedMods);
+    return value + (speedProp ? integrateSpeed(b, speedProp, end, dt, includeSpeedMods) : 0);
+  }
+  const presetPoseCache = new Map();
+
+  function presetPoseAt(host, time) {
+    const cached = presetPoseCache.get(host);
+    if (cached?.time === time) return cached.pose;
+    const dt = time - host.time;
+    const pose = ['x', 'y', 'angle'].map(prop => modOffset(host, prop, dt));
+    presetPoseCache.set(host, { time, pose });
+    return pose;
+  }
+
+  function supportsPresetPose(bone) {
+    return !specialKinds.has(bone.kind) || ['platform', 'texture'].includes(bone.kind);
+  }
+
+  function localObjectPose(bone, dt) {
+    const x = tweenValue(bone, 'x', dt, 'hspeed') + modOffset(bone, 'x', dt);
+    const y = tweenValue(bone, 'y', dt, 'vspeed') + modOffset(bone, 'y', dt);
+    const angle = bone.kind === 'solid' ? -tweenValue(bone, 'angleZ', dt, 'rotateZ') - modOffset(bone, 'angleZ', dt) :
+      tweenValue(bone, 'angle', dt, bone.kind === 'circle' ? null : 'rotate') + modOffset(bone, 'angle', dt);
+    if (bone.kind === 'blaster') return blasterPose({ src: bone, dt });
+    if (bone.kind === 'boneWall') {
+      const pose = wallGeometry(bone, bone.time + dt);
+      return transformObjectPose(pose, bone.loopWallTransform);
+    }
+    const parent = bone.presetModHost;
+    if (!parent) return { x, y, angle: -angle };
+    const [dx, dy, da] = presetPoseAt(parent, bone.time + dt);
+    const point = rotatePoint(x - parent.x, y - parent.y, da);
+    return { x: parent.x + point.x + dx, y: parent.y + point.y + dy, angle: -(angle + da) };
+  }
+
+  function shiftBoundPose(bone, dx, dy, da) {
+    bone.x += dx;
+    bone.y += dy;
+    shiftTw(bone, 'x', dx);
+    shiftTw(bone, 'y', dy);
+    if (bone.kind === 'solid') {
+      bone.angleZ -= da;
+      shiftTw(bone, 'angleZ', -da);
+    } else {
+      bone.angle += da;
+      shiftTw(bone, 'angle', da);
+    }
+  }
+
+  function canBindObject(b) {
+    return Boolean(b && b.kind !== 'camera' && !isSoul(b));
+  }
+
+  function isSceneParent(id) {
+    return id === 'arena' || id === 'soul';
+  }
+
+  function sceneParentPose(id, time, live = false) {
+    const arena = arenaView(time);
+    if (id === 'arena') return { x: arena.x, y: arena.y, angle: -arena.angle };
+    if (live && playing && time === curTime && soulPreview) {
+      return { x: soulPreview.x, y: soulPreview.y, angle: 0 };
+    }
+    const soul = emissionBuilding
+      ? effectiveSoulCues([]).findLast(cue => cue.t <= time)?.b
+      : soulAtTime(time);
+    if (!soul || soul === fallbackSoul || soul.kind === 'soulGravity') return { x: arena.x, y: arena.y, angle: 0 };
+    const pose = localObjectPose(soul, Math.max(0, time - soul.time));
+    return { x: pose.x, y: pose.y, angle: 0 };
+  }
+
+  function relativeParentPose(reference, current) {
+    const rotation = reference.angle - current.angle;
+    const rotated = rotatePoint(reference.x, reference.y, rotation);
+    return { x: current.x - rotated.x, y: current.y - rotated.y, angle: rotation };
+  }
+
+  function bindingTransform(bone, time, visiting = new Set(), live = false) {
+    const own = objectBindingTransform(bone, time, visiting, live);
+    const outer = bone.outerBindingHost && bindingTransform(bone.outerBindingHost, time, visiting, live);
+    if (!own || !outer) return own || outer;
+    const point = rotatePoint(own.x, own.y, outer.angle);
+    return { x: point.x + outer.x, y: point.y + outer.y, angle: own.angle + outer.angle };
+  }
+
+  function objectBindingTransform(bone, time, visiting, live) {
+    const binding = bone.parentBinding;
+    if (isSceneParent(binding?.id) && !bone.parentFollower) {
+      if (time < binding.at || bone.kind === 'audio') return null;
+      return relativeParentPose(binding.pose, sceneParentPose(binding.id, time, live));
+    }
+    const parent = bone.parentFollower || bone.boundInstance || (binding && boneById(binding.id));
+    if (!parent || !canBindObject(parent) || visiting.has(parent) || bone.kind === 'audio') return null;
+    const start = Math.max(parent.time, bone.parentFollower ? parent.time : binding.at + (parent.time - (binding.parentStart ?? parent.time)));
+    const age = objectLifespan(parent);
+    if (time < start || parent.time + age <= start) return null;
+    const now = Math.min(time, parent.time + Math.max(0, age - 1));
+    const reference = bone.parentFollower ? localObjectPose(parent, 0) : binding.pose;
+    if (!reference) return null;
+    const current = worldObjectPose(parent, now, visiting, live);
+    return relativeParentPose(reference, current);
+  }
+
+  function transformObjectPose(pose, transform) {
+    if (!transform) return pose;
+    const rotated = rotatePoint(pose.x, pose.y, transform.angle);
+    return { x: rotated.x + transform.x, y: rotated.y + transform.y, angle: pose.angle - transform.angle };
+  }
+
+  function worldObjectPose(bone, time, visiting = new Set(), live = false) {
+    const dt = Math.max(0, Math.min(time - bone.time, objectLifespan(bone)));
+    const pose = localObjectPose(bone, dt);
+    if (visiting.has(bone)) return pose;
+    visiting.add(bone);
+    const result = transformObjectPose(pose, bindingTransform(bone, time, visiting, live));
+    visiting.delete(bone);
+    return result;
+  }
+
+  const lastBoundAudioTime = new WeakMap();
+  function syncBoundAudioTimes() {
+    const resolved = new Set();
+    function update(bone) {
+      if (resolved.has(bone)) return;
+      resolved.add(bone);
+      const relation = bone.parentBinding;
+      const parent = relation && boneById(relation.id);
+      if (bone.kind !== 'audio' || !parent || !Number.isFinite(relation.offset)) return;
+      update(parent);
+      const last = lastBoundAudioTime.get(bone);
+      if (last !== undefined && last !== bone.time) relation.offset = bone.time - parent.time;
+      bone.time = Math.max(0, parent.time + relation.offset);
+      lastBoundAudioTime.set(bone, bone.time);
+    }
+    state.bones.forEach(update);
+  }
+
+  /* 透明度缓动：只有声明了 alpha 参数的对象参与，其它对象恒为 1 */
+  function boneAlpha(b, dt) {
+    if (!boneMode(b).definition.parameters?.alpha) return 1;
+    return clamp(tweenValue(b, 'alpha', dt) + modOffset(b, 'alpha', dt), 0, 1);
+  }
+
+  /* 骨头在 curTime 时刻的显示状态；编辑时写回 b 的生成值 */
+  function boneView(b) {
+    const dt = viewDt(b);
+    return {
+      id: b.id,
+      ...worldObjectPose(b, b.time + dt, undefined, true),
+      length: Math.max(exclusiveProps(b).has('length') ? 1 : 0,
+        tweenValue(b, 'length', dt) + modOffset(b, 'length', dt)),
+      alpha: boneAlpha(b, dt),
+      type: b.type,
+      out: b.out,
+      dt: dt,
+      active: curTime >= b.time && curTime - b.time < objectLifespan(b),
+      src: b
+    };
+  }
+
+  /* ---------------- 状态存取 ---------------- */
+  function snapshot() {
+    return JSON.stringify(projectObject());
+  }
+
+  function timelineAnnotations({ markers, tempos }) {
+    const cleanMarkers = new Map();
+    for (const marker of Array.isArray(markers) ? markers : []) {
+      if (!marker || !Number.isSafeInteger(marker.frame) || marker.frame < 0 || marker.frame > 60000 ||
+          typeof marker.label !== 'string' || !marker.label.trim()) continue;
+      cleanMarkers.set(marker.frame, { frame: marker.frame, label: marker.label.trim().slice(0, 64) });
+    }
+    const cleanTempos = new Map();
+    for (const tempo of Array.isArray(tempos) ? tempos : []) {
+      if (!tempo || !Number.isSafeInteger(tempo.frame) || tempo.frame < 0 || tempo.frame > 60000 ||
+          !Number.isFinite(tempo.bpm) || tempo.bpm < 1 || tempo.bpm > 600) continue;
+      cleanTempos.set(tempo.frame, { frame: tempo.frame, bpm: tempo.bpm });
+    }
+    const byFrame = (a, b) => a.frame - b.frame;
+    return { markers: [...cleanMarkers.values()].sort(byFrame), tempos: [...cleanTempos.values()].sort(byFrame) };
+  }
+  function readTrackNames(names) {
+    return Object.fromEntries(Object.entries(names || {}).filter(([key, name]) =>
+      /^(arena|camera|soul|0|[1-9]\d{0,5})$/.test(key) && typeof name === 'string' && name.trim()
+    ).map(([key, name]) => [key, name.trim().slice(0, 64)]));
+  }
+  function pushUndo() {
+    undoStack.push(snapshot());
+    if (undoStack.length > 120) undoStack.shift();
+  }
+  function restore(json) {
+    const s = JSON.parse(json);
+    sceneState.arena = s.arena;
+    sceneState.bones = s.bones;
+    sceneState.total = s.total ?? DEFAULT_TIMELINE_TOTAL;
+    sceneState.timeUnit = s.timeUnit;
+    Object.assign(sceneState, timelineAnnotations(s));
+    sceneState.trackNames = readTrackNames(s.trackNames);
+    sceneState.soulHidden = s.soulHidden === true;
+    initializeCamera(sceneState, s.camera ?? null);
+    presetLibrary = s.presets || [];
+    for (const preset of presetLibrary) if (!preset.camera) initializeCamera(preset);
+    nextId = s.nextId;
+    if (presetsView) {
+      state = presetLibrary.find((preset) => preset.id === presetId) || presetLibrary[0] || newPresetData();
+      presetId = state.id;
+    }
+    const ids = new Set(['camera', ...state.bones.map(b => b.id)]);
+    selected = new Set([...selected].filter((id) => ids.has(id)));
+    twSel = modSel = null;
+    closeFormulaInspector();
+    $('tw-pop').style.display = 'none';
+    clampTimelineToWorkspace();
+    renderAll();
+    save();
+  }
+  function undo() {
+    if (!undoStack.length) return;
+    restore(undoStack.pop());
+    flashStage('undo');
+    playEditorSound('snd_hurt.wav');
+  }
+  let saveTimer = null;
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEY, snapshot()); } catch (e) { /* 忽略 */ }
+    }, 250);
+  }
+  /* 没有灵魂时默认补一条红色灵魂：灵魂位置缓动永远有地方可挂 */
+  function ensureDefaultSoul() {
+    if (presetsView) return false;
+    if (state.bones.some(function (b) { return b.kind === 'soulRed' || b.kind === 'soulBlue'; })) return false;
+    const soul = makeBone(state.arena?.x ?? DEFAULT_ARENA.x, state.arena?.y ?? DEFAULT_ARENA.y, 'soulRed', nextId++);
+    soul.time = 0;
+    soul.resetPosition = 1;
+    soul.hidden = false;
+    state.bones.push(soul);
+    return true;
+  }
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const s = JSON.parse(raw);
+      if (s && s.arena && Array.isArray(s.bones)) {
+        if (Number.isSafeInteger(s.total)) sceneState.total = clamp(s.total, 10, 60000);
+        sceneState.timeUnit = s.timeUnit;
+        Object.assign(sceneState, timelineAnnotations(s));
+        sceneState.trackNames = readTrackNames(s.trackNames);
+        state.arena = Object.assign({}, DEFAULT_ARENA, s.arena);
+        state.arena.tws = (Array.isArray(s.arena.tws) ? s.arena.tws : []).map(function (t) {
+          return normArenaTw(state.arena, t);
+        });
+        if (state.arena.mods) state.arena.mods = normalizedMods(state.arena);
+        state.bones = s.bones.map(function (b) {
+          const c = Object.assign({}, b);
+          if (isEmitter(c) && !c.emitOrientationVersion) {
+            // 旧发射器未使用角度，早期版本的骨头默认角度曾写入此处。
+            Object.assign(c, { angle: 0, rotate: 0, emitOrientationVersion: 1 });
+          }
+          if (isEmitter(c) && c.emitTemplate) c.emitAnchor ??= { x: c.x, y: c.y };
+          if (typeof c.hspeed !== 'number') c.hspeed = 0;
+          if (typeof c.vspeed !== 'number') c.vspeed = 0;
+          if (typeof c.time !== 'number') c.time = 0;
+          if (typeof c.duration !== 'number') c.duration = boneMode(c).definition.parameters.duration?.default ?? -1;
+          /* 队列：旧版 pos 项拆成 x、y 两条 */
+          const rawTws = Array.isArray(c.tws) ? c.tws : [];
+          c.tws = [];
+          rawTws.forEach(function (t) {
+            if (!t) return;
+            if (t.prop === 'pos') c.tws = c.tws.concat(legacyPosTws(c, t));
+            else c.tws.push(normTw(c, t));
+          });
+          /* 更早的单一位移缓动 → 队列 */
+          if (c.tw && c.tw.on) {
+            c.tws = legacyPosTws(c, c.tw).concat(c.tws);
+            if (c.tw.ang) {
+              c.tws.push(normTw(c, {
+                prop: 'angle', to: c.tw.ta, dur: c.tw.dur, delay: c.tw.delay,
+                type: c.tw.type, ease: c.tw.ease
+              }));
+            }
+          }
+          if (c.mods) c.mods = normalizedMods(c);
+          delete c.tw;
+          return c;
+        });
+        initializeCamera(sceneState, s.camera ?? null);
+        sceneState.soulHidden = s.soulHidden === true;
+        nextId = s.nextId || (state.bones.reduce((m, b) => Math.max(m, b.id), 0) + 1);
+        if (Array.isArray(s.presets)) {
+          presetLibrary = s.presets;
+          for (const preset of presetLibrary) {
+            initializeCamera(preset);
+            if (preset.arena?.mods) preset.arena.mods = normalizedMods(preset.arena, ARENA_PROPS);
+            for (const bone of preset.bones || []) {
+              if (bone.mods) bone.mods = normalizedMods(bone);
+              for (const tw of bone.tws || []) normalizeCustom(bone, tw);
+            }
+            for (const tw of preset.arena?.tws || []) normalizeCustom(preset.arena, tw, true);
+          }
+        } else {
+          for (const emitter of sceneState.bones.filter((b) => isEmitter(b) && b.emitTemplate)) {
+            const preset = newPresetData(emitter.emitName || '模板 #' + emitter.id);
+            preset.bones.push(emitter);
+            emitter.emitTemplate = false;
+            translateWorkspaceBone(emitter, -DEFAULT_ARENA.x, -DEFAULT_ARENA.y);
+          }
+          const moved = new Set(presetLibrary.flatMap((preset) => preset.bones));
+          sceneState.bones = sceneState.bones.filter((b) => !moved.has(b));
+        }
+      }
+    } catch (e) { /* 忽略损坏的存档 */ }
+  }
+
+  /* ---------------- 画布尺寸 ---------------- */
+  let canvasOffset = { x: 0, y: 0 };
+  const scenePan = { x: 0, y: 0 };
+  const presetPan = { x: 0, y: 0 };
+  function panCanvas(dx, dy) {
+    const pan = presetsView ? presetPan : scenePan;
+    pan.x += dx;
+    pan.y += dy;
+    if (presetsView) {
+      canvasOffset.x += dx;
+      canvasOffset.y += dy;
+    } else {
+      applyScenePan();
+    }
+  }
+
+  /* 场景视图：平移的是 640×480 画布本身（用相对偏移移动整块预览），画布内的坐标系保持不变 */
+  function applyScenePan() {
+    if (presetsView) { cv.style.transform = ''; return; }
+    /* 至少保留一小块在可视区内，避免整块画布被拖丢 */
+    const st = $('stage');
+    const maxX = Math.max(0, (st.clientWidth + cv.offsetWidth) / 2 - 60);
+    const maxY = Math.max(0, (st.clientHeight + cv.offsetHeight) / 2 - 60);
+    scenePan.x = clamp(scenePan.x, -maxX, maxX);
+    scenePan.y = clamp(scenePan.y, -maxY, maxY);
+    const x = Math.round(scenePan.x), y = Math.round(scenePan.y);
+    cv.style.transform = (x || y) ? 'translate(' + x + 'px,' + y + 'px)' : '';
+  }
+
+  function resizeCanvas() {
+    dpr = window.devicePixelRatio || 1;
+    const width = presetsView ? Math.max(1, stageEl.clientWidth) : GAME_W * zoom;
+    const height = presetsView ? Math.max(1, stageEl.clientHeight) : GAME_H * zoom;
+    canvasOffset = presetsView
+      ? { x: width / 2 + presetPan.x, y: height / 2 + presetPan.y }
+      : { x: 0, y: 0 };
+    cv.width = Math.round(width * dpr);
+    cv.height = Math.round(height * dpr);
+    cv.style.width = width + 'px';
+    cv.style.height = height + 'px';
+    applyScenePan();
+  }
+
+  /* ---------------- 画布缩放 ---------------- */
+  function syncCanvasZoomUI() {
+    $('opt-zoom').value = String(zoom);
+    $('zoom-v').textContent = Math.round(zoom * 100) + '%';
+  }
+  /* 以屏幕坐标 (clientX, clientY) 为锚点缩放，保持光标下的位置不动 */
+  function zoomCanvasAt(nz, clientX, clientY) {
+    const n = clamp(nz, 0.5, 4);
+    if (Math.abs(n - zoom) < 0.001) return;
+    const { x: gx, y: gy } = toGame({ clientX, clientY });
+    autoFit = false;
+    zoom = n;
+    resizeCanvas();
+    const r1 = cv.getBoundingClientRect();
+    const dx = clientX - (r1.left + canvasOffset.x + gx * zoom);
+    const dy = clientY - (r1.top + canvasOffset.y + gy * zoom);
+    panCanvas(dx, dy);
+    syncCanvasZoomUI();
+    draw();
+  }
+
+  /* ---------------- 绘制 ---------------- */
+  function arenaRect() {
+    const a = arenaView();
+    return { x: a.x - a.left, y: a.y - a.up, w: a.left + a.right, h: a.up + a.down };
+  }
+
+  function arenaWorld(a, x, y) {
+    const point = rotatePoint(x, y, a.angle);
+    return { x: a.x + point.x, y: a.y + point.y };
+  }
+
+  function arenaLocal(a, x, y) {
+    return rotatePoint(x - a.x, y - a.y, -a.angle);
+  }
+
+  function rotateArenaCanvas(a) {
+    ctx.translate(a.x, a.y);
+    ctx.rotate(-a.angle * Math.PI / 180);
+    ctx.translate(-a.x, -a.y);
+  }
+
+  function clipToArena(a) {
+    const corners = [
+      arenaWorld(a, -a.left, -a.up), arenaWorld(a, a.right, -a.up),
+      arenaWorld(a, a.right, a.down), arenaWorld(a, -a.left, a.down)
+    ];
+    ctx.beginPath();
+    ctx.moveTo(corners[0].x, corners[0].y);
+    for (const point of corners.slice(1)) ctx.lineTo(point.x, point.y);
+    ctx.closePath();
+    ctx.clip();
+  }
+
+  function boneCorners(b) {
+    const h = halfVisible(b), hw = HEAD_H / 2;
+    const rad = b.angle * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
+    return [[-h, -hw], [h, -hw], [h, hw], [-h, hw]].map(function (p) {
+      return [b.x + p[0] * c - p[1] * s, b.y + p[0] * s + p[1] * c];
+    });
+  }
+  function boneOutOfArena(b) {
+    const a = arenaView();
+    return boneCorners(b).some(function (p) {
+      const point = arenaLocal(a, p[0], p[1]);
+      return point.x < -a.left - 0.001 || point.x > a.right + 0.001 ||
+        point.y < -a.up - 0.001 || point.y > a.down + 0.001;
+    });
+  }
+
+  function previewVisibility() {
+    const soloActive = state.bones.some((b) => b.solo);
+    return (b) => !b.hidden && (!soloActive || !!b.solo);
+  }
+
+  function cameraScaleAt(camera, time) {
+    return Math.max(0.01, tweenValue(camera, 'scale', time) + modOffset(camera, 'scale', time));
+  }
+
+  function applyCameraPreview(emitted) {
+    const camera = state.camera;
+    let current = camera;
+    for (const cue of (camera.cues || []).concat(emitted)) {
+      if (cue.kind === 'camera' && cue.time <= curTime && cue.time >= current.time) current = cue;
+    }
+    const pose = cameraPoseData(current);
+    for (const prop of boneDefinitions.camera.tweenable) {
+      if (current === camera || camera.tws.some(tw => tw.prop === prop) || camera.mods?.some(mod => mod.prop === prop)) {
+        pose[prop] = prop === 'scale' ? cameraScaleAt(camera, curTime) :
+          tweenValue(camera, prop, curTime) + modOffset(camera, prop, curTime);
+      }
+    }
+    if (pose.x === 0 && pose.y === 0 && pose.scale === 1 && pose.angle === 0) return;
+    ctx.translate(GAME_W / 2, GAME_H / 2);
+    ctx.scale(pose.scale, pose.scale);
+    ctx.rotate(pose.angle * Math.PI / 180);
+    ctx.translate(-pose.x - GAME_W / 2, -pose.y - GAME_H / 2);
+  }
+
+  function draw() {
+    presetPoseCache.clear();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.imageSmoothingEnabled = false;   /* 像素画关闭平滑，避免骨头变糊 */
+    ctx.translate(canvasOffset.x * dpr, canvasOffset.y * dpr);
+    ctx.scale(zoom * dpr, zoom * dpr);
+
+    /* 背景 */
+    ctx.fillStyle = '#000000';
+    const left = -canvasOffset.x / zoom, top = -canvasOffset.y / zoom;
+    const right = left + cv.width / (zoom * dpr), bottom = top + cv.height / (zoom * dpr);
+    ctx.fillRect(left, top, right - left, bottom - top);
+
+    const previewOn = previewVisibility();
+    const visibleBones = state.bones.filter((b) => !b.repeatEffect && !isSoul(b) && previewOn(b));
+    const emittedBones = emissionSchedule().bones.filter((b) => {
+      const source = boneById(b.loopRoot ?? b.emissionRoot);
+      return !source || previewOn(source);
+    });
+    if (playing) {
+      applyCameraPreview(emittedBones);
+      const shake = blasterCameraOffset(visibleBones, emittedBones);
+      ctx.translate(-shake.x, -shake.y);
+    }
+
+    /* 网格：以 Arena 左上角为基准对齐 */
+    const gr = arenaRect();
+    const gox = ((gr.x % GRID) + GRID) % GRID;
+    const goy = ((gr.y % GRID) + GRID) % GRID;
+    if (presetsView) {
+      const x0 = Math.ceil(left / GRID) * GRID, y0 = Math.ceil(top / GRID) * GRID;
+      ctx.lineWidth = S(1);
+      if (settings.grid) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+        ctx.beginPath();
+        for (let x = x0; x <= right; x += GRID) { ctx.moveTo(x, top); ctx.lineTo(x, bottom); }
+        for (let y = y0; y <= bottom; y += GRID) { ctx.moveTo(left, y); ctx.lineTo(right, y); }
+        ctx.stroke();
+      }
+      ctx.strokeStyle = '#8696ac';
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(left, 0); ctx.lineTo(right, 0);
+      ctx.moveTo(0, top); ctx.lineTo(0, bottom);
+      ctx.stroke();
+      ctx.fillStyle = '#a9b8ca';
+      ctx.font = S(11) + 'px FZXS, Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      for (let x = Math.ceil(left / 100) * 100; x <= right; x += 100) {
+        ctx.fillText(String(x), x + S(3), clamp(2, top + S(2), bottom - S(14)));
+      }
+      for (let y = Math.ceil(top / 100) * 100; y <= bottom; y += 100) {
+        if (y) ctx.fillText(String(y), clamp(2, left + S(2), right - S(32)), y + S(2));
+      }
+    } else if (settings.grid) {
+      ctx.lineWidth = S(1);
+      for (let x = gox; x <= GAME_W; x += GRID) {
+        const cell = Math.round((x - gr.x) / GRID);
+        ctx.strokeStyle = (cell % 5 === 0) ? 'rgba(255,255,255,0.13)' : 'rgba(255,255,255,0.045)';
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, GAME_H); ctx.stroke();
+      }
+      for (let y = goy; y <= GAME_H; y += GRID) {
+        const cell = Math.round((y - gr.y) / GRID);
+        ctx.strokeStyle = (cell % 5 === 0) ? 'rgba(255,255,255,0.13)' : 'rgba(255,255,255,0.045)';
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(GAME_W, y); ctx.stroke();
+      }
+      /* 标尺数字（相对框每 100px 标一次实际坐标） */
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.font = S(10) + 'px FZXS, Consolas, monospace';
+      ctx.textBaseline = 'top';
+      for (let x = gox; x <= GAME_W; x += GRID) {
+        if (Math.round((x - gr.x) / GRID) % 10 === 0) ctx.fillText(String(Math.round(x)), x + S(2), S(2));
+      }
+      for (let y = goy; y <= GAME_H; y += GRID) {
+        if (Math.round((y - gr.y) / GRID) % 10 === 0) ctx.fillText(String(Math.round(y)), S(3), y + S(2));
+      }
+    }
+
+    /* 背景参考：战斗界面底部两行 UI，降低透明度 */
+    if (!presetsView && uiRefReady) {
+      ctx.globalAlpha = 0.55;
+      ctx.drawImage(uiRefImg, 0, UI_REF_Y, GAME_W, uiRefImg.height);
+      ctx.globalAlpha = 1;
+    }
+
+    /* Arena */
+    const r = arenaRect();
+    const a = arenaView();
+    ctx.save();
+    rotateArenaCanvas(a);
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    /* Arena 外描边：5px，画在战斗框外侧 */
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 5;
+    ctx.strokeRect(r.x - 2.5, r.y - 2.5, r.w + 5, r.h + 5);
+
+    /* Arena 中心线 */
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = S(1);
+    ctx.setLineDash([S(4), S(4)]);
+    ctx.beginPath(); ctx.moveTo(a.x, r.y); ctx.lineTo(a.x, r.y + r.h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r.x, a.y); ctx.lineTo(r.x + r.w, a.y); ctx.stroke();
+    ctx.setLineDash([]);
+
+    /* Arena 坐标标注 */
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = S(10) + 'px FZXS, Consolas, monospace';
+    ctx.textBaseline = 'bottom';
+    ctx.textAlign = 'left';
+    ctx.fillText('(' + fmt(r.x) + ', ' + fmt(r.y) + ')', r.x + S(2), r.y - S(3));
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText('(' + fmt(r.x + r.w) + ', ' + fmt(r.y + r.h) + ')', r.x + r.w - S(2), r.y + r.h + S(3));
+    ctx.restore();
+
+    /* 骨头（列表顺序 = 绘制顺序）：先画未在场的影子，再画当前时刻在场的骨头 */
+    /* 隐藏的对象不画；有对象处于独奏时只画独奏对象 */
+    visibleBones.forEach(function (b) {
+      const v = boneView(b);
+      if (!v.active && (!playing || b.kind !== 'blaster')) drawBoneGroup(v, 0.16 * v.alpha);
+    });
+    visibleBones.forEach(function (b) {
+      const v = boneView(b);
+      if (v.active) drawBoneGroup(v, v.alpha);
+    });
+    for (const b of emittedBones) {
+      if (isSoul(b)) continue;
+      if (curTime >= b.time && curTime - b.time < objectLifespan(b)) {
+        const v = boneView(b);
+        drawBoneGroup(v, v.alpha);
+      }
+    }
+    if (!playing && selected.has('camera')) drawBoneGroup(boneView(state.camera), 1);
+    const soul = soulAtTime(curTime);
+    if (!state.soulHidden && soulIsVisible(soul, previewOn)) {
+      /* 播放时灵魂跟着玩家模拟位置走；缓动区间内由缓动覆盖，区间结束自动交还 */
+      const host = soul === fallbackSoul || (!playing && soul.kind === 'soulGravity') ? { ...soul, x: a.x, y: a.y }
+        : (playing && soulPreview && soulPreview.id === soul.id) ? { ...soul, x: soulPreview.x, y: soulPreview.y }
+        : soul;
+      const sv = boneView(host);
+      drawBoneGroup(sv, sv.alpha);
+    }
+    if (placement && placementPoint) {
+      const ghost = makeBone(placementPoint.x, placementPoint.y, placement.kind, 0);
+      const gv = boneView(ghost);
+      drawBoneGroup(gv, 0.65 * gv.alpha);
+    }
+
+    /* 选中框与手柄 */
+    if (selected.size === 1) {
+      const b = primaryBone();
+      if (b) {
+        drawSelection(boneView(b), curTime >= b.time);
+      }
+    } else if (selected.size > 1) {
+      for (const id of selected) {
+        const b = boneById(id);
+        if (b) drawOutline(boneView(b), '#ffff00');
+      }
+    }
+    if (selected.size === 1) {
+      const sb = primaryBone();
+      if (sb) drawTweenGuide(sb);
+    }
+
+    /* Arena 手柄 */
+    if (arenaSelected && !playing) drawArenaHandles();
+
+    /* 框被选中：高亮 + 框的缓动轨迹 */
+    if (arenaSelected) {
+      ctx.save();
+      rotateArenaCanvas(a);
+      ctx.strokeStyle = '#ffff00';
+      ctx.lineWidth = S(1);
+      ctx.setLineDash([S(6), S(3)]);
+      ctx.strokeRect(r.x - S(3), r.y - S(3), r.w + S(6), r.h + S(6));
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#ffff00';
+      ctx.font = S(11) + 'px FZXS, Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('Arena', r.x, r.y - S(6));
+      ctx.restore();
+      drawPath(arenaPath());
+    }
+
+    /* 框选 */
+    if (drag && drag.mode === 'marquee') {
+      const x1 = Math.min(drag.sx, drag.cx), y1 = Math.min(drag.sy, drag.cy);
+      const w = Math.abs(drag.cx - drag.sx), h = Math.abs(drag.cy - drag.sy);
+      ctx.fillStyle = 'rgba(255,255,255,0.10)';
+      ctx.fillRect(x1, y1, w, h);
+      ctx.strokeStyle = 'rgba(255,255,0,0.8)';
+      ctx.lineWidth = S(1);
+      ctx.setLineDash([S(4), S(3)]);
+      ctx.strokeRect(x1, y1, w, h);
+      ctx.setLineDash([]);
+    }
+  }
+
+  // 顶点和边顺序与 battle_bullet_bone_3d 的 Begin Step 一致。
+  const SOLID_MESHES = [
+    {
+      vertices: [
+        [1, 1, 1],
+        [1, 1, -1],
+        [1, -1, 1],
+        [1, -1, -1],
+        [-1, 1, 1],
+        [-1, 1, -1],
+        [-1, -1, 1],
+        [-1, -1, -1]
+      ],
+      edges: [
+        [0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3],
+        [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]
+      ]
+    },
+    {
+      vertices: [
+        [-0.942809042, 0, -0.333333333],
+        [0.471404521, 0.816496581, -0.333333333],
+        [0.471404521, -0.816496581, -0.333333333],
+        [0, 0, 1]
+      ],
+      edges: [
+        [0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [3, 2]
+      ]
+    },
+    {
+      vertices: [
+        [0, 1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, -1, 0]
+      ],
+      edges: [
+        [0, 1], [0, 2], [0, 3], [0, 4], [5, 1], [5, 2],
+        [5, 3], [5, 4]
+      ]
+    },
+    {
+      vertices: [
+        [1, 1, 1],
+        [1, 1, -1],
+        [-1, 1, 1],
+        [-1, 1, -1],
+        [0.618033989, 1.618033989, 0],
+        [-0.618033989, 1.618033989, 0],
+        [0, 0.618033989, 1.618033989],
+        [0, 0.618033989, -1.618033989],
+        [1.618033989, 0, 0.618033989],
+        [-1.618033989, 0, 0.618033989],
+        [1.618033989, 0, -0.618033989],
+        [-1.618033989, 0, -0.618033989],
+        [1, -1, 1],
+        [1, -1, -1],
+        [-1, -1, 1],
+        [-1, -1, -1],
+        [0, -0.618033989, 1.618033989],
+        [0, -0.618033989, -1.618033989],
+        [0.618033989, -1.618033989, 0],
+        [-0.618033989, -1.618033989, 0]
+      ],
+      edges: [
+        [4, 5], [0, 4], [1, 4], [2, 5], [3, 5], [0, 6],
+        [2, 6], [1, 7], [3, 7], [6, 16], [7, 17], [0, 8],
+        [1, 10], [2, 9], [3, 11], [8, 10], [9, 11], [8, 12],
+        [9, 14], [10, 13], [11, 15], [12, 16], [13, 17], [14, 16],
+        [15, 17], [18, 19], [12, 18], [13, 18], [14, 19], [15, 19]
+      ]
+    },
+    {
+      vertices: [
+        [0, 1, 1.618033989],
+        [0, -1, 1.618033989],
+        [0, 1, -1.618033989],
+        [0, -1, -1.618033989],
+        [1, 1.618033989, 0],
+        [-1, 1.618033989, 0],
+        [1, -1.618033989, 0],
+        [-1, -1.618033989, 0],
+        [1.618033989, 0, 1],
+        [-1.618033989, 0, 1],
+        [1.618033989, 0, -1],
+        [-1.618033989, 0, -1]
+      ],
+      edges: [
+        [0, 1], [2, 3], [4, 5], [6, 7], [4, 0], [4, 2],
+        [4, 8], [4, 10], [5, 0], [5, 2], [5, 9], [5, 11],
+        [6, 1], [6, 3], [6, 8], [6, 10], [7, 1], [7, 3],
+        [7, 9], [7, 11], [0, 8], [0, 9], [1, 8], [1, 9],
+        [2, 10], [2, 11], [3, 10], [3, 11], [8, 10], [9, 11]
+      ]
+    }
+  ];
+
+  function drawSolid(v, alpha) {
+    const b = v.src;
+    const mesh = SOLID_MESHES[boneParam(b, 'shape')] || SOLID_MESHES[0];
+    const rotations = ['X', 'Y', 'Z'].map(function (axis) {
+      const angle = (axis === 'Z' ? v.angle : tweenValue(b, 'angle' + axis, v.dt, 'rotate' + axis)) * Math.PI / 180;
+      return [Math.cos(angle), Math.sin(angle)];
+    });
+    const scales = ['X', 'Y', 'Z'].map(function (axis) { return tweenValue(b, 'scale' + axis, v.dt); });
+    const [[cx, sx], [cy, sy], [cz, sz]] = rotations;
+    const verts = mesh.vertices.map(function (point) {
+      let [x, y, z] = point.map(function (value, axis) { return value * scales[axis]; });
+      [y, z] = [y * cx - z * sx, y * sx + z * cx];
+      [z, x] = [z * cy - x * sy, z * sy + x * cy];
+      return [x * cz - y * sz, x * sz + y * cz, z];
+    });
+    const gap = tweenValue(b, 'gap', v.dt);
+    const edges = mesh.edges.map(function ([i, j]) { return [verts[i], verts[j]]; });
+    edges.sort(function ([a, b1], [c, d]) { return c[2] + d[2] - a[2] - b1[2]; });
+    for (const [start, end] of edges) {
+      const [dx, dy, dz] = end.map(function (value, axis) { return value - start[axis]; });
+      const length = Math.max(0, Math.hypot(dx, dy) + 10 - gap - Math.hypot(dx, dy, dz) / (Math.abs(dz) / 50 + 5));
+      drawBone(Object.assign({}, v, {
+        x: v.x + (start[0] + end[0]) / 2,
+        y: v.y + (start[1] + end[1]) / 2,
+        angle: Math.atan2(dy, dx) * 180 / Math.PI,
+        length
+      }), alpha);
+    }
+  }
+
+  function drawBoneGroup(v, alpha) {
+    const b = v.src;
+    const inside = b.kind === 'platform' || (!isEmitter(b) && boneMode(b).definition.parameters.out && !boneParam(b, 'out'));
+    if (!$('tl-arena-mask').checked || !inside) {
+      drawBoneContents(v, alpha);
+      return;
+    }
+    ctx.save();
+    clipToArena(arenaView());
+    drawBoneContents(v, alpha);
+    ctx.restore();
+  }
+
+  function drawBoneContents(v, alpha) {
+    const b = v.src;
+    if (specialKinds.has(b.kind)) {
+      drawSpecialObject(v, alpha);
+      return;
+    }
+    if (isEmitter(b)) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      diamond(ctx, v.x, v.y, S(8), '#292929', '#a7d0ff');
+      ctx.beginPath();
+      ctx.arc(v.x, v.y, S(2), 0, Math.PI * 2);
+      ctx.fillStyle = '#a7d0ff';
+      ctx.fill();
+      const rad = v.angle * Math.PI / 180;
+      ctx.beginPath();
+      ctx.moveTo(v.x, v.y);
+      ctx.lineTo(v.x + Math.cos(rad) * S(15), v.y + Math.sin(rad) * S(15));
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    const mode = boneMode(b);
+    if (mode.pair) {
+      pairViews(v).forEach(function (part) {
+        drawBone(part, alpha);
+      });
+      return;
+    }
+    if (b.kind === 'circle') {
+      const turn = v.angle * Math.PI / 180;
+      const count = boneParam(b, 'count');
+      const spin = tweenValue(b, 'phase', v.dt, 'rotate');
+      const radiusX = tweenValue(b, 'radiusX', v.dt);
+      const radiusY = tweenValue(b, 'radiusY', v.dt);
+      const tilt = tweenValue(b, 'extraAngle', v.dt);
+      for (let i = 0; i < count; i++) {
+        const phase = i * 360 / count;
+        const t = -(phase + spin) * Math.PI / 180;
+        const dx = radiusX * Math.cos(t);
+        const dy = radiusY * Math.sin(t);
+        const x = dx * Math.cos(turn) - dy * Math.sin(turn);
+        const y = dx * Math.sin(turn) + dy * Math.cos(turn);
+        const angle = Math.atan2(y, x) * 180 / Math.PI - tilt;
+        drawBone(Object.assign({}, v, { x: v.x + x, y: v.y + y, angle }), alpha);
+      }
+      return;
+    }
+    if (b.kind === 'solid') {
+      drawSolid(v, alpha);
+      return;
+    }
+    if (b.kind === 'arrow') {
+      const length = v.length * tweenValue(b, 'scale', v.dt);
+      const tilt = tweenValue(b, 'extraAngle', v.dt);
+      drawBone(v, alpha, true);
+      drawBone(Object.assign({}, v, { length, angle: v.angle + tilt }), alpha, true);
+      drawBone(Object.assign({}, v, { length, angle: v.angle - tilt }), alpha, true);
+      return;
+    }
+    drawBone(v, alpha);
+  }
+
+  function wallGeometry(b, time = curTime) {
+    const a = arenaView(b.followBoard ? time : b.time);
+    const w = a.left + a.right;
+    const h = a.up + a.down;
+    const cx = (a.right - a.left) / 2;
+    const cy = (a.down - a.up) / 2;
+    if (!b.followBoard) a.angle = 0;
+    const edge = (x, y, span, angle) => ({ ...arenaWorld(a, x, y), span, angle: angle - a.angle });
+    switch (b.side) {
+      case 1: return edge(-a.left, cy, h, 90);
+      case 2: return edge(a.right, cy, h, -90);
+      case 3: return edge(cx, -a.up, w, 180);
+      default: return edge(cx, a.down, w, 0);
+    }
+  }
+
+  // battle_bullet_gb 的 Alarm_0–7，按工程的 60 FPS 步进。
+  function blasterAlarms(b) {
+    const charge = 1;
+    const squeeze = charge + twBase(b, 'moveTime') + twBase(b, 'pause') + 1;
+    const fire = squeeze + 7;
+    const retreat = fire + twBase(b, 'releaseStay') + 2;
+    return { charge, squeeze, fire, retreat, fade: retreat + b.duration };
+  }
+
+  function blasterPose({ src: b, dt }) {
+    const { charge, retreat } = blasterAlarms(b);
+    const frame = Math.floor(dt);
+    const p = easeOut('EXPO', clamp((frame - charge + 1) / Math.max(1, twBase(b, 'moveTime')), 0, 1));
+    const direction = frame < charge ? 0 : b.angle + (twBase(b, 'targetAngle') - b.angle) * p;
+    const steps = Math.max(0, frame - retreat + 1);
+    const delta = rotatePoint(-steps * (steps + 1) / 2, 0, direction);
+    return { x: b.x + twBase(b, 'targetX') * p + delta.x, y: b.y + twBase(b, 'targetY') * p + delta.y, angle: -direction };
+  }
+
+  function blasterLifespan(b) {
+    // Step_0 读取上一帧 Draw 设置的缩放，且只在光束透明后销毁。
+    const { retreat, fade } = blasterAlarms(b);
+    const frame = fade + 15;
+    const width = 60 * twBase(b, 'scaleX');
+    const { x, y } = blasterPose({ src: b, dt: frame });
+    if (x < -width || x > GAME_W + width || y < -width || y > GAME_H + width) return frame;
+    const { x: dx, y: dy } = rotatePoint(-1, 0, twBase(b, 'targetAngle') % 360);
+    const remaining = Math.min(
+      dx === 0 ? Infinity : ((dx < 0 ? -width : GAME_W + width) - x) / dx,
+      dy === 0 ? Infinity : ((dy < 0 ? -width : GAME_H + width) - y) / dy
+    );
+    const steps = frame - retreat + 1;
+    const distance = steps * (steps + 1) / 2 + remaining;
+    return retreat + Math.floor((Math.sqrt(1 + 8 * distance) - 1) / 2);
+  }
+
+  function blasterBeamScale(elapsed) {
+    if (elapsed < 8) return 1.8 * clamp((elapsed + 1) / 8, 0, 1);
+    return 1.8 + Math.sin((elapsed - 8) * 0.25) / Math.PI;
+  }
+
+  const blasterShakes = new WeakMap();
+
+  function blasterCameraOffset(visible, emitted) {
+    let latest = null;
+    let age = 10;
+    for (const objects of [visible, emitted]) {
+      for (const b of objects) {
+        if (b.kind !== 'blaster') continue;
+        const elapsed = Math.floor(curTime - b.time - blasterAlarms(b).fire);
+        if (elapsed < 0 || elapsed >= 10 || elapsed > age) continue;
+        latest = b;
+        age = elapsed;
+      }
+    }
+    if (!latest) return { x: 0, y: 0 };
+    // Camera_Shake(5,5,1,1,1,1): 随机偏移隔帧更新，每次衰减 1。
+    if (!blasterShakes.has(latest)) {
+      blasterShakes.set(latest, Array.from({ length: 5 }, (_, i) => ({
+        x: (Math.random() * 2 - 1) * (5 - i),
+        y: (Math.random() * 2 - 1) * (5 - i)
+      })));
+    }
+    return blasterShakes.get(latest)[Math.floor(age / 2)];
+  }
+
+  function drawGmBone(length, type, anchored) {
+    const sx = (length + 10) / 14;
+    const tint = TYPE_COLORS[type] || '#ffffff';
+    if (anchored && drawGmSprite('spr_bone_1', 0, sx, 1, type ? tint : null)) return;
+    const image = boneTinted?.[type] || boneTinted?.[0];
+    const left = anchored ? 0 : -(length + 10) / 2;
+    if (image) drawHorizontalSlices(image, left, -HEAD_H / 2, length + 10, HEAD_H, 6, 6);
+    else {
+      ctx.fillStyle = tint;
+      ctx.fillRect(left, -BONE_W / 2, length + 10, BONE_W);
+    }
+  }
+
+  function drawSpecialObject(v, alpha) {
+    const b = v.src;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (b.kind === 'camera') {
+      if (!playing) {
+        const scale = cameraScaleAt(b, v.dt);
+        const width = GAME_W / scale, height = GAME_H / scale;
+        const selectedCamera = selected.has(b.id);
+        diamond(ctx, v.x, v.y, S(8), '#204d60', '#8be8ff');
+        if (selectedCamera || b.id === 0) {
+          ctx.translate(v.x + GAME_W / 2, v.y + GAME_H / 2);
+          ctx.rotate(v.angle * Math.PI / 180);
+          ctx.strokeStyle = '#8be8ff';
+          ctx.lineWidth = S(1);
+          ctx.setLineDash([S(5), S(4)]);
+          ctx.strokeRect(-width / 2, -height / 2, width, height);
+        }
+      }
+    } else if (b.kind === 'parent' || b.kind === 'loop') {
+      if (!playing) {
+        diamond(ctx, v.x, v.y, S(8), b.kind === 'loop' ? '#493969' : '#26475b', '#c1cce6');
+        ctx.fillStyle = '#dbe3f7';
+        ctx.font = S(10) + 'px FZXS, sans-serif';
+        ctx.fillText(b.kind === 'loop' ? 'for' : '父', v.x + S(12), v.y);
+      }
+    } else if (b.kind === 'presetInstance') {
+      if (playing) { ctx.restore(); return; }
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      diamond(ctx, 0, 0, S(10), '#453463', '#d1b4ff');
+      ctx.strokeStyle = '#d1b4ff';
+      ctx.lineWidth = S(1);
+      ctx.beginPath();
+      ctx.moveTo(S(10), 0);
+      ctx.lineTo(S(18), 0);
+      ctx.stroke();
+    } else if (b.kind === 'boneWall') {
+      const { span } = wallGeometry(b);
+      clipToArena(arenaView());
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      if (v.dt < b.pause) {
+        ctx.strokeStyle = Math.floor(Math.max(0, v.dt - 10) / 5 + (v.dt >= 10 ? 1 : 0)) % 2 ? '#ffff00' : '#ff0000';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(-span / 2, -b.length, span - 1, b.length - 1);
+      } else {
+        const age = Math.floor(v.dt);
+        const rise = clamp((age - b.pause + 1) / 8, 0, 1);
+        const retreat = b.duration < 0 ? 0 : clamp((age - b.pause - b.duration - 15) / 16, 0, 1);
+        const y = b.length / 2 + 5 - b.length * rise + b.length * 2 * retreat;
+        const vertical = b.side === 1 || b.side === 2;
+        const reversed = b.side === 2 || b.side === 3;
+        const shaker = [2, 2, -1, -1, 1, 1, 0];
+        const shake = shaker[age - b.pause - 8] ?? 0;
+        for (let i = vertical ? 0 : -3; i < span + HEAD_H + 1; i += HEAD_H + 1) {
+          const offset = i - span / 2 + shake;
+          ctx.save();
+          ctx.translate(reversed ? -offset : offset, y);
+          ctx.rotate(-Math.PI / 2);
+          drawGmBone(b.length, b.type, false);
+          ctx.restore();
+        }
+      }
+    } else if (b.kind === 'blaster') {
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      const { squeeze, fire, fade } = blasterAlarms(b);
+      const frame = Math.floor(v.dt);
+      const elapsed = frame - fire;
+      const sx = twBase(b, 'scaleX');
+      const sy = twBase(b, 'scaleY') * (1 - 0.2 * clamp((frame - squeeze + 1) / 6, 0, 1));
+      const tint = b.type ? TYPE_COLORS[b.type] : null;
+      const head = elapsed < 6 ? clamp((elapsed + 1) / 2, 0, 3) : 2 + Math.floor((elapsed - 6) / 2) % 2;
+      drawGmSprite('spr_gb', head, sx, sy, tint);
+      if (elapsed >= 0 && frame < fade + 14) {
+        const fading = frame >= fade;
+        const strength = fading ? (1 + Math.cos(Math.PI * (frame - fade + 1) / 15)) / 2 : 1;
+        const fadeStart = fade - fire;
+        // Alarm_4 在 Alarm_6 之前于同一帧更新脉冲。
+        const beamScale = blasterBeamScale(fading ? fadeStart - (fadeStart < 8 ? 1 : 0) : elapsed);
+        ctx.save();
+        ctx.translate(20 * sy, 0);
+        ctx.globalAlpha *= strength;
+        drawGmSprite('spr_gb_beam', 0, 999 * sx, sy * beamScale * strength, tint);
+        ctx.restore();
+      }
+    } else if (isSoul(b)) {
+      const point = soulPreview?.id === b.id && playing ? soulPreview : v;
+      const color = b.kind === 'soulRed' ? '#ff0000' : '#0000ff';
+      const rotation = b.kind === 'soulRed' ? 0 : -((b.gravityDir ?? 270) + 90) * Math.PI / 180;
+      ctx.translate(point.x, point.y);
+      ctx.save();
+      ctx.rotate(rotation);
+      drawGmSprite('spr_battle_soul', 0, 1, 1, color);
+      if (point.light > 0) drawGmSprite('spr_soul_light', 0, point.light * 0.08, point.light * 0.08, color);
+      ctx.restore();
+      if (point.light > 0) drawGmSprite('spr_soul_guangbiao', 1, point.light);
+    } else {
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      if (b.kind === 'platform') {
+        drawGmSprite(b.sticky ? 'spr_battle_platform_green' : 'spr_battle_platform_purple', 0, v.length / 4, 1);
+      } else if (b.kind === 'texture') {
+        const image = textureImage(b);
+        const scale = tweenValue(b, 'scale', v.dt);
+        if (image?.naturalWidth) ctx.drawImage(image, -image.width * scale / 2, -image.height * scale / 2,
+          image.width * scale, image.height * scale);
+        else diamond(ctx, 0, 0, S(8), '#274557', '#b7d0df');
+      } else {
+        ctx.font = S(15) + 'px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#a7d0ff';
+        ctx.fillText('♪', 0, 0);
+      }
+    }
+    ctx.restore();
+  }
+
+  function pairParts(b) {
+    const [axis, low, high, lowAngle, highAngle] = boneMode(b).pair;
+    const a = arenaView(b.time);
+    const gap = boneParam(b, 'gap');
+    const splitOffset = b.gapCenterOffset ?? 0;
+    const lowDistance = b[axis] - (a[axis] - a[low]);
+    const highDistance = a[axis] + a[high] - b[axis];
+    const lowLength = lowDistance + splitOffset - gap;
+    const highLength = highDistance - splitOffset - gap;
+    return [
+      { length: lowLength, offset: 5 - lowDistance + lowLength / 2, anchor: -lowDistance, angle: lowAngle },
+      { length: highLength, offset: highDistance - 5 - highLength / 2, anchor: highDistance, angle: highAngle }
+    ];
+  }
+
+  function pairViews(v) {
+    const b = v.src;
+    const axis = boneMode(b).pair[0];
+    const unlocked = b.gapLocked === false;
+    const anchored = pairUsesAnchors(b);
+    const gapShift = unlocked ? 0 : tweenValue(b, 'gapPosition', v.dt);
+    return pairParts(b).flatMap(function (part, index) {
+      const key = PAIR_LENGTH_KEYS[index];
+      const length = unlocked ? Math.max(0, tweenValue(b, key, v.dt)) :
+        part.length + (index === 0 ? gapShift : -gapShift);
+      if (length < 0) return [];
+      const angle = -part.angle + v.angle;
+      const rad = angle * Math.PI / 180;
+      const dx = Math.cos(rad), dy = Math.sin(rad);
+      const shift = anchored ? part.anchor : part.offset;
+      const turn = bindingTransform(b, b.time + v.dt)?.angle ?? 0;
+      const offset = rotatePoint(axis === 'x' ? shift : 0, axis === 'y' ? shift : 0, turn);
+      const pivot = { x: v.x + offset.x, y: v.y + offset.y };
+      const h = anchored ? halfVisible({ length }) : 0;
+      return [Object.assign({}, v, {
+        x: pivot.x + dx * h, y: pivot.y + dy * h, angle, length, key,
+        pivot, dx, dy, endX: pivot.x + dx * h * 2, endY: pivot.y + dy * h * 2
+      })];
+    });
+  }
+
+  function pairUsesAnchors(b) {
+    return b.gapLocked === false || b.gapCenterOffset !== undefined ||
+      (b.tws || []).some(function (t) { return t.prop === 'gapPosition'; });
+  }
+
+  function drawBone(b, alpha, anchored = false) {
+    const h = halfVisible(b);
+    const a = alpha === undefined ? 1 : alpha;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.angle * Math.PI / 180);
+    drawGmBone(b.length, b.type, anchored);
+
+    /* 越界警告 */
+    if (settings.showOut && boneOutOfArena(b)) {
+      ctx.restore();
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(b.x, b.y);
+      ctx.rotate(b.angle * Math.PI / 180);
+      ctx.strokeStyle = '#ff5c5c';
+      ctx.lineWidth = S(1.5);
+      ctx.setLineDash([S(4), S(3)]);
+      ctx.strokeRect(-h - S(2), -HEAD_H / 2 - S(2), h * 2 + S(4), HEAD_H + S(4));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      return;
+    }
+    ctx.restore();
+  }
+
+  function drawOutline(b, color) {
+    const h = halfVisible(b);
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.rotate(b.angle * Math.PI / 180);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = S(1.5);
+    ctx.strokeRect(-h - S(1), -HEAD_H / 2 - S(1), h * 2 + S(2), HEAD_H + S(2));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* 缓动路径：生成点 → 目标点的虚线 + 目标点菱形手柄 */
+  function pathPoint(b, t) {
+    return { x: tweenValue(b, 'x', t, 'hspeed') + modOffset(b, 'x', t),
+      y: tweenValue(b, 'y', t, 'vspeed') + modOffset(b, 'y', t) };
+  }
+
+  function pathKeys(b) {
+    return (b.tws || []).flatMap(function (tw, index) {
+      if (tw.prop !== 'x' && tw.prop !== 'y') return [];
+      const span = twSpan(tw);
+      return [['start', span.s], ['end', span.e]].map(function ([edge, time]) {
+        const point = pathPoint(b, time);
+        // 同时重叠的轨道可能覆盖此属性的值，手柄仍指向本段自己的端点。
+        point[tw.prop] = edge === 'start' ? twStart(b, tw) : tw.to;
+        return { tw, index, edge, time, ...point };
+      });
+    });
+  }
+
+  function diamond(ctx, x, y, radius, fill, stroke) {
+    ctx.beginPath();
+    ctx.moveTo(x, y - radius);
+    ctx.lineTo(x + radius, y);
+    ctx.lineTo(x, y + radius);
+    ctx.lineTo(x - radius, y);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.stroke();
+  }
+  /* 选中骨头的轨迹：按引擎时序采样（延迟段漂移 → 缓动绝对赋值 → 结束后速度续走） */
+  function tweenPath(b) {
+    const tracks = [...(b.tws || []), ...(b.mods || [])].filter(function (t) {
+      return ['x', 'y', 'hspeed', 'vspeed'].includes(t.prop);
+    });
+    if (!tracks.length) return null;
+    let end = Math.max(...tracks.map(t => t.kind ?
+      Math.min(timelineTotal(), t.delay + modDuration(t, b)) : twSpan(t).e));
+    const moving = twBase(b, 'hspeed') !== 0 || twBase(b, 'vspeed') !== 0 ||
+      tracks.some(function (t) { return t.prop === 'hspeed' || t.prop === 'vspeed'; });
+    if (moving) {
+      const life = (typeof b.duration !== 'number' || b.duration < 0) ? end + 120 : b.duration;
+      end = Math.max(end, Math.min(600, life));
+    }
+    if (b.duration >= 0) end = Math.min(end, b.duration);
+    if (!(end > 0)) return null;
+    const steps = Math.max(2, Math.min(120, Math.ceil(end)));
+    const pts = [];
+    for (let i = 0; i <= steps; i++) {
+      const f = end * i / steps;
+      const point = pathPoint(b, f);
+      pts.push([point.x, point.y]);
+    }
+    return pts;
+  }
+  function arenaPath() { return tweenPath(state.arena); }
+
+  function drawPath(pts) {
+    if (!pts || pts.length < 2) return;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+    ctx.lineWidth = S(1);
+    ctx.setLineDash([S(4), S(4)]);
+    ctx.beginPath();
+    pts.forEach(function (p, i) {
+      if (i) ctx.lineTo(p[0], p[1]);
+      else ctx.moveTo(p[0], p[1]);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.restore();
+  }
+  function drawTweenGuide(b) {
+    const path = tweenPath(b);
+    if (!path) return;
+    const pair = boneMode(b).pair;
+    if (pair) {
+      for (const part of pairParts(b)) {
+        const unlocked = b.gapLocked === false;
+        if (!unlocked && part.length < 0) continue;
+        const offset = pairUsesAnchors(b) ? part.anchor : part.offset;
+        drawPath(path.map(function ([x, y]) {
+          return pair[0] === 'x' ? [x + offset, y] : [x, y + offset];
+        }));
+      }
+    }
+    drawPath(path);
+    ctx.save();
+    const point = pathPoint(b, viewDt(b));
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, S(3), 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = S(1);
+    for (const key of pathKeys(b)) {
+      const active = twSel?.key === twHostKey(b) && twSel.index === key.index;
+      const selectedKey = active && twSel.edge === key.edge;
+      const color = TW_COLORS[key.tw.prop];
+      diamond(ctx, key.x, key.y, S(selectedKey ? 7 : active ? 6 : 4.5),
+        key.edge === 'end' || selectedKey ? color : '#171b23', selectedKey ? '#ffffff' : color);
+    }
+    ctx.restore();
+  }
+
+  function drawSelection(b, onStage) {
+    const color = onStage ? '#ffff00' : 'rgba(255,255,255,0.45)';
+    if (b.src.kind === 'soulGravity') return;
+    if (isEmitter(b.src)) {
+      diamond(ctx, b.x, b.y, S(11), '#292929', color);
+      return;
+    }
+    if (specialKinds.has(b.src.kind) && b.src.kind !== 'platform') {
+      const point = b.src.kind === 'boneWall' ? wallGeometry(b.src) : b.src.kind === 'blaster' ? blasterPose(b) : b;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = S(1);
+      ctx.strokeRect(point.x - S(11), point.y - S(11), S(22), S(22));
+      return;
+    }
+    if (boneMode(b.src).pair) {
+      pairViews(b).forEach(function (part) {
+        drawOutline(part, color);
+        if (b.src.gapLocked === false) drawLengthHandle(part.endX, part.endY);
+      });
+      return;
+    }
+    drawOutline(b, color);
+    if (b.src.kind === 'circle' || b.src.kind === 'solid') return;
+    const unused = unusedBoneFields(b.src);
+    const rad = b.angle * Math.PI / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    const h = halfVisible(b);
+
+    /* 旋转手柄 */
+    if (!unused.includes('angle')) {
+      const rd = h + S(20);
+      const rx = b.x + c * rd, ry = b.y + s * rd;
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = S(1);
+      ctx.setLineDash([S(3), S(3)]);
+      ctx.beginPath();
+      ctx.moveTo(b.x + c * h, b.y + s * h);
+      ctx.lineTo(rx, ry);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(rx, ry, S(5), 0, Math.PI * 2);
+      ctx.fillStyle = '#ffff00';
+      ctx.fill();
+      ctx.strokeStyle = '#0b0b0f';
+      ctx.lineWidth = S(1.5);
+      ctx.stroke();
+    }
+
+    /* 两端拉伸手柄 */
+    if (!unused.includes('length')) {
+      drawLengthHandle(b.x + c * h, b.y + s * h);
+      drawLengthHandle(b.x - c * h, b.y - s * h);
+    }
+  }
+
+  function drawLengthHandle(x, y) {
+    const h = S(4);
+    ctx.fillStyle = '#ffff00';
+    ctx.fillRect(x - h, y - h, h * 2, h * 2);
+    ctx.strokeStyle = '#0b0b0f';
+    ctx.lineWidth = S(1);
+    ctx.strokeRect(x - h, y - h, h * 2, h * 2);
+  }
+
+  function arenaHandles() {
+    const a = arenaView();
+    const at = (x, y) => {
+      const point = arenaWorld(a, x, y);
+      return [point.x, point.y];
+    };
+    return {
+      move: [a.x, a.y],
+      up: at(0, -a.up),
+      down: at(0, a.down),
+      left: at(-a.left, 0),
+      right: at(a.right, 0),
+      rotate: at(0, -a.up - S(22))
+    };
+  }
+
+  function drawArenaHandles() {
+    const hs = arenaHandles();
+    ctx.fillStyle = '#ffff00';
+    ctx.strokeStyle = '#0b0b0f';
+    ctx.lineWidth = S(1);
+    ['up', 'down', 'left', 'right'].forEach(function (k) {
+      const p = hs[k];
+      ctx.beginPath();
+      ctx.rect(p[0] - S(4), p[1] - S(4), S(8), S(8));
+      ctx.fill(); ctx.stroke();
+    });
+    /* 中心移动手柄 */
+    const m = hs.move, s = S(4);
+    ctx.fillRect(m[0] - s, m[1] - s, s * 2, s * 2);
+    ctx.strokeRect(m[0] - s, m[1] - s, s * 2, s * 2);
+    if (arenaSelected) {
+      ctx.beginPath();
+      ctx.moveTo(...hs.up);
+      ctx.lineTo(...hs.rotate);
+      ctx.strokeStyle = '#ffff00';
+      ctx.stroke();
+      diamond(ctx, ...hs.rotate, S(5), '#ffff00', '#0b0f16');
+    }
+  }
+
+  /* ---------------- 命中测试 ---------------- */
+  function angleDelta(a, b) {
+    let d = normAngle(b) - normAngle(a);
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return d;
+  }
+  function toGame(e) {
+    const rect = cv.getBoundingClientRect();
+    return { x: (e.clientX - rect.left - canvasOffset.x) / zoom,
+      y: (e.clientY - rect.top - canvasOffset.y) / zoom };
+  }
+
+  function hitBoneTest(b, px, py) {
+    if (b.src.kind === 'soulGravity') return false;
+    if (isEmitter(b.src) || ['presetInstance', 'parent', 'loop'].includes(b.src.kind)) return Math.hypot(px - b.x, py - b.y) <= S(12);
+    if (b.src.kind === 'boneWall') {
+      const pos = wallGeometry(b.src);
+      return Math.hypot(px - pos.x, py - pos.y) <= S(14);
+    }
+    if (b.src.kind === 'blaster') {
+      const pos = blasterPose(b);
+      return Math.hypot(px - pos.x, py - pos.y) <= Math.max(S(12), twBase(b.src, 'scaleX') * 8);
+    }
+    const rad = b.angle * Math.PI / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    const dx = px - b.x, dy = py - b.y;
+    const lx = dx * c + dy * s;
+    const ly = -dx * s + dy * c;
+    if (b.src.kind === 'texture') {
+      const image = textureImage(b.src);
+      const scale = tweenValue(b.src, 'scale', b.dt);
+      return Math.abs(lx) <= Math.max(S(10), (image?.naturalWidth || 0) * scale / 2) &&
+        Math.abs(ly) <= Math.max(S(10), (image?.naturalHeight || 0) * scale / 2);
+    }
+    if (isSoul(b.src) || ['audio', 'camera'].includes(b.src.kind)) return Math.hypot(lx, ly) <= S(12);
+    return Math.abs(lx) <= halfVisible(b) + S(2) && Math.abs(ly) <= HEAD_H / 2 + S(3);
+  }
+
+  function hitHandle(b, px, py) {
+    if (isEmitter(b.src) || b.src.kind === 'circle' || b.src.kind === 'solid') return null;
+    if (specialKinds.has(b.src.kind) && b.src.kind !== 'platform') return null;
+    const unused = unusedBoneFields(b.src);
+    const rad = b.angle * Math.PI / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    const h = halfVisible(b);
+    const rd = h + S(20);
+    const rx = b.x + c * rd, ry = b.y + s * rd;
+    if (!unused.includes('angle') && Math.hypot(px - rx, py - ry) <= S(8)) return 'rotate';
+    if (unused.includes('length')) return null;
+    const ends = [[b.x + c * h, b.y + s * h], [b.x - c * h, b.y - s * h]];
+    for (let i = 0; i < ends.length; i++) {
+      const e = ends[i];
+      if (Math.abs(px - e[0]) <= S(7) && Math.abs(py - e[1]) <= S(7)) return i === 0 ? 'end+' : 'end-';
+    }
+    return null;
+  }
+
+  function hitTest(px, py) {
+    if (selected.size === 1) {
+      const b = primaryBone();
+      if (b && (b !== state.camera || b.movable)) {
+        const view = boneView(b);
+        const pair = boneMode(b).pair;
+        if (pair && b.gapLocked === false) {
+          const part = pairViews(view).sort(function (a, b) {
+            return Math.hypot(px - a.endX, py - a.endY) - Math.hypot(px - b.endX, py - b.endY);
+          }).find(function (p) {
+            return Math.hypot(px - p.endX, py - p.endY) <= S(7);
+          });
+          if (part) return { kind: 'handle', handle: 'pair-length', bone: b, part };
+        }
+        const keys = pathKeys(b).filter(function (key) {
+          return Math.hypot(px - key.x, py - key.y) <= S(8);
+        }).sort(function (a, z) {
+          return Math.hypot(px - a.x, py - a.y) - Math.hypot(px - z.x, py - z.y) ||
+            Number(z.index === twSel?.index) - Number(a.index === twSel?.index);
+        });
+        if (keys.length) {
+          return { kind: 'handle', handle: 'path-key', bone: b, key: keys[0] };
+        }
+        const h = pair ? null : hitHandle(view, px, py);
+        if (h) return { kind: 'handle', handle: h, bone: b };
+      }
+    }
+    let templateHit = null;
+    const bones = selected.has('camera') && state.camera.movable ? [...state.bones, state.camera] : state.bones;
+    for (let i = bones.length - 1; i >= 0; i--) {
+      const b = bones[i];
+      const view = boneView(b);
+      const parts = boneMode(b).pair ? pairViews(view) : [view];
+      if (parts.some(function (part) { return hitBoneTest(part, px, py); })) {
+        if (!b.emitTemplate || selected.has(b.id)) return { kind: 'bone', bone: b };
+        templateHit ||= { kind: 'bone', bone: b };
+      }
+    }
+    if (templateHit) return templateHit;
+    const hs = arenaHandles();
+    for (const k of arenaSelected ? ['rotate', 'move', 'up', 'down', 'left', 'right'] : ['move', 'up', 'down', 'left', 'right']) {
+      if (Math.hypot(px - hs[k][0], py - hs[k][1]) <= S(7)) return { kind: 'arena', part: k };
+    }
+    return null;
+  }
+
+  /* ---------------- 鼠标交互 ---------------- */
+  cv.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    canvasSnap = e.ctrlKey;
+    if (placement) {
+      if (placement.mode === 'click') finishPlacement(toGame(e));
+      return;
+    }
+    if (playing) setPlaying(false);
+    cv.setPointerCapture(e.pointerId);
+    const p = toGame(e);
+    const hit = hitTest(p.x, p.y);
+
+    if (hit && hit.kind === 'handle') {
+      arenaSelected = false;
+      if (hit.handle === 'pair-length') {
+        const b = hit.bone;
+        const key = hit.part.key;
+        const tracks = (b.tws || []).filter(function (t) { return t.prop === key; })
+          .map(function (t) { return { track: t, from: t.from, to: t.to }; });
+        drag = { mode: 'pair-length', bone: b, part: hit.part, sx: p.x, sy: p.y,
+          base: twBase(b, key), tracks, length: hit.part.length, pushed: false };
+      } else if (hit.handle === 'rotate') {
+        drag = { mode: 'rotate', bone: hit.bone, pushed: false };
+      } else if (hit.handle === 'path-key') {
+        const { bone, key } = hit;
+        const prop = key.tw.prop;
+        selectTw({ host: bone, key: twHostKey(bone), index: key.index }, key.edge);
+        seek(bone.time + key.time);
+        drag = { mode: 'path-key', tw: key.tw, edge: key.edge, origin: p[prop],
+          value: key[prop], pushed: false };
+      } else {
+        drag = {
+          mode: settings.twoPoint && !boneMode(hit.bone).edge ? 'stretch2' : 'stretch',
+          bone: hit.bone,
+          side: hit.handle === 'end+' ? 1 : -1,
+          pushed: false
+        };
+      }
+      return;
+    }
+
+    if (hit && hit.kind === 'bone') {
+      const b = hit.bone;
+      arenaSelected = false;
+      if (inspectorView === 'arena') openInspector('properties');
+      if (e.shiftKey || e.metaKey) {
+        if (selected.has(b.id)) selected.delete(b.id);
+        else selected.add(b.id);
+      } else if (!selected.has(b.id)) {
+        selected = new Set([b.id]);
+      }
+      drag = {
+        mode: 'move',
+        sx: p.x, sy: p.y,
+        items: [...selected].filter(id => id !== 'camera' || state.camera.movable).map(function (id) {
+          const bb = boneById(id);
+          const v = boneView(bb);
+          const xt = xTw(bb), yt = yTw(bb);
+          const transform = bindingTransform(bb, curTime);
+          const followsSelection = transform && selected.has(bb.parentBinding?.id);
+          return {
+            ...(transform && { transform, followsSelection, tracks: bb.tws.filter(track => ['x', 'y'].includes(track.prop))
+              .map(track => ({ track, from: track.from, to: track.to })) }),
+            id: id, x: v.x, y: v.y, sx: bb.x, sy: bb.y,
+            xt: xt ? xt.to : 0, yt: yt ? yt.to : 0
+          };
+        }),
+        pushed: false
+      };
+      tlReveal(b.id);
+      renderAll();
+      return;
+    }
+
+    if (hit && hit.kind === 'arena') {
+      arenaSelected = true;
+      selected.clear();
+      if (inspectorView !== 'tweens') openInspector('arena');
+      drag = {
+        mode: 'arena-' + hit.part,
+        arena: Object.assign({}, state.arena),
+        view: arenaView(),
+        sx: p.x, sy: p.y,
+        pushed: false
+      };
+      renderAll();
+      return;
+    }
+
+    drag = { mode: 'marquee', sx: p.x, sy: p.y, cx: p.x, cy: p.y, add: !!(e.shiftKey || e.metaKey) };
+    if (!drag.add) { selected.clear(); arenaSelected = false; }
+    renderAll();
+  });
+
+  cv.addEventListener('pointermove', function (e) {
+    canvasSnap = e.ctrlKey;
+    const p = toGame(e);
+    placementPoint = p;
+    if (placement) { draw(); return; }
+
+    if (!drag) {
+      const hit = hitTest(p.x, p.y);
+      if (hit?.handle === 'pair-length') cv.style.cursor = Math.abs(hit.part.dx) >= Math.abs(hit.part.dy) ? 'ew-resize' : 'ns-resize';
+      else if (hit && hit.kind === 'handle') cv.style.cursor = 'crosshair';
+      else if (hit && hit.kind === 'bone') cv.style.cursor = 'move';
+      else if (hit && hit.kind === 'arena') cv.style.cursor = 'pointer';
+      else cv.style.cursor = 'default';
+      return;
+    }
+
+    if (drag.mode === 'move') {
+      const dx = p.x - drag.sx, dy = p.y - drag.sy;
+      if (dx === 0 && dy === 0) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      drag.items.forEach(function (it) {
+        const b = boneById(it.id);
+        if (!b) return;
+        if (it.transform) {
+          if (it.followsSelection) return;
+          const worldX = snapV(it.x + dx, 'x') - it.x;
+          const worldY = snapV(it.y + dy, 'y') - it.y;
+          const delta = rotatePoint(worldX, worldY, -it.transform.angle);
+          b.x = it.sx + delta.x;
+          b.y = it.sy + delta.y;
+          for (const { track, from, to } of it.tracks) {
+            track.to = to + delta[track.prop];
+            if (typeof from === 'number') track.from = from + delta[track.prop];
+          }
+          return;
+        }
+        const dt = viewDt(b);
+        const xt = xTw(b), yt = yTw(b);
+        if (xt || yt) {
+          /* 缓动中：整体平移（生成点与目标点一起移动），预览跟随鼠标 */
+          const mx = snapV(it.x + dx, 'x') - it.x;
+          const my = snapV(it.y + dy, 'y') - it.y;
+          b.x = it.sx + mx;
+          b.y = it.sy + my;
+          if (xt) xt.to = it.xt + mx;
+          if (yt) yt.to = it.yt + my;
+        } else {
+          b.x = snapV(it.x + dx, 'x') - travel(b, 'hspeed', dt);
+          b.y = snapV(it.y + dy, 'y') - travel(b, 'vspeed', dt);
+        }
+      });
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'pair-length') {
+      const b = drag.bone;
+      const part = drag.part;
+      const delta = (p.x - drag.sx) * part.dx + (p.y - drag.sy) * part.dy;
+      const raw = Math.max(0, part.length + delta);
+      const length = snapAbs(raw);
+      if (length === drag.length) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      drag.length = length;
+      const change = length - part.length;
+      b[part.key] = Math.max(0, drag.base + change);
+      for (const { track, from, to } of drag.tracks) {
+        track.to = Math.max(0, to + change);
+        if (typeof from === 'number') track.from = Math.max(0, from + change);
+      }
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'stretch') {
+      const b = drag.bone;
+      if (!b) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      const v = boneView(b);
+      const rad = v.angle * Math.PI / 180;
+      const proj = Math.abs((p.x - v.x) * Math.cos(rad) + (p.y - v.y) * Math.sin(rad));
+      const raw = Math.max(0, proj * 2 - 10);
+      const wantLen = snapAbs(raw);
+      /* 当前帧在长度缓动内时，改的是整条缓动曲线（生成值与目标一起平移），不直接覆盖 length */
+      const dl = wantLen - v.length;
+      b.length += dl;
+      shiftTw(b, 'length', dl);
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'stretch2') {
+      const b = drag.bone;
+      if (!b) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      /* 记录固定不动的另一端（以拖拽开始时的状态为准） */
+      if (drag.ox === undefined) {
+        const v0 = boneView(b);
+        const rad0 = v0.angle * Math.PI / 180, h0 = halfVisible(v0);
+        drag.ox = v0.x - Math.cos(rad0) * h0 * drag.side;
+        drag.oy = v0.y - Math.sin(rad0) * h0 * drag.side;
+        drag.rad = (v0.angle + (drag.side > 0 ? 0 : 180)) * Math.PI / 180;
+      }
+      const v = boneView(b);
+      const px = snapV(p.x, 'x'), py = snapV(p.y, 'y');
+      let ux, uy, dist;
+      if (settings.twoPointAngle) {
+        /* 端点自由拖动，角度实时变化（受角度吸附影响） */
+        const ang = settings.angleSnap
+          ? snapAngle(pointDir(drag.ox, drag.oy, px, py))
+          : normAngle(pointDir(drag.ox, drag.oy, px, py));
+        /* 当前帧在角度缓动内时同样整体平移角度缓动，而不是拿显示角度反推生成角度 */
+        const dA = angleDelta(v.angle, ang);
+        b.angle = normAngle(b.angle - dA);
+        shiftTw(b, 'angle', -dA);
+        ux = Math.cos(ang * Math.PI / 180);
+        uy = Math.sin(ang * Math.PI / 180);
+        dist = Math.hypot(px - drag.ox, py - drag.oy);
+      } else {
+        /* 仅改 length 与原点：端点沿当前角度方向移动，角度不变 */
+        ux = Math.cos(drag.rad);
+        uy = Math.sin(drag.rad);
+        dist = (px - drag.ox) * ux + (py - drag.oy) * uy;
+      }
+      dist = Math.max(10, dist);
+      /* length 跟随吸附，且不小于 0；缓动期间按差值平移整条长度曲线 */
+      const raw = Math.max(0, dist - 10);
+      const wantLen = snapAbs(raw);
+      const dl = wantLen - v.length;
+      b.length += dl;
+      shiftTw(b, 'length', dl);
+      dist = wantLen + 10;
+      /* 原点：按显示位置的差值平移（无缓动时直接落在 b.x/b.y；有缓动时连曲线一起平移） */
+      const wantX = drag.ox + ux * dist / 2;
+      const wantY = drag.oy + uy * dist / 2;
+      const dx = wantX - v.x, dy = wantY - v.y;
+      b.x += dx;
+      b.y += dy;
+      shiftTw(b, 'x', dx);
+      shiftTw(b, 'y', dy);
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'rotate') {
+      const b = drag.bone;
+      if (!b) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      const v = boneView(b);
+      const oldAngle = b.angle;
+      const target = -snapAngle(pointDir(v.x, v.y, p.x, p.y));
+      b.angle += angleDelta(-v.angle, target);
+      if (Array.isArray(b.tws)) {
+        b.tws.forEach(function (t) {
+          if (t && t.prop === 'angle') t.to = normAngle(t.to + angleDelta(oldAngle, b.angle));
+        });
+      }
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'path-key') {
+      const prop = drag.tw.prop;
+      const value = snapV(drag.value + p[prop] - drag.origin, prop);
+      const field = drag.edge === 'start' ? 'from' : 'to';
+      if (p[prop] === drag.origin && !drag.pushed) return;
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      drag.tw[field] = value;
+      renderAll();
+      return;
+    }
+
+    if (drag.mode === 'marquee') {
+      drag.cx = p.x; drag.cy = p.y;
+      draw();
+      return;
+    }
+
+    if (drag.mode.indexOf('arena-') === 0) {
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      const o = drag.arena;
+      const dx = p.x - drag.sx, dy = p.y - drag.sy;
+      if (drag.mode === 'arena-move') {
+        const nx = snapAbs(o.x + dx), ny = snapAbs(o.y + dy);
+        const mx = nx - o.x, my = ny - o.y;
+        state.arena.x = nx;
+        state.arena.y = ny;
+        (state.arena.tws || []).forEach(function (t) {
+          if (!t) return;
+          if (t.prop === 'x') t.to += mx;
+          if (t.prop === 'y') t.to += my;
+        });
+      } else if (drag.mode === 'arena-rotate') {
+        const a = drag.view;
+        const start = pointDir(a.x, a.y, drag.sx, drag.sy);
+        const current = pointDir(a.x, a.y, p.x, p.y);
+        const wanted = a.angle - angleDelta(start, current);
+        const angle = settings.angleSnap ? snapAngle(wanted) : Math.round(wanted);
+        const change = angleDelta(arenaView().angle, angle);
+        state.arena.angle += change;
+        shiftTw(state.arena, 'angle', change);
+      } else {
+        const local = rotatePoint(dx, dy, -drag.view.angle);
+        const side = drag.mode.slice(6);
+        const changes = { up: -local.y, down: local.y, left: -local.x, right: local.x };
+        const viewSize = Math.max(10, snapAbs(drag.view[side] + changes[side]));
+        const change = viewSize - arenaView()[side];
+        state.arena[side] += change;
+        shiftTw(state.arena, side, change);
+      }
+      renderAll();
+    }
+  });
+
+  function endDrag() {
+    canvasSnap = false;
+    if (!drag) return;
+    if (drag.mode === 'marquee') {
+      const x1 = Math.min(drag.sx, drag.cx), x2 = Math.max(drag.sx, drag.cx);
+      const y1 = Math.min(drag.sy, drag.cy), y2 = Math.max(drag.sy, drag.cy);
+      state.bones.forEach(function (b) {
+        const v = boneView(b);
+        if (v.x >= x1 && v.x <= x2 && v.y >= y1 && v.y <= y2) selected.add(b.id);
+      });
+    }
+    drag = null;
+    renderAll();
+    save();
+  }
+  cv.addEventListener('pointerup', endDrag);
+  cv.addEventListener('pointercancel', endDrag);
+  window.addEventListener('keyup', (e) => { if (e.key === 'Control') canvasSnap = false; });
+  window.addEventListener('blur', () => { canvasSnap = false; });
+
+  /* Ctrl + 滚轮：以光标为中心缩放画布 */
+  cv.addEventListener('wheel', function (e) {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    zoomCanvasAt(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e.clientX, e.clientY);
+  }, { passive: false });
+
+  /* 渲染区屏蔽浏览器自带缩放（Ctrl/⌘+滚轮、触控板捏合） */
+  const stageEl = $('stage');
+  $('reset-view-position').addEventListener('click', function () {
+    const pan = presetsView ? presetPan : scenePan;
+    panCanvas(-pan.x, -pan.y);
+    stageEl.scrollTo(0, 0);
+    if (!presetsView) {
+      autoFit = true;
+      zoom = fitZoom();
+      resizeCanvas();
+      syncCanvasZoomUI();
+    }
+    draw();
+  });
+  let viewDrag = null;
+  stageEl.addEventListener('pointerdown', function (e) {
+    if (e.button !== 1 || drag || viewDrag) return;
+    e.preventDefault();
+    viewDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    this.setPointerCapture(e.pointerId);
+    this.classList.add('panning');
+  });
+  stageEl.addEventListener('pointermove', function (e) {
+    if (viewDrag?.id !== e.pointerId) return;
+    panCanvas(e.clientX - viewDrag.x, e.clientY - viewDrag.y);
+    viewDrag.x = e.clientX;
+    viewDrag.y = e.clientY;
+    draw();
+  });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    stageEl.addEventListener(event, function (e) {
+      if (viewDrag?.id !== e.pointerId) return;
+      viewDrag = null;
+      this.classList.remove('panning');
+    });
+  }
+  for (const event of ['mousedown', 'auxclick']) {
+    stageEl.addEventListener(event, function (e) {
+      if (e.button === 1) e.preventDefault();
+    });
+  }
+  stageEl.addEventListener('wheel', function (e) {
+    if (e.ctrlKey || e.metaKey) e.preventDefault();
+  }, { passive: false });
+  stageEl.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+
+  cv.addEventListener('dblclick', function (e) {
+    if (placement) return;
+    const p = toGame(e);
+    placeObject(p, resourceKind);
+  });
+
+  /* ---------------- 数据操作 ---------------- */
+  const PAIR_LENGTH_KEYS = ['firstLength', 'secondLength'];
+
+  const standardBoneKeys = new Set([
+    'x', 'y', 'length', 'hspeed', 'vspeed', 'type', 'out', 'angle', 'rotate', 'auto_destroy', 'duration', 'time'
+  ]);
+  const pairGeometry = { pairH: ['x', 'left', 'right', 0, 180], pairV: ['y', 'up', 'down', 270, 90] };
+  const BONE_MODES = Object.fromEntries(Object.entries(boneDefinitions).map(function ([id, definition]) {
+    const parameters = Object.entries(definition.parameters);
+    const edge = Object.entries(definition.placement).find(([, value]) => value?.source === 'arenaEdge');
+    const pair = pairGeometry[id];
+    return [id, {
+      definition,
+      fn: definition.gml.function,
+      edge: edge && [edge[0], edge[1].side, -edge[1].inwardSign, definition.parameters.angle.default],
+      pair,
+      extra: parameters.filter(([key, field]) => !standardBoneKeys.has(key) && field.editable !== false &&
+        key !== 'gapLocked' && !PAIR_LENGTH_KEYS.includes(key)),
+      argumentFields: new Map(parameters.map(([key, field]) => [field.gmlArgument || key, [key, field]]))
+    }];
+  }));
+  const OBJECT_LABELS = Object.fromEntries(Object.entries(boneDefinitions).map(([id, def]) => [id, def.name]));
+  OBJECT_LABELS.emitter = '发射器';
+  const isEmitter = (b) => b.kind === 'emitter';
+  const EMISSION_LIMIT = 5000;
+  let emissionCache = null;
+  const emitterOverrideKeys = ['angle', 'rotate', 'hspeed', 'vspeed', 'duration', 'emitCount',
+    'emitInterval', 'emitOffset', 'emitPhase'];
+  let resourceKind = 'normal';
+  let placement = null;
+  let placementPoint = null;
+
+  function emitterTargetId(target) {
+    return typeof target === 'string' && target.startsWith('emitter:') ? Number(target.slice(8)) : null;
+  }
+
+  function presetTargetId(target) {
+    if (typeof target !== 'string' || !target.startsWith('preset:')) return null;
+    return Number(target.slice(7));
+  }
+
+  function presetById(id) {
+    return presetLibrary.find((preset) => preset.id === id);
+  }
+
+  function* objectTemplates(bones) {
+    for (const bone of bones) {
+      for (let item = bone; item; item = item.loopTemplate) yield item;
+    }
+  }
+
+  function projectEmitters() {
+    return [sceneState, ...presetLibrary].flatMap((workspace) => workspace.bones.filter(isEmitter));
+  }
+
+  function wouldCycle(owner, target, project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter])),
+    findPreset = presetById) {
+    const seen = new Set([owner.id]);
+    const resolved = new Set();
+    const stack = [{ target }];
+    while (stack.length) {
+      const job = stack.pop();
+      if (job.done) {
+        seen.delete(job.id);
+        resolved.add(job.id);
+        continue;
+      }
+      const preset = findPreset(presetTargetId(job.target));
+      const targets = preset ? preset.bones.filter((b) => isEmitter(b) && !b.emitTemplate) :
+        [project.get(emitterTargetId(job.target))].filter(Boolean);
+      for (const emitter of targets) {
+        if (seen.has(emitter.id)) return true;
+        if (resolved.has(emitter.id)) continue;
+        stack.push({ enter: emitter });
+      }
+      if (job.enter) {
+        if (seen.has(job.enter.id)) return true;
+        if (resolved.has(job.enter.id)) continue;
+        seen.add(job.enter.id);
+        stack.push({ done: true, id: job.enter.id }, { target: job.enter.emitTarget });
+      }
+    }
+    return false;
+  }
+
+  function emissionHost(shot, values = {}) {
+    const host = { ...shot.emissionBase, time: shot.time };
+    if (isEmitter(host)) {
+      host.x = templateOffset(host, 'x') + (values.x ?? 0);
+      host.y = templateOffset(host, 'y') + (values.y ?? 0);
+      for (const key of emitterOverrideKeys) {
+        if (values[key] !== undefined) host[key] = values[key];
+      }
+      if (values.emitOffset !== undefined && values.emitPhase === undefined) delete host.emitPhase;
+      return host;
+    }
+    const { definition, edge, pair } = boneMode(host);
+    for (const [key, value] of Object.entries(values)) {
+      if (key === 'x' || key === 'y') host[key] += value;
+      else if (key !== 'time' && Object.hasOwn(definition.parameters, key) &&
+        definition.parameters[key].editable !== false) host[key] = value;
+    }
+    if (edge || pair) host.emissionAngle = (shot.useBaseValues ? host.emissionAngle ?? 0 : shot.emissionAngle) +
+      (values.angle ?? 0);
+    else if (host.kind === 'solid') host.angleZ += shot.emissionAngle;
+    else host.angle += shot.emissionAngle;
+    return host;
+  }
+
+  function emissionTweens(host, tweens) {
+    const props = new Set(boneTweenProps(host).map(([key]) => key));
+    return (tweens || []).filter((t) => props.has(t?.prop));
+  }
+
+  function emissionPhase(emitter) {
+    return clamp(emitter.emitPhase ?? emitter.emitOffset % emitter.emitInterval, 0, emitter.emitInterval - 1);
+  }
+
+  function firstEmissionFrame(emitter) {
+    // 旧存档可能把首发推迟了多个周期，保留它的首发帧。
+    return emitter.emitPhase === undefined ? emitter.emitOffset : emissionPhase(emitter);
+  }
+
+  function scheduledEmissionCount(emitter, first = firstEmissionFrame(emitter)) {
+    if (emitter.duration < 0) return emitter.emitCount;
+    const available = Math.ceil((emitter.duration - first) / emitter.emitInterval);
+    return clamp(available, 0, emitter.emitCount);
+  }
+
+  function templateOffset(emitter, axis) {
+    return emitter[axis] - (emitter.emitAnchor?.[axis] ?? emitter[axis]);
+  }
+
+  function rotatePoint(x, y, angle) {
+    const rad = -angle * Math.PI / 180;
+    return { x: x * Math.cos(rad) - y * Math.sin(rad), y: x * Math.sin(rad) + y * Math.cos(rad) };
+  }
+
+  function templateMotionValue(motion, prop, dt) {
+    const { host, origin, angle } = motion;
+    if (prop === 'x' || prop === 'y') {
+      const point = rotatePoint(tweenValue(host, 'x', dt, 'hspeed'), tweenValue(host, 'y', dt, 'vspeed'), angle);
+      return origin[prop] + point[prop];
+    }
+    const speed = rotatePoint(tweenValue(host, 'hspeed', dt), tweenValue(host, 'vspeed', dt), angle);
+    return speed[prop === 'hspeed' ? 'x' : 'y'];
+  }
+
+  function isMotionProperty(prop) {
+    return prop === 'x' || prop === 'y' || prop === 'hspeed' || prop === 'vspeed';
+  }
+
+  function applyTemplateEmission(bone, shot, authored) {
+    const { override, angle } = authored;
+    const values = override.values;
+    const origin = { x: shot.emissionBase.x, y: shot.emissionBase.y };
+    const offset = rotatePoint(values.x ?? 0, values.y ?? 0, angle);
+    const speed = rotatePoint(values.hspeed ?? 0, values.vspeed ?? 0, angle);
+    const worldValues = { ...values, x: offset.x, y: offset.y, hspeed: speed.x, vspeed: speed.y };
+    Object.assign(bone, emissionHost(shot, worldValues));
+    const authoredTws = emissionTweens(bone, override.tws);
+    bone.tws = authoredTws.filter((t) => !isMotionProperty(t.prop)).map((t) => ({ ...t }));
+    shiftTw(bone, 'angle', shot.emissionAngle);
+    shiftTw(bone, 'angleZ', shot.emissionAngle);
+    const motionTracks = authoredTws.filter((t) => isMotionProperty(t.prop));
+    if (motionTracks.length) {
+      const host = { ...bone, x: values.x ?? 0, y: values.y ?? 0, hspeed: values.hspeed ?? 0,
+        vspeed: values.vspeed ?? 0, tws: motionTracks };
+      // 组合两个局部坐标轴后再旋转，独立缓动不会互相覆盖。
+      bone.templateMotion = { host, origin, angle };
+    }
+  }
+
+  function emitterPosition(emitter, dt, origin, rotation) {
+    const dx = tweenValue(emitter, 'x', dt, 'hspeed') - emitter.x + modOffset(emitter, 'x', dt);
+    const dy = tweenValue(emitter, 'y', dt, 'vspeed') - emitter.y + modOffset(emitter, 'y', dt);
+    const move = rotatePoint(dx, dy, rotation);
+    return { x: origin.x + move.x, y: origin.y + move.y };
+  }
+
+  function instantiatePresetBone(source, origin, angle, time, id, bone = {}) {
+    const point = rotatePoint(source.x, source.y, angle);
+    const speed = rotatePoint(source.hspeed, source.vspeed, angle);
+    Object.assign(bone, source, { id, time, x: origin.x + point.x, y: origin.y + point.y,
+      hspeed: speed.x, vspeed: speed.y, tws: source.tws.map(t => ({ ...t })) });
+    if (source.mods) bone.mods = source.mods.map(mod => ({ ...mod }));
+    const mode = boneMode(bone);
+    if (mode.edge || mode.pair) bone.emissionAngle = angle + (source.emissionAngle ?? 0);
+    else if (bone.kind === 'solid') bone.angleZ -= angle;
+    else bone.angle += angle;
+    if (source.kind === 'blaster') {
+      const target = rotatePoint(twBase(source, 'targetX'), twBase(source, 'targetY'), angle);
+      bone.targetX = target.x;
+      bone.targetY = target.y;
+      bone.targetAngle = twBase(source, 'targetAngle') + angle;
+    }
+    shiftTw(bone, 'angle', angle);
+    shiftTw(bone, 'angleZ', bone.kind === 'solid' ? -angle : angle);
+    if (angle % 360 === 0) {
+      shiftTw(bone, 'x', origin.x);
+      shiftTw(bone, 'y', origin.y);
+    } else if (source.tws.some((t) => isMotionProperty(t.prop))) {
+      bone.templateMotion = { host: source, origin, angle };
+      bone.tws = bone.tws.filter((t) => !isMotionProperty(t.prop));
+    }
+    return bone;
+  }
+
+  let emissionBuilding = false;
+  const loopSpans = new Map();
+
+  const LOOP_PATTERN_FIELDS = {
+    linear: [['x', '水平间距', 24], ['y', '垂直间距', 0], ['angle', '每份旋转', 0]],
+    radial: [['radius', '半径', 80], ['start', '起始角', 0], ['sweep', '张角', 360], ['angle', '每份旋转', 0],
+      ['orient', '旋转跟随径向', false]],
+    grid: [['columns', '列数', 4], ['x', '水平间距', 24], ['y', '垂直间距', 24], ['angle', '每份旋转', 0]],
+    formula: []
+  };
+
+  function canRepeatObject(bone) {
+    return canBindObject(bone) && !['parent', 'loop'].includes(bone.kind);
+  }
+
+  function attachedLoop(host) {
+    if (!host.repeatEffect || host.emitTemplate) return null;
+    const source = { ...host, x: 0, y: 0, time: 0, tws: host.tws.map(track => ({ ...track })) };
+    for (const key of ['repeatEffect', 'parentBinding', 'parentFollower', 'outerBindingHost', 'boundInstance',
+      'templateMotion', 'hidden', 'solo']) delete source[key];
+    shiftTw(source, 'x', -host.x);
+    shiftTw(source, 'y', -host.y);
+    return { ...host.repeatEffect, kind: 'loop', id: host.id, loopRoot: host.loopRoot ?? host.id,
+      x: host.x, y: host.y, angle: host.angle, time: host.time, track: host.track,
+      duration: -1, loopTemplate: source, effectHost: host };
+  }
+
+  function loopPatternData(pattern) {
+    const mode = pattern?.mode ?? 'formula';
+    if (!Object.hasOwn(LOOP_PATTERN_FIELDS, mode)) throw new Error('未知的循环排列。');
+    const result = { mode };
+    for (const [key, label, fallback] of LOOP_PATTERN_FIELDS[mode]) {
+      const value = pattern?.[key] ?? fallback;
+      const valid = typeof fallback === 'boolean' ? typeof value === 'boolean' : Number.isFinite(value);
+      if (!valid || (key === 'columns' && (!Number.isInteger(value) || value < 1 || value > EMISSION_LIMIT)) ||
+          (key === 'radius' && value < 0)) throw new Error(label + '无效。');
+      result[key] = value;
+    }
+    return result;
+  }
+
+  function loopFormulaRandom(id, index, key) {
+    let seed = 2166136261;
+    for (const char of id + ':' + index + ':' + key) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619);
+    return () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+  }
+
+  function loopPlacement(pattern, formulas, i, n, id) {
+    if (pattern.mode === 'linear') return { x: i * pattern.x, y: i * pattern.y, angle: i * pattern.angle };
+    if (pattern.mode === 'grid') return {
+      x: (i % pattern.columns) * pattern.x, y: Math.floor(i / pattern.columns) * pattern.y, angle: i * pattern.angle
+    };
+    if (pattern.mode === 'radial') {
+      const full = pattern.sweep !== 0 && pattern.sweep % 360 === 0;
+      const heading = pattern.start + pattern.sweep * i / Math.max(1, full ? n : n - 1);
+      return { ...rotatePoint(pattern.radius, 0, heading), angle: i * pattern.angle + (pattern.orient ? heading : 0) };
+    }
+    const values = { i, n, pi: Math.PI, e: Math.E, base: 0 };
+    const evaluate = key => evalFormulaAst(formulas[key], { var: name => values[name], random: loopFormulaRandom(id, i, key) });
+    return { x: evaluate('x'), y: evaluate('y'), angle: evaluate('angle') };
+  }
+
+  function loopFormulaSource(source, formulas, fields, i, n, id) {
+    let result = source;
+    for (const [key, ast] of Object.entries(formulas || {})) {
+      if (['x', 'y', 'angle'].includes(key)) continue;
+      const field = fields[key];
+      const values = { i, n, pi: Math.PI, e: Math.E, base: Number(source[key] ?? field.default ?? 0) };
+      let value = evalFormulaAst(ast, { var: name => values[name], random: loopFormulaRandom(id, i, key) });
+      if (!Number.isFinite(value)) throw new Error('第 ' + (i + 1) + ' 份的 ' + field.label + ' 结果无效。');
+      if (field.type === 'boolean') value = value !== 0;
+      else {
+        if (field.type === 'integer' || field.options) value = Math.round(value);
+        value = clamp(value, field.minimum ?? -Infinity, field.maximum ?? Infinity);
+        if (field.options && !Object.hasOwn(field.options, value)) throw new Error(field.label + '的公式结果超出可选值。');
+      }
+      if (result === source) result = { ...source };
+      result[key] = value;
+    }
+    return result;
+  }
+
+  const loopInstancePool = [];
+  let usedLoopInstances = 0;
+
+  function reuseLoopInstance() {
+    const index = usedLoopInstances++;
+    const instance = loopInstancePool[index] ?? (loopInstancePool[index] = {});
+    for (const key of Object.keys(instance)) delete instance[key];
+    blasterShakes.delete(instance);
+    return instance;
+  }
+
+  function loopFormulaParameters(host) {
+    if (!host) return {};
+    const fields = isEmitter(host) ? Object.fromEntries(emitterOverrideKeys.map(key => [key,
+      boneDefinitions.normal.parameters[key] || integerField({
+        emitCount: '发射次数', emitInterval: '发射间隔', emitOffset: '发射偏移', emitPhase: '发射余数'
+      }[key] || key, 0, ['emitCount', 'emitInterval'].includes(key) ? 1 : 0)])) : boneMode(host).definition.parameters;
+    return { ...fields, time: integerField('相对生成帧', 0), ...Object.fromEntries(
+      ['x', 'y', 'angle'].map(key => [key, numberField(fields[key]?.label || key, 0)])) };
+  }
+
+  function readLoopExpressions(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    return Object.fromEntries(Object.entries(value).filter(([key, expression]) =>
+      /^[A-Za-z][A-Za-z0-9_]*$/.test(key) && typeof expression === 'string' && expression.trim()));
+  }
+
+  function validateLoop(loop) {
+    if (!Number.isSafeInteger(loop.loopCount) || loop.loopCount < 1 || loop.loopCount > EMISSION_LIMIT) {
+      throw new Error('循环次数必须在 1 到 ' + EMISSION_LIMIT + ' 之间。');
+    }
+    if (!canBindObject(loop.loopTemplate)) throw new Error('请选择有效的模板对象。');
+    if (loopPatternData(loop.loopPattern).mode !== 'formula') return null;
+    const check = node => {
+      if (node.t === 'var' && !['i', 'n', 'pi', 'e', 'base'].includes(node.name)) throw new Error('未知循环变量 ' + node.name);
+      node.args?.forEach(check);
+      if (node.a) check(node.a);
+      if (node.b) check(node.b);
+    };
+    const fields = loopFormulaParameters(loop.loopTemplate);
+    return Object.fromEntries(Object.entries(readLoopExpressions(loop.loopExpr)).map(([key, source]) => {
+      if (!Object.hasOwn(fields, key) || fields[key].editable === false) throw new Error('此对象不支持参数 ' + key);
+      const ast = parseFormulaSrc(source);
+      validateFormulaAst(ast, ['i', 'n', 'base']);
+      check(ast);
+      return [key, ast];
+    }));
+  }
+
+  function emissionSchedule() {
+    if (emissionCache) return emissionCache;
+    emissionBuilding = true;
+    const previouslyUsed = usedLoopInstances;
+    usedLoopInstances = 0;
+    try { return buildEmissionSchedule(); }
+    finally {
+      // Keep reusable slots without retaining references into a discarded schedule.
+      for (let i = usedLoopInstances; i < previouslyUsed; i++) {
+        for (const key of Object.keys(loopInstancePool[i])) delete loopInstancePool[i][key];
+      }
+      emissionBuilding = false;
+    }
+  }
+
+  function buildEmissionSchedule() {
+    if (emissionCache) return emissionCache;
+    const emitters = new Map(projectEmitters().map((b) => [b.id, b]));
+    let bones = [];
+    const shots = [];
+    const errors = new Map();
+    let steps = 0;
+    let overflow = false;
+    const roots = new Map(state.bones.map(b => [b.id, b]));
+    const scheduled = state.bones.filter(b => !b.repeatEffect && (isEmitter(b) || b.kind === 'presetInstance'));
+    function expandLoops(seeds, onInstance, errorId) {
+      const loopQueue = seeds.map(b => attachedLoop(b) || b)
+        .filter(b => b.kind === 'loop' && b.loopTemplate).reverse();
+      while (loopQueue.length && !overflow) {
+        const loop = loopQueue.pop();
+        const loopRoot = loop.loopRoot ?? loop.id;
+        try {
+          const formulas = validateLoop(loop);
+          const pattern = loopPatternData(loop.loopPattern);
+          const fields = formulas ? loopFormulaParameters(loop.loopTemplate) : null;
+          for (let i = 0; i < loop.loopCount; i++) {
+            if (++steps > EMISSION_LIMIT) {
+              overflow = true;
+              throw new Error('循环和发射事件合计超过 ' + EMISSION_LIMIT + ' 个。');
+            }
+            const placement = loopPlacement(pattern, formulas, i, loop.loopCount, loop.id);
+            if (![placement.x, placement.y, placement.angle].every(Number.isFinite)) {
+              throw new Error('第 ' + (i + 1) + ' 份的排列结果无效。');
+            }
+            const local = rotatePoint(placement.x, placement.y, loop.angle);
+            const source = loopFormulaSource(loop.loopTemplate, formulas, fields, i, loop.loopCount, loop.id);
+            const time = Math.max(0, loop.time + (formulas?.time ? source.time : 0));
+            if (!Number.isSafeInteger(time)) throw new Error('公式生成帧超出整数范围。');
+            const child = instantiatePresetBone(source, { x: loop.x + local.x, y: loop.y + local.y },
+              (loop.effectHost ? 0 : loop.angle) + placement.angle, time, 'lp_' + loop.id + '_' + i, reuseLoopInstance());
+            Object.assign(child, { track: loop.track, loopRoot });
+            if (!loop.effectHost) child.parentFollower = loop;
+            else if (hasPoseParent(loop.effectHost)) child.outerBindingHost = loop.effectHost;
+            delete child.emitTemplate;
+            const edgeAxis = boneMode(child).edge?.[0];
+            if (edgeAxis) child.loopEdgeOffset = local[edgeAxis];
+            if (child.kind === 'boneWall') {
+              const pivot = wallGeometry(child, child.time);
+              const rotated = rotatePoint(pivot.x, pivot.y, child.angle);
+              child.loopWallTransform = { x: child.x - rotated.x, y: child.y - rotated.y, angle: child.angle };
+            }
+            if (child.kind === 'loop' || child.repeatEffect) loopQueue.push(attachedLoop(child) || child);
+            else if (child.kind !== 'parent') onInstance(child);
+          }
+        } catch (error) { errors.set(errorId ?? loopRoot, error.message); }
+      }
+    }
+    loopSpans.clear();
+    expandLoops(state.bones, child => {
+      roots.set(child.id, child);
+      if (isEmitter(child) || child.kind === 'presetInstance') scheduled.push(child);
+      else bones.push(child);
+    });
+    for (const root of scheduled) {
+      if (overflow) break;
+      if (root.emitTemplate) continue;
+      const presetRoot = root.kind === 'presetInstance';
+      const target = presetRoot ? 'preset:' + root.presetId : root.emitTarget;
+      if (wouldCycle(root, target, emitters)) {
+        errors.set(root.id, '发射器存在循环引用。');
+        continue;
+      }
+      const seed = { emitter: root, time: root.time, x: root.x, y: root.y, angle: 0, path: '', index: 0,
+        scopes: [{ overrides: root.emitOverrides, prefix: 0, angle: 0 }] };
+      const stack = [presetRoot ? { ...seed, emitter: { ...root, kind: 'emitter', emitTarget: target,
+        emitOffset: 0, emitPhase: 0, emitInterval: 1, emitCount: 1, duration: -1 } } : seed];
+      while (stack.length) {
+        const job = stack.pop();
+        if (job.presetBone) {
+          const { presetBone: source, time, x, y, angle, path, emitter, instance: placed } = job;
+          const kind = source.kind;
+          const stored = root.emitOverrides?.[path];
+          const override = stored?.kind === kind ? stored : null;
+          const shot = { kind, time, emissionPath: path, emissionRoot: root.id, emissionAngle: 0,
+            emissionSource: emitter.id, useBaseValues: true };
+          if (isEmitter(source)) {
+            shot.emissionBase = source;
+            const instance = emissionHost(shot, override?.values);
+            instance.x += source.x - templateOffset(source, 'x');
+            instance.y += source.y - templateOffset(source, 'y');
+            instance.tws = source.tws.map((t) => ({ ...t }));
+            shiftTw(instance, 'x', instance.x - source.x);
+            shiftTw(instance, 'y', instance.y - source.y);
+            instance.tws.push(...emissionTweens(instance, override?.tws));
+            const offset = rotatePoint(instance.x, instance.y, angle);
+            const scopes = job.scopes.concat({ overrides: source.emitOverrides, prefix: path.length + 1, angle });
+            stack.push({ emitter: instance, time, x: placed ? placed.x : x + offset.x, y: placed ? placed.y : y + offset.y,
+              angle, path, scopes, index: 0, bindingHost: placed });
+          } else {
+            shot.emissionBase = placed || instantiatePresetBone(source, { x, y }, angle, time, 'em_' + root.id + '_p_' + path.replaceAll('.', '_'));
+            const bone = override ? emissionHost(shot, override.values) : shot.emissionBase;
+            if (override) {
+              const tweens = emissionTweens(bone, override.tws);
+              if (Object.keys(override.values).some(isMotionProperty) || tweens.some((t) => isMotionProperty(t.prop))) {
+                delete bone.templateMotion;
+              }
+              bone.tws = bone.tws.concat(tweens);
+            }
+            bones.push(bone);
+            shot.lifeEnd = shot.time + objectLifespan(bone);
+            bone.emissionRoot = shot.emissionRoot;
+            bone.emissionPath = shot.emissionPath;
+          }
+          shots.push(shot);
+          continue;
+        }
+        const { emitter, index } = job;
+        const first = firstEmissionFrame(emitter);
+        const count = scheduledEmissionCount(emitter, first);
+        if (index >= count) continue;
+        if (++steps > EMISSION_LIMIT) {
+          overflow = true;
+          errors.set(root.id, '发射事件超过 ' + EMISSION_LIMIT + ' 个，请减少次数或嵌套。');
+          break;
+        }
+        const targetId = emitterTargetId(emitter.emitTarget);
+        const child = targetId === null ? null : emitters.get(targetId);
+        if (targetId !== null && !child) {
+          errors.set(root.id, '目标发射器已删除。');
+          break;
+        }
+        const dt = first + index * emitter.emitInterval;
+        const time = job.time + dt;
+        if (!Number.isSafeInteger(time)) {
+          errors.set(root.id, '生成帧超出整数范围。');
+          break;
+        }
+        const host = emitter.time === job.time ? emitter : { ...emitter, time: job.time };
+        let { x, y } = emitterPosition(host, dt, job, job.angle);
+        let angle = job.angle + tweenValue(host, 'angle', dt, 'rotate') + modOffset(host, 'angle', dt);
+        if (job.bindingHost || (!presetRoot && !job.path)) {
+          const pose = transformObjectPose({ x, y, angle: -angle }, bindingTransform(job.bindingHost || root, time));
+          x = pose.x; y = pose.y; angle = -pose.angle;
+        }
+        const path = job.path ? job.path + '.' + index : String(index);
+        if (index + 1 < count) stack.push({ ...job, index: index + 1 });
+        const preset = presetById(presetTargetId(emitter.emitTarget));
+        if (emitter.emitTarget?.startsWith('preset:')) {
+          if (!preset) {
+            errors.set(root.id, '发射预设已删除。');
+            break;
+          }
+          // 先建立整份预设的实例映射，再解析预设内部的父子关系。
+          const instances = new Map();
+          const jobs = [];
+          for (const [i, source] of preset.bones.entries()) {
+            if (isEmitter(source) && source.emitTemplate) continue;
+            if (++steps > EMISSION_LIMIT || !Number.isSafeInteger(time + source.time)) {
+              overflow = true;
+              errors.set(root.id, '预设发射事件过多或生成帧超出范围。');
+              break;
+            }
+            const childPath = path + '.' + i;
+            const instance = instantiatePresetBone(source, { x, y }, angle, time + source.time,
+              'em_' + root.id + '_p_' + childPath.replaceAll('.', '_'));
+            instances.set(source.id, instance);
+            if (!source.repeatEffect && !['parent', 'loop'].includes(source.kind)) {
+              jobs.push({ presetBone: source, time: instance.time, x, y, angle, path: childPath,
+                emitter, scopes: job.scopes, instance: isEmitter(source) && !source.parentBinding ? null : instance });
+            }
+          }
+          for (const instance of instances.values()) {
+            const relation = instance.parentBinding;
+            if (!relation) continue;
+            if (isSceneParent(relation.id)) {
+              const at = time + relation.at;
+              instance.parentBinding = { ...relation, at, pose: sceneParentPose(relation.id, at) };
+              continue;
+            }
+            const boundInstance = instances.get(relation.id);
+            if (!boundInstance) {
+              delete instance.parentBinding;
+              continue;
+            }
+            const point = rotatePoint(relation.pose.x, relation.pose.y, angle);
+            instance.boundInstance = boundInstance;
+            instance.parentBinding = { ...relation, at: time + relation.at,
+              parentStart: time + (relation.parentStart ?? boundInstance.time - time),
+              pose: { x: x + point.x, y: y + point.y, angle: relation.pose.angle - angle } };
+          }
+          let loopIndex = preset.bones.length;
+          expandLoops([...instances.values()], instance => {
+            const childPath = path + '.' + loopIndex++;
+            jobs.push({ presetBone: instance, time: instance.time, x: 0, y: 0, angle: 0,
+              path: childPath, emitter, scopes: job.scopes, instance });
+          }, root.id);
+          if (overflow) stack.length = 0;
+          else stack.push(...jobs.reverse());
+          continue;
+        }
+        const kind = child ? 'emitter' :
+          (Object.hasOwn(BONE_MODES, emitter.emitTarget) ? emitter.emitTarget : 'normal');
+        const stored = root.emitOverrides?.[path];
+        const override = stored?.kind === kind && !stored.local ? stored : null;
+        const authored = job.scopes.map((scope) =>
+          ({ override: scope.overrides?.[path.slice(scope.prefix)], angle: scope.angle }))
+          .find((entry) => entry.override?.local && entry.override.kind === kind);
+        const shot = { kind, time, emissionPath: path, emissionRoot: root.id, emissionAngle: angle,
+          emissionSource: emitter.id };
+        if (child) {
+          shot.emissionBase = child;
+          const values = { ...authored?.override.values, ...override?.values };
+          const instance = emissionHost(shot, values);
+          instance.tws = child.tws.map((t) => ({ ...t }));
+          // 模板的绝对坐标缓动转为当前发射实例的偏移坐标。
+          shiftTw(instance, 'x', instance.x - child.x);
+          shiftTw(instance, 'y', instance.y - child.y);
+          instance.tws.push(...emissionTweens(instance, authored?.override.tws), ...emissionTweens(instance, override?.tws));
+          shots.push(shot);
+          const offset = rotatePoint(instance.x, instance.y, angle);
+          const scopes = child.emitOverrides ? job.scopes.concat({
+            overrides: child.emitOverrides, prefix: path.length + 1, angle
+          }) : job.scopes;
+          stack.push({ emitter: instance, time, x: x + offset.x, y: y + offset.y, angle, path, scopes, index: 0 });
+        } else {
+          shot.emissionBase = Object.assign(makeBone(x, y, kind, 'em_' + root.id + '_' + steps), { x, y });
+          const bone = emissionHost(shot, override?.values);
+          bone.tws = emissionTweens(bone, override?.tws);
+          if (authored) {
+            const ownTweens = bone.tws;
+            applyTemplateEmission(bone, shot, authored);
+            if (override) {
+              const sceneValues = emissionHost(shot, override.values);
+              for (const key of Object.keys(override.values)) {
+                if (key === 'angle' && (boneMode(bone).edge || boneMode(bone).pair)) bone.emissionAngle = sceneValues.emissionAngle;
+                else if (key in sceneValues) bone[key] = sceneValues[key];
+              }
+              if (Object.keys(override.values).some(isMotionProperty) || ownTweens.some((t) => isMotionProperty(t.prop))) {
+                delete bone.templateMotion;
+              }
+              bone.tws.push(...ownTweens);
+            }
+          }
+          bones.push(bone);
+          shot.lifeEnd = shot.time + objectLifespan(bone);
+          bone.emissionRoot = shot.emissionRoot;
+          bone.emissionPath = shot.emissionPath;
+          shots.push(shot);
+        }
+      }
+    }
+    const presetInstances = new Map([...roots.values()].filter(b => b.kind === 'presetInstance').map(b => [b.id, []]));
+    bones = bones.filter(bone => {
+      const parent = roots.get(bone.emissionRoot);
+      const cuts = [];
+      if (parent?.kind === 'presetInstance' && parent.duration >= 0) cuts.push(parent.time + parent.duration);
+      for (let loop = bone.parentFollower || parent?.parentFollower; loop; loop = loop.parentFollower) {
+        if (loop.kind === 'loop' && loop.duration >= 0) cuts.push(loop.time + loop.duration);
+      }
+      if (!cuts.length) return true;
+      const available = Math.min(...cuts) - bone.time;
+      if (available <= 0) return false;
+      if (!isSoul(bone) && objectLifespan(bone) > available) setTimelineCut(bone, available);
+      return true;
+    });
+    for (const bone of bones) {
+      presetInstances.get(bone.emissionRoot)?.push(bone);
+      const parent = roots.get(bone.emissionRoot);
+      if (parent?.loopRoot != null && roots.get(parent.loopRoot)?.repeatEffect) {
+        presetInstances.get(parent.loopRoot)?.push(bone);
+      }
+      if (parent?.kind === 'presetInstance' && parent.mods?.length && supportsPresetPose(bone)) {
+        bone.presetModHost = parent;
+      }
+    }
+    for (const bone of bones) {
+      const root = roots.get(bone.emissionRoot);
+      if (root?.loopRoot != null) bone.loopRoot = root.loopRoot;
+      if (root?.kind === 'presetInstance' && (root.parentBinding || root.parentFollower || root.outerBindingHost)) {
+        bone.outerBindingHost = root;
+      }
+      if (bone.loopRoot == null) continue;
+      const life = bone.time - (roots.get(bone.loopRoot)?.time ?? bone.time) + (isSoul(bone) ? 1 : objectLifespan(bone));
+      for (let loop = bone.parentFollower; loop; loop = loop.parentFollower) {
+        if (loop.kind === 'loop') loopSpans.set(loop.id, Math.max(loopSpans.get(loop.id) ?? 1, life));
+      }
+      loopSpans.set(bone.loopRoot, Math.max(loopSpans.get(bone.loopRoot) ?? 1, life));
+    }
+    for (const bone of bones) {
+      if (isSoul(bone) && !boneById(bone.emissionRoot) && boneById(bone.loopRoot)) {
+        bone.emissionPath = bone.emissionRoot.match(/\d+/g).join('.') + '.' + bone.emissionPath;
+        bone.emissionRoot = bone.loopRoot;
+      }
+    }
+    const soulCues = bones.filter(b =>
+      isSoul(b) && !roots.get(b.emissionRoot)?.suppressedSoulCues?.includes(b.emissionPath));
+    for (const cue of soulCues) {
+      const offset = roots.get(cue.emissionRoot)?.soulCueOffsets?.[cue.emissionPath];
+      if (Number.isSafeInteger(offset)) cue.time = Math.max(0, cue.time + offset);
+    }
+    emissionCache = { bones, shots, errors, presetInstances, soulCues };
+    return emissionCache;
+  }
+
+  function boneMode(b) { return BONE_MODES[b.kind] || BONE_MODES.normal; }
+
+  function boneParam(b, key) {
+    return b[key] ?? boneMode(b).definition.parameters[key]?.default;
+  }
+
+  function unusedBoneFields(b) {
+    if (isEmitter(b)) return ['length', 'type', 'out', 'auto'];
+    const fields = boneMode(b).definition.parameters;
+    return [...standardBoneKeys].filter((key) => !fields[key] || fields[key].editable === false)
+      .map((key) => key === 'auto_destroy' ? 'auto' : key);
+  }
+
+  function makeBone(x, y, kind, id) {
+    const b = {
+      kind: kind,
+      id,
+      x: snapV(x, 'x'), y: snapV(y, 'y'),
+      length: 0,
+      angle: 0,
+      type: 0,
+      out: 0,
+      rotate: 0,
+      auto_destroy: false,
+      duration: -1,
+      hspeed: 0,
+      vspeed: 0,
+      time: Math.round(curTime)
+    };
+    b.tws = [];
+    if (b.kind === 'loop') Object.assign(b, { loopCount: 8, loopPattern: { mode: 'linear', x: 24 }, loopExpr: { x: '', y: '', angle: '' } });
+    if (isEmitter(b)) {
+      Object.assign(b, { emitCount: 10, emitInterval: 5, emitOffset: 0, emitPhase: 0, emitTarget: 'normal',
+        emitOrientationVersion: 1, duration: 46 });
+    } else {
+      for (const [key, field] of Object.entries(boneMode(b).definition.parameters)) {
+        if (field.default !== undefined) b[key] = field.default;
+      }
+    }
+    return b;
+  }
+
+  function placeObject(p, kind, time, asset) {
+    pushUndo();
+    const b = makeBone(p.x, p.y, kind, nextId++);
+    if (!specialKinds.has(kind)) b.duration = 60;
+    if (asset) {
+      b.assetId = asset.id;
+      b.assetName = asset.name;
+      b.gmlAsset = asset.name.replace(/\.[^.]+$/, '');
+      b.name = asset.name;
+    }
+    if (typeof time === 'number') b.time = clamp(Math.round(time), 0, timelineTotal());
+    state.bones.push(b);
+    selected = new Set([b.id]);
+    arenaSelected = false;
+    twSel = null;
+    openInspector('properties');
+    renderAll();
+    save();
+  }
+
+  function startPlacement(mode) {
+    if (playing) setPlaying(false);
+    placement = { mode, kind: resourceKind };
+    cv.classList.add('placing');
+    $('resource-message').textContent = mode === 'alt' ? '松开左 Alt 放置，Esc 取消。' : '在画布点击放置，Esc 取消。';
+    draw();
+  }
+
+  function finishPlacement(point) {
+    if (!placement) return;
+    const { kind } = placement;
+    placement = null;
+    cv.classList.remove('placing');
+    $('resource-message').textContent = '';
+    if (point) placeObject(point, kind);
+    else draw();
+  }
+
+  cv.addEventListener('pointerenter', function (e) {
+    placementPoint = toGame(e);
+    if (placement) draw();
+  });
+  cv.addEventListener('pointerleave', function () {
+    if (!drag) canvasSnap = false;
+    placementPoint = null;
+    if (placement) draw();
+  });
+  window.addEventListener('blur', function () { finishPlacement(null); });
+
+  /* 内置资源按类型分组，保留虚拟路径供本地资源库引用。 */
+  const RESOURCE_FOLDERS = [
+    { path: 'objects', name: '内置对象' },
+    { path: 'objects/bones', name: '骨头' },
+    { path: 'objects/bones/basic', name: '普通' },
+    { path: 'objects/bones/edges', name: '贴边' },
+    { path: 'objects/bones/groups', name: '组合' },
+    { path: 'objects/bones/special', name: '特殊' },
+    { path: 'objects/emitter', name: '发射器' },
+    { path: 'objects/souls', name: '灵魂' },
+    { path: 'objects/patterns', name: '预设弹幕' },
+    { path: 'objects/groups', name: '循环与父物体' },
+    { path: 'imports', name: '外部资源' }
+  ];
+  const RESOURCE_TYPES = [
+    ['objects/bones/basic', ['normal']],
+    ['objects/bones/edges', ['top', 'bottom', 'left', 'right']],
+    ['objects/bones/groups', ['pairH', 'pairV']],
+    ['objects/bones/special', ['circle', 'solid', 'arrow']],
+    ['objects/emitter', ['emitter']],
+    ['objects/souls', ['soulRed', 'soulBlue', 'soulGravity']],
+    ['objects/patterns', ['boneWall', 'blaster', 'platform']],
+    ['objects/groups', ['parent']]
+  ];
+  const openResourceFolders = new Set(['objects', 'objects/bones', 'objects/bones/basic', 'objects/emitter', 'objects/groups']);
+  const knownAssetFolders = new Set();
+  let activeResourceFolder = 'imports';
+  let resourceEntries = [];
+  let resourceDatabase;
+
+  function libraryRequest(mode, action) {
+    resourceDatabase ||= new Promise(function (resolve, reject) {
+      const opening = indexedDB.open('uteu-resources', 1);
+      opening.onupgradeneeded = function () { opening.result.createObjectStore('entries', { keyPath: 'id' }); };
+      opening.onsuccess = function () { resolve(opening.result); };
+      opening.onerror = function () { reject(opening.error); };
+    });
+    return resourceDatabase.then(function (db) {
+      return new Promise(function (resolve, reject) {
+        const tx = db.transaction('entries', mode);
+        const request = action(tx.objectStore('entries'));
+        tx.oncomplete = function () { resolve(request?.result); };
+        tx.onabort = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  async function reloadLibrary() {
+    try {
+      resourceEntries = await libraryRequest('readonly', (store) => store.getAll());
+      for (const entry of resourceEntries) {
+        if (entry.kind !== 'file' || !entry.folder.startsWith('imports/') || knownAssetFolders.has(entry.folder)) continue;
+        knownAssetFolders.add(entry.folder);
+        openResourceFolders.add(entry.folder);
+      }
+      renderResources();
+      if (state.bones.some(isMediaObject)) draw();
+    } catch {
+      $('resource-message').textContent = '无法访问本地资源库。';
+    }
+  }
+
+  const previewMimeTypes = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+    bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif', ico: 'image/x-icon',
+    mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+    m4a: 'audio/mp4', aac: 'audio/aac'
+  };
+
+  function resourcePreviewMime(name, type) {
+    if (/^(image|audio)\//i.test(type)) return type;
+    const extension = name.split('.').pop().toLowerCase();
+    return Object.hasOwn(previewMimeTypes, extension) ? previewMimeTypes[extension] : '';
+  }
+
+  const resourcePreview = $('resource-preview');
+  let previewAsset = null;
+  let previewUrl = null;
+  const textureImages = new Map();
+  const audioLengths = new WeakMap();
+  const audioWaveforms = new WeakMap();
+
+  function findMediaAsset(b) {
+    return resourceEntries.find((entry) => entry.id === b.assetId) ||
+      resourceEntries.find((entry) => entry.kind === 'file' && entry.name === b.assetName &&
+        resourcePreviewMime(entry.name, entry.blob.type).startsWith(b.kind === 'audio' ? 'audio/' : 'image/'));
+  }
+
+  function typedMediaBlob(asset) {
+    const type = resourcePreviewMime(asset.name, asset.blob.type);
+    return asset.blob.type === type ? asset.blob : asset.blob.slice(0, asset.blob.size, type);
+  }
+
+  function audioNaturalFrames(b) {
+    const asset = findMediaAsset(b);
+    if (!asset) return null;
+    if (!audioLengths.has(asset.blob)) {
+      audioLengths.set(asset.blob, null);
+      const audio = new Audio();
+      const url = URL.createObjectURL(typedMediaBlob(asset));
+      const finish = () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          audioLengths.set(asset.blob, Math.max(1, Math.ceil(audio.duration * 60 - 1e-6)));
+        }
+        audio.removeAttribute('src');
+        URL.revokeObjectURL(url);
+        if (primaryBone()?.kind === 'audio') syncInputs(false);
+        drawTimeline();
+      };
+      audio.addEventListener('loadedmetadata', finish, { once: true });
+      audio.addEventListener('error', finish, { once: true });
+      audio.preload = 'metadata';
+      audio.src = url;
+    }
+    return audioLengths.get(asset.blob);
+  }
+
+  function audioInFrame(b) {
+    return Math.max(0, Math.trunc(b.audioIn || 0));
+  }
+
+  function audioAvailableFrames(b) {
+    return Math.max(0, (audioNaturalFrames(b) ?? Infinity) - audioInFrame(b));
+  }
+
+  function audioEndFrame(b) {
+    const source = audioAvailableFrames(b);
+    const requested = b.duration < 0 ? Infinity : b.duration;
+    return Math.max(b.time, Math.min(timelineTotal(), b.time + Math.min(requested, source)));
+  }
+
+  function audioWaveform(b) {
+    const asset = findMediaAsset(b);
+    if (!asset) return null;
+    if (!audioWaveforms.has(asset.blob)) {
+      audioWaveforms.set(asset.blob, null);
+      decodeWaveform(asset.blob).then(waveform => {
+        audioWaveforms.set(asset.blob, waveform);
+        drawTimeline();
+      }).catch(() => {});
+    }
+    return audioWaveforms.get(asset.blob);
+  }
+
+  async function decodeWaveform(blob) {
+    const decoder = new OfflineAudioContext(1, 1, 22050);
+    const audio = await decoder.decodeAudioData(await blob.arrayBuffer());
+    const bins = Math.min(audio.length, 4096);
+    const peaks = new Float32Array(bins);
+    for (let channel = 0; channel < audio.numberOfChannels; channel++) {
+      const data = audio.getChannelData(channel);
+      for (let i = 0; i < bins; i++) {
+        const end = Math.floor((i + 1) * data.length / bins);
+        let peak = peaks[i];
+        for (let j = Math.floor(i * data.length / bins); j < end; j++) {
+          peak = Math.max(peak, Math.abs(data[j]));
+        }
+        peaks[i] = peak;
+      }
+    }
+    return { peaks, frames: audio.duration * 60 };
+  }
+
+  function textureImage(b) {
+    const asset = findMediaAsset(b);
+    if (!asset) return null;
+    if (!textureImages.has(asset.id)) {
+      const image = new Image();
+      const url = URL.createObjectURL(typedMediaBlob(asset));
+      image.onload = () => { URL.revokeObjectURL(url); draw(); };
+      image.onerror = () => URL.revokeObjectURL(url);
+      textureImages.set(asset.id, image);
+      image.src = url;
+    }
+    return textureImages.get(asset.id);
+  }
+
+  function previewResource(asset) {
+    const type = resourcePreviewMime(asset.name, asset.blob.type);
+    if (!type) {
+      downloadFile(asset.blob, asset.name);
+      return;
+    }
+    previewAsset = asset;
+    previewUrl = URL.createObjectURL(typedMediaBlob(asset));
+    const media = document.createElement(type.startsWith('image/') ? 'img' : 'audio');
+    if (media.tagName === 'IMG') media.alt = asset.name;
+    else {
+      media.controls = true;
+      media.preload = 'metadata';
+    }
+    const message = $('resource-preview-message');
+    message.hidden = true;
+    media.addEventListener('error', () => {
+      message.textContent = '无法预览此文件，可以下载原文件。';
+      message.hidden = false;
+    });
+    $('resource-preview-title').textContent = asset.name;
+    $('resource-preview-content').replaceChildren(media);
+    media.src = previewUrl;
+    resourcePreview.showModal();
+  }
+
+  $('resource-preview-download').addEventListener('click', function () {
+    if (previewAsset) downloadFile(previewAsset.blob, previewAsset.name);
+  });
+  resourcePreview.addEventListener('close', function () {
+    const audio = $('resource-preview-content').querySelector('audio');
+    if (audio) audio.pause();
+    $('resource-preview-content').replaceChildren();
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = null;
+    previewAsset = null;
+  });
+
+  function renderResources() {
+    const tree = $('resource-tree');
+    tree.replaceChildren();
+    const folders = RESOURCE_FOLDERS.concat(resourceEntries.filter((entry) => entry.kind === 'folder'));
+    const elements = new Map();
+    for (const { path, name } of folders.sort((a, b) => a.path.split('/').length - b.path.split('/').length)) {
+      const branch = document.createElement('details');
+      branch.open = openResourceFolders.has(path);
+      branch.classList.toggle('res-root', path.indexOf('/') < 0);
+      const title = document.createElement('summary');
+      title.dataset.folder = path;
+      title.textContent = name;
+      title.classList.toggle('is-current', path === activeResourceFolder);
+      branch.append(title);
+      branch.addEventListener('toggle', function () {
+        if (branch.open) openResourceFolders.add(path);
+        else openResourceFolders.delete(path);
+      });
+      const parent = path.slice(0, path.lastIndexOf('/'));
+      (elements.get(parent) || tree).append(branch);
+      elements.set(path, branch);
+    }
+    for (const [path, kinds] of RESOURCE_TYPES) {
+      for (const kind of kinds) {
+        const entry = document.createElement('button');
+        entry.type = 'button';
+        entry.className = 'resource-entry';
+        entry.dataset.kind = kind;
+        entry.draggable = true;
+        entry.textContent = OBJECT_LABELS[kind];
+        entry.setAttribute('aria-pressed', String(resourceKind === kind));
+        elements.get(path).append(entry);
+      }
+    }
+    for (const asset of resourceEntries.filter((entry) => entry.kind === 'file')) {
+      const entry = document.createElement('button');
+      entry.type = 'button';
+      entry.className = 'resource-entry';
+      entry.dataset.asset = asset.id;
+      entry.textContent = asset.name;
+      const type = resourcePreviewMime(asset.name, asset.blob.type);
+      entry.draggable = !!type;
+      entry.title = type ? '点击预览，拖到画布或时间轴创建对象' : '下载已导入的资源';
+      (elements.get(asset.folder) || elements.get('imports')).append(entry);
+    }
+  }
+
+  $('resource-tree').addEventListener('click', function (e) {
+    const folder = e.target.closest('[data-folder]');
+    if (folder) {
+      activeResourceFolder = folder.dataset.folder;
+      for (const item of this.querySelectorAll('[data-folder]')) item.classList.toggle('is-current', item === folder);
+      return;
+    }
+    const item = e.target.closest('.resource-entry');
+    if (!item) return;
+    if (item.dataset.kind) {
+      resourceKind = item.dataset.kind;
+      if (placement) placement.kind = resourceKind;
+      activeResourceFolder = item.parentElement.querySelector('summary').dataset.folder;
+      for (const button of this.querySelectorAll('[data-kind]')) {
+        button.setAttribute('aria-pressed', String(button === item));
+      }
+      for (const summary of this.querySelectorAll('[data-folder]')) {
+        summary.classList.toggle('is-current', summary.dataset.folder === activeResourceFolder);
+      }
+      $('resource-message').textContent = '待放置：' + OBJECT_LABELS[resourceKind];
+      return;
+    }
+    const asset = resourceEntries.find((entry) => entry.id === item.dataset.asset);
+    if (!asset) return;
+    previewResource(asset);
+  });
+  $('resource-tree').addEventListener('dblclick', function (e) {
+    if (e.target.closest('[data-kind]')) startPlacement('click');
+  });
+
+  const resourceDragType = 'application/x-uteu-resource';
+  const mediaDragType = 'application/x-uteu-media';
+  const presetDragType = 'application/x-uteu-preset';
+  const objectDragType = 'application/x-uteu-object';
+  $('resource-tree').addEventListener('dragstart', function (e) {
+    const item = e.target.closest('.resource-entry');
+    if (!item?.draggable || !e.dataTransfer) return;
+    finishPlacement(null);
+    e.dataTransfer.effectAllowed = 'copy';
+    if (item.dataset.kind) e.dataTransfer.setData(resourceDragType, item.dataset.kind);
+    else e.dataTransfer.setData(mediaDragType, item.dataset.asset);
+  });
+
+  function registerResourceDrop(zone, apply, acceptMedia = false) {
+    function clear() { zone.classList.remove('resource-drop'); }
+    zone.addEventListener('dragover', function (e) {
+      const types = e.dataTransfer?.types;
+      if (!types?.includes(resourceDragType) && !(acceptMedia && types?.includes(mediaDragType))) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      zone.classList.add('resource-drop');
+    });
+    zone.addEventListener('dragleave', function (e) {
+      if (!zone.contains(e.relatedTarget)) clear();
+    });
+    zone.addEventListener('drop', function (e) {
+      clear();
+      if (acceptMedia && e.dataTransfer?.types.includes(mediaDragType)) {
+        e.preventDefault();
+        const asset = resourceEntries.find((entry) => entry.id === e.dataTransfer.getData(mediaDragType));
+        if (asset) {
+          const type = resourcePreviewMime(asset.name, asset.blob.type);
+          if (type) apply(type.startsWith('audio/') ? 'audio' : 'texture', e, asset);
+        }
+        return;
+      }
+      if (!e.dataTransfer?.types.includes(resourceDragType)) return;
+      e.preventDefault();
+      const kind = e.dataTransfer.getData(resourceDragType);
+      if (Object.hasOwn(OBJECT_LABELS, kind) && kind !== 'camera') apply(kind, e);
+    });
+    document.addEventListener('dragend', clear);
+  }
+
+  registerResourceDrop(cv, function (kind, e, asset) {
+    if (playing) setPlaying(false);
+    canvasSnap = e.ctrlKey;
+    try { placeObject(toGame(e), kind, undefined, asset); }
+    finally { canvasSnap = false; }
+  }, true);
+  /* 拖到时间轴：在战斗框中心创建，开始帧取落点对应的时间 */
+  registerResourceDrop($('tl-scroll'), function (kind, e, asset) {
+    if (playing) setPlaying(false);
+    const rect = $('tl-cv').getBoundingClientRect();
+    const time = tlTimeAt(e.clientX - rect.left, tlMetrics());
+    placeObject({ x: state.arena.x, y: state.arena.y }, kind, time, asset);
+  }, true);
+  $('resource-folder').addEventListener('click', function () {
+    $('folder-parent').textContent = activeResourceFolder;
+    $('folder-name').value = '';
+    $('folder-error').textContent = '';
+    $('resource-folder-dialog').showModal();
+  });
+  $('folder-cancel').addEventListener('click', function () { $('resource-folder-dialog').close(); });
+  $('resource-folder-form').addEventListener('submit', async function (e) {
+    e.preventDefault();
+    const name = $('folder-name').value.trim();
+    if (!name) return;
+    if (/[\\/]/.test(name) || name === '.' || name === '..') {
+      $('folder-error').textContent = '请输入有效的文件夹名称。';
+      return;
+    }
+    const parent = activeResourceFolder;
+    const path = parent + '/' + name;
+    if (RESOURCE_FOLDERS.concat(resourceEntries).some((entry) => entry.path === path)) {
+      $('folder-error').textContent = '该文件夹已存在。';
+      return;
+    }
+    try {
+      await libraryRequest('readwrite', (store) => store.add({ id: 'folder:' + path, kind: 'folder', path, name }));
+      activeResourceFolder = path;
+      openResourceFolders.add(parent);
+      openResourceFolders.add(path);
+      await reloadLibrary();
+      $('resource-folder-dialog').close();
+    } catch {
+      $('folder-error').textContent = '无法保存文件夹。';
+    }
+  });
+  $('resource-import').addEventListener('click', function () { $('resource-files').click(); });
+  $('resource-files').addEventListener('change', function () {
+    const files = [...this.files];
+    this.value = '';
+    importResourceFiles(files);
+  });
+
+  function assetPathSegment(value, fallback, limit = 120) {
+    let name = value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, limit).replace(/[. ]+$/, '');
+    if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) name = '_' + name;
+    return name || fallback;
+  }
+
+  async function importResourceFiles(files) {
+    if (!files.length) return;
+    const project = assetPathSegment($('export-name').value.trim().replace(/\.json$/i, ''), 'bone_layout');
+    const folder = 'imports/' + project;
+    const entries = [];
+    let failures = 0;
+    const useDisk = desktop.available;
+    for (const file of files) {
+      try {
+        const diskName = useDisk ? await desktop.storeAsset(project, assetPathSegment(file.name, 'resource', 155), file) : null;
+        entries.push({ id: 'file:' + crypto.randomUUID(), kind: 'file', folder, name: file.name, blob: file, diskName });
+      } catch {
+        failures++;
+      }
+    }
+    try {
+      if (entries.length) {
+        await libraryRequest('readwrite', store => {
+          store.put({ id: 'folder:' + folder, kind: 'folder', path: folder, name: project });
+          for (const entry of entries) store.add(entry);
+        });
+        openResourceFolders.add('imports');
+        openResourceFolders.add(folder);
+        await reloadLibrary();
+      }
+      const location = useDisk ? 'asset/' + project + '/' : '浏览器资源库';
+
+      $('resource-message').textContent = '已导入 ' + entries.length + ' 个文件到 ' + location +
+        (failures ? '，' + failures + ' 个文件写入失败。' : '。');
+    } catch {
+      $('resource-message').textContent = '无法更新本地资源列表。';
+    }
+  }
+
+  const resourcePanel = $('resources');
+  resourcePanel.addEventListener('dragover', function (event) {
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    this.classList.add('file-drop');
+  });
+  resourcePanel.addEventListener('dragleave', function (event) {
+    if (!this.contains(event.relatedTarget)) this.classList.remove('file-drop');
+  });
+  resourcePanel.addEventListener('drop', function (event) {
+    this.classList.remove('file-drop');
+    if (!event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    importResourceFiles([...event.dataTransfer.files]);
+  });
+
+  function isSelectedForDeletion(b) {
+    return selected.has(b.id);
+  }
+
+  function deleteSelected() {
+    const emitted = emissionSchedule().soulCues.filter(isSelectedForDeletion);
+    if (!emitted.length && !state.bones.some(isSelectedForDeletion)) return;
+    pushUndo();
+    for (const cue of emitted) {
+      const root = boneById(cue.emissionRoot);
+      (root.suppressedSoulCues ??= []).push(cue.emissionPath);
+    }
+    for (const child of state.bones) {
+      if (!selected.has(child.parentBinding?.id) || selected.has(child.id)) continue;
+      if (child.kind !== 'audio') {
+        const pose = worldObjectPose(child, curTime);
+        const local = localObjectPose(child, viewDt(child));
+        const dx = pose.x - local.x, dy = pose.y - local.y, da = local.angle - pose.angle;
+        shiftBoundPose(child, dx, dy, da);
+      }
+      delete child.parentBinding;
+    }
+    state.bones = state.bones.filter((b) => !isSelectedForDeletion(b));
+    selected = new Set(state.bones.filter((b) => selected.has(b.id)).map((b) => b.id));
+    renderAll();
+    save();
+  }
+
+  function copySelected() {
+    const current = twCurrent();
+    const indices = current ? (twSel.indices || [current.index]) : [];
+    copiedTweens = current ? indices.map(index => structuredClone(current.host.tws[index])) : [];
+    clipboard = current ? [] : structuredClone(state.bones.filter(b => selected.has(b.id)));
+  }
+
+  function pasteTweens() {
+    const host = twqHost();
+    if (!host) return;
+    const tweens = structuredClone(copiedTweens).filter(tween => twPropAllowed(host, tween.prop) &&
+      (tween.type !== 'CUSTOM' || customAllowed(host, tween.prop)));
+    if (!tweens.length) return;
+    pushUndo();
+    const origin = Math.min(...tweens.map(tween => twSpan(tween).s));
+    const desired = Math.max(0, Math.round(curTime - twHostStart(host)));
+    for (const tween of tweens) tween.delay = twSpan(tween).s - origin;
+    const start = fitTweenGroup(host, tweens, desired);
+    const indices = [];
+    for (const tween of tweens) {
+      tween.delay = fitTween(host, tween, start + tween.delay);
+      (host.tws ??= []).push(tween);
+      indices.push(host.tws.length - 1);
+    }
+    selectTw({ host, key: twHostKey(host), index: indices[0] }, undefined, indices);
+    revealRows();
+    save();
+  }
+
+  function pasteCopied() {
+    if (copiedTweens.length) { pasteTweens(); return; }
+    if (!clipboard.length) return;
+    pushUndo();
+    const ids = [];
+    const copiedIds = new Map(clipboard.map((bone) => [bone.id, nextId++]));
+    /* 粘贴起点 = 当前预览时间：多个对象保留相对间隔，最早的落在预览时间 */
+    const baseT = clipboard.reduce(function (m, c) { return Math.min(m, c.time || 0); }, Infinity);
+    const pasteAt = Math.max(0, Math.round(curTime));
+    /* 现有轨道占用情况，用于判断粘贴后是否重叠 */
+    const occ = twLanePack(state.bones).map(function (lane) {
+      return lane.items.map(function (it) { return { t: it.t, end: it.end }; });
+    });
+    const freeLane = function (lane, t, d) {
+      const arr = occ[lane];
+      if (!arr || !arr.length) return true;
+      const end = d < 0 ? Infinity : t + d;
+      return !arr.some(function (o) { return o.t < end && t < o.end; });
+    };
+    clipboard.forEach(function (c) {
+      const t = Math.max(0, Math.round(pasteAt + ((c.time || 0) - baseT)));
+      let lane = typeof c.track === 'number' && c.track >= 0 ? Math.floor(c.track) : null;
+      /* 指定了轨道且会重叠时，向下另开一条空轨道 */
+      if (lane != null) {
+        while (!freeLane(lane, t, c.duration)) lane++;
+      }
+      const b = structuredClone(c);
+      Object.assign(b, { id: copiedIds.get(c.id), time: t });
+      translateWorkspaceBone(b, snapV(c.x + GRID, 'x') - c.x, snapV(c.y + GRID, 'y') - c.y);
+      const child = copiedIds.get(emitterTargetId(c.emitTarget));
+      if (child !== undefined) b.emitTarget = 'emitter:' + child;
+      if (b.parentBinding) {
+        const parent = copiedIds.get(b.parentBinding.id);
+        if (parent !== undefined) {
+          b.parentBinding.id = parent;
+          b.parentBinding.at = Math.max(0, b.parentBinding.at + t - c.time);
+          if (Number.isSafeInteger(b.parentBinding.parentStart)) b.parentBinding.parentStart += t - c.time;
+          b.parentBinding.pose.x += b.x - c.x;
+          b.parentBinding.pose.y += b.y - c.y;
+        }
+      }
+      if (lane != null) {
+        b.track = lane;
+        while (occ.length <= lane) occ.push([]);
+        occ[lane].push({ t: t, end: c.duration < 0 ? Infinity : t + c.duration });
+      }
+      state.bones.push(b);
+      ids.push(b.id);
+    });
+    selected = new Set(ids);
+    renderAll();
+    save();
+  }
+
+  function nudge(dx, dy) {
+    if (!selected.size) return;
+    pushUndo();
+    selected.forEach(function (id) {
+      const b = boneById(id);
+      if (!b) return;
+      const v = boneView(b), dt = viewDt(b);
+      const xt = xTw(b), yt = yTw(b);
+      if (xt || yt) {
+        b.x = Math.round(v.x + dx);
+        b.y = Math.round(v.y + dy);
+        if (xt) xt.to += dx;
+        if (yt) yt.to += dy;
+      } else {
+        b.x = Math.round(v.x + dx) - travel(b, 'hspeed', dt);
+        b.y = Math.round(v.y + dy) - travel(b, 'vspeed', dt);
+      }
+    });
+    renderAll();
+    save();
+  }
+
+  /* ---------------- 左侧面板 ---------------- */
+  let inspectorView = 'properties';
+  let presetsView = false;
+  let sceneSelection = null;
+  let presetId = null;
+  const inspectorTabs = [...document.querySelectorAll('[data-inspector]')];
+
+  function openInspector(view) {
+    if (view !== 'mods' && inspectorView === 'mods') closeFormulaInspector();
+    if (view === 'loop' && !selectedLoopHost()) view = arenaSelected ? 'arena' : 'properties';
+    if (inspectorView !== view) document.querySelector('.inspector-body').scrollTop = 0;
+    if (view === 'loop' && selectedLoopHost() !== editedLoop) loadLoopInspector();
+    inspectorView = view;
+    for (const tab of inspectorTabs) {
+      const active = tab.dataset.inspector === view;
+      tab.setAttribute('aria-pressed', String(active || (view === 'arena' && tab.dataset.inspector === 'properties')));
+      $(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+    $('inspect-arena').hidden = view !== 'arena';
+
+  }
+  function selectArenaInspector(view) {
+    arenaSelected = true;
+    selected.clear();
+    twSel = null;
+    resetTweenSubtracksOnSelection();
+    openInspector(view);
+    renderAll();
+  }
+  for (const tab of inspectorTabs) {
+    tab.addEventListener('click', function () {
+      openInspector(arenaSelected && tab.dataset.inspector === 'properties' ? 'arena' : tab.dataset.inspector);
+    });
+  }
+  $('scene-arena').addEventListener('click', function () { selectArenaInspector('arena'); });
+  /* 灵魂按钮：选中当前灵魂（位置缓动在灵魂轨下方的缓动子轨里编辑），没有灵魂时用默认红色灵魂 */
+  $('scene-soul').addEventListener('click', function () {
+    const seeded = ensureDefaultSoul();
+    let b = soulAtTime(curTime);
+    if (b === fallbackSoul || b.kind === 'soulGravity') {
+      const souls = state.bones.filter(function (x) { return x.kind === 'soulRed' || x.kind === 'soulBlue'; })
+        .sort(function (x, z) { return x.time - z.time; });
+      b = souls.find(function (x) { return x.time >= curTime; }) || souls[souls.length - 1];
+      if (!b) return;
+      if (curTime < b.time || soulAtTime(curTime) !== b) seek(b.time);
+    }
+    selected = new Set(b === fallbackSoul ? [] : [b.emissionRoot ?? b.id]);
+    arenaSelected = false;
+    twSel = null;
+    openInspector('properties');
+    renderAll();
+    if (seeded) save();
+  });
+  $('scene-soul-vis').addEventListener('click', function () {
+    pushUndo();
+    state.soulHidden = !state.soulHidden;
+    if (state.soulHidden) stopGameEffect('snd_dong');
+    renderAll();
+    save();
+  });
+
+  function emitterLabel(emitter) {
+    const fallback = (emitter.emitTemplate ? '模板 #' : '发射器 #') + emitter.id;
+    const name = emitter.name?.trim() || emitter.emitName?.trim();
+    return name ? name + '（#' + emitter.id + '）' : fallback;
+  }
+
+  function defaultWorkspaceArena(forPreset) {
+    const arena = structuredClone(DEFAULT_ARENA);
+    if (forPreset) arena.x = arena.y = 0;
+    return arena;
+  }
+
+  function newPresetData(name = '预设 ' + (presetLibrary.length + 1)) {
+    const arena = defaultWorkspaceArena(true);
+    const preset = { id: nextId++, name, arena, camera: defaultCamera(), bones: [], total: DEFAULT_TIMELINE_TOTAL };
+    presetLibrary.push(preset);
+    return preset;
+  }
+
+  function selectPreset(id) {
+    state = presetLibrary.find((preset) => preset.id === id) || presetLibrary[0] || newPresetData();
+    presetId = state.id;
+    if (!state.camera) initializeCamera(state);
+    selected = new Set();
+    arenaSelected = false;
+    twSel = null;
+    openInspector('properties');
+  }
+
+  function choosePreset(id) {
+    if (presetsView) {
+      if (playing) setPlaying(false);
+      if (state.id !== id) twOpenState = {};
+      selectPreset(id);
+      curTime = 0;
+      tlOffset = 0;
+      abA = abB = null;
+      clampTimelineToWorkspace();
+    } else {
+      presetId = id;
+    }
+  }
+
+  function switchWorkspace(showPresets) {
+    if (presetsView === showPresets) return;
+    twOpenState = {};
+    finishPlacement(null);
+    if (playing) setPlaying(false);
+    presetsView = showPresets;
+    $('app').classList.toggle('presets', showPresets);
+    $('tab-scene').setAttribute('aria-pressed', String(!showPresets));
+    $('tab-presets').setAttribute('aria-pressed', String(showPresets));
+    closePresetContextMenu();
+    if (showPresets) {
+      sceneSelection = { ids: [...selected], arena: arenaSelected, view: inspectorView, time: curTime,
+        offset: tlOffset, a: abA, b: abB };
+      selectPreset(presetId);
+      curTime = 0;
+      tlOffset = 0;
+      abA = abB = null;
+    } else {
+      state = sceneState;
+      selected = new Set(sceneSelection.ids.filter((id) => boneById(id)));
+      arenaSelected = sceneSelection.arena;
+      curTime = sceneSelection.time;
+      tlOffset = sceneSelection.offset;
+      abA = sceneSelection.a;
+      abB = sceneSelection.b;
+      twSel = null;
+      openInspector(sceneSelection.view);
+    }
+    clampTimelineToWorkspace();
+    resizeCanvas();
+    renderAll();
+    save();
+  }
+
+  function renderPresets() {
+    const list = $('preset-list');
+    const active = presetById(presetId) || presetLibrary[0];
+    const signature = JSON.stringify(presetLibrary.map((p) => [p.id, p.name]));
+    if (list.dataset.signature !== signature) {
+      list.dataset.signature = signature;
+      const buttons = presetLibrary.map((preset) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.presetId = preset.id;
+        button.draggable = true;
+        button.textContent = preset.name.trim() || '预设 #' + preset.id;
+        button.title = '双击编辑预设';
+        return button;
+      });
+      if (!buttons.length) {
+        const empty = document.createElement('p');
+        empty.className = 'hint';
+        empty.textContent = '尚无预设。';
+        buttons.push(empty);
+      }
+      list.replaceChildren(...buttons);
+    }
+    for (const button of list.querySelectorAll('[data-preset-id]')) {
+      button.setAttribute('aria-pressed', String(Number(button.dataset.presetId) === active?.id));
+    }
+    $('preset-place').disabled = !active?.bones.length;
+    $('preset-save').disabled = !active;
+    $('preset-delete').disabled = !active;
+    $('preset-name').disabled = $('preset-group').disabled = !active;
+    setVal('preset-name', active?.name ?? '');
+    setVal('preset-group', active ? presetGroup(active) : '');
+  }
+
+  /* 预设分组名（旧数据没有 group 字段时视为未分组） */
+  function presetGroup(preset) {
+    return (preset.group || '').trim();
+  }
+
+  /* 删除预设：删的是当前预设时切换到剩余第一个（没有则新建一个空预设） */
+  function deletePreset(id) {
+    const preset = presetLibrary.find((item) => item.id === id);
+    if (!preset) return;
+    const label = preset.name.trim() || '预设 #' + preset.id;
+    const localIds = new Set(preset.bones.map((bone) => bone.id));
+    const instances = [...objectTemplates(sceneState.bones)].filter(bone => bone.kind === 'presetInstance' && bone.presetId === id);
+    if (instances.length) {
+      alert('此预设仍被场景中的预设对象引用。请先删除这些实例。');
+      return;
+    }
+    const outside = [sceneState, ...presetLibrary].filter(workspace => workspace !== preset).flatMap(workspace => workspace.bones);
+    const refs = [...objectTemplates(outside)].filter(emitter => isEmitter(emitter) &&
+      (presetTargetId(emitter.emitTarget) === id || localIds.has(emitterTargetId(emitter.emitTarget))));
+    if (refs.length) {
+      alert('此预设仍被 ' + refs.map(emitterLabel).join('、') + ' 引用。请先更改它们的发射对象。');
+      return;
+    }
+    if (!confirm('删除预设「' + label + '」？')) return;
+    if (playing) setPlaying(false);
+    pushUndo();
+    presetLibrary = presetLibrary.filter((item) => item.id !== id);
+    if (presetsView && state === preset) {
+      selectPreset(presetLibrary[0]?.id);
+      curTime = 0;
+    }
+    renderAll();
+    save();
+  }
+
+  /* 重命名预设 */
+  function renamePreset(id) {
+    const preset = presetLibrary.find((item) => item.id === id);
+    if (!preset) return;
+    const name = prompt('重命名预设', preset.name);
+    if (name == null) return;
+    pushUndo();
+    preset.name = name.trim();
+    renderAll();
+    save();
+  }
+
+  /* 重命名分组：把该分组下所有预设的 group 改成新名字（改成已有分组名即为合并） */
+  function renamePresetGroup(group) {
+    const name = prompt('重命名分组「' + group + '」', group);
+    if (name == null) return;
+    const next = name.trim();
+    pushUndo();
+    for (const preset of presetLibrary) {
+      if (presetGroup(preset) === group) preset.group = next;
+    }
+    renderAll();
+    save();
+  }
+
+  /* 预设管理弹窗：按分组列出预设，支持选择、重命名、删除和分组重命名 */
+  function renderPresetManager() {
+    const list = $('preset-manager-list');
+    list.replaceChildren();
+    if (!presetLibrary.length) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = '尚无预设。';
+      list.appendChild(empty);
+      return;
+    }
+    const groups = new Map();
+    for (const preset of presetLibrary) {
+      const group = presetGroup(preset);
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(preset);
+    }
+    for (const group of [''].concat([...groups.keys()].filter((key) => key))) {
+      const items = groups.get(group);
+      if (!items) continue;
+      const head = document.createElement('div');
+      head.className = 'preset-group-head';
+      const title = document.createElement('span');
+      title.textContent = group || '未分组';
+      head.appendChild(title);
+      if (group) {
+        const rename = document.createElement('button');
+        rename.type = 'button';
+        rename.dataset.group = group;
+        rename.textContent = '重命名分组';
+        head.appendChild(rename);
+      }
+      list.appendChild(head);
+      for (const preset of items) {
+        const row = document.createElement('div');
+        row.className = 'preset-row';
+        const pick = document.createElement('button');
+        pick.type = 'button';
+        pick.dataset.pickPreset = preset.id;
+        pick.textContent = preset.name.trim() || '预设 #' + preset.id;
+        const rename = document.createElement('button');
+        rename.type = 'button';
+        rename.dataset.renamePreset = preset.id;
+        rename.title = '重命名预设';
+        rename.textContent = '✎';
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.dataset.delPreset = preset.id;
+        del.title = '删除预设';
+        del.textContent = '×';
+        row.append(pick, rename, del);
+        list.appendChild(row);
+      }
+    }
+  }
+
+  const presetContextMenu = $('preset-context-menu');
+  let presetContextSource = null;
+
+  function closePresetContextMenu(restoreFocus = false) {
+    presetContextMenu.hidden = true;
+    if (restoreFocus) presetContextSource?.focus({ preventScroll: true });
+    presetContextSource = null;
+  }
+
+  function openPresetContextMenu(source, x, y) {
+    presetContextSource = source;
+    presetContextMenu.hidden = false;
+    presetContextMenu.style.left = clamp(x, 4, window.innerWidth - presetContextMenu.offsetWidth - 4) + 'px';
+    presetContextMenu.style.top = clamp(y, 4, window.innerHeight - presetContextMenu.offsetHeight - 4) + 'px';
+    $('preset-context-edit').focus({ preventScroll: true });
+  }
+
+  $('preset-list').addEventListener('contextmenu', (e) => {
+    const item = e.target.closest('[data-preset-id]');
+    if (presetsView || !item) return;
+    e.preventDefault();
+    openPresetContextMenu(item, e.clientX, e.clientY);
+  });
+  $('preset-list').addEventListener('keydown', (e) => {
+    const item = e.target.closest('[data-preset-id]');
+    if (presetsView || !item || !(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) return;
+    e.preventDefault();
+    const rect = item.getBoundingClientRect();
+    openPresetContextMenu(item, rect.left, rect.bottom);
+  });
+  function editPreset(id) {
+    if (!presetById(id)) return;
+    choosePreset(id);
+    if (presetsView) renderAll();
+    else switchWorkspace(true);
+    $('tab-presets').focus({ preventScroll: true });
+  }
+
+  $('preset-context-edit').addEventListener('click', () => {
+    const id = Number(presetContextSource?.dataset.presetId);
+    closePresetContextMenu();
+    editPreset(id);
+  });
+  presetContextMenu.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    closePresetContextMenu(true);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!presetContextMenu.hidden && !presetContextMenu.contains(e.target)) closePresetContextMenu();
+  });
+  window.addEventListener('resize', () => closePresetContextMenu());
+  $('tab-scene').addEventListener('click', () => switchWorkspace(false));
+  $('tab-presets').addEventListener('click', () => switchWorkspace(true));
+  $('preset-list').addEventListener('click', function (e) {
+    const item = e.target.closest('[data-preset-id]');
+    if (!item) return;
+    choosePreset(Number(item.dataset.presetId));
+    renderAll();
+    this.querySelector('[aria-pressed="true"]')?.focus();
+  });
+  $('preset-list').addEventListener('dblclick', (e) => {
+    const item = e.target.closest('[data-preset-id]');
+    if (item) editPreset(Number(item.dataset.presetId));
+  });
+  $('preset-list').addEventListener('dragstart', function (e) {
+    const item = e.target.closest('[data-preset-id]');
+    if (!item || !e.dataTransfer) return;
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData(presetDragType, item.dataset.presetId);
+  });
+  function addPreset() {
+    pushUndo();
+    const preset = newPresetData();
+    choosePreset(preset.id);
+    renderAll();
+    save();
+  }
+  $('preset-add').addEventListener('click', addPreset);
+  $('preset-delete').addEventListener('click', function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (preset) deletePreset(preset.id);
+  });
+  $('preset-manage').addEventListener('click', function () {
+    renderPresetManager();
+    $('preset-manager').showModal();
+  });
+
+  $('preset-manager-list').addEventListener('click', function (e) {
+    const groupButton = e.target.closest('[data-group]');
+    if (groupButton) {
+      renamePresetGroup(groupButton.dataset.group);
+      renderPresetManager();
+      return;
+    }
+    const delButton = e.target.closest('[data-del-preset]');
+    if (delButton) {
+      deletePreset(Number(delButton.dataset.delPreset));
+      renderPresetManager();
+      return;
+    }
+    const renameButton = e.target.closest('[data-rename-preset]');
+    if (renameButton) {
+      renamePreset(Number(renameButton.dataset.renamePreset));
+      renderPresetManager();
+      return;
+    }
+    const pick = e.target.closest('[data-pick-preset]');
+    if (!pick) return;
+    choosePreset(Number(pick.dataset.pickPreset));
+    renderAll();
+    save();
+    $('preset-manager').close();
+  });
+
+  function translateWorkspaceBone(bone, x, y) {
+    bone.x += x;
+    bone.y += y;
+    shiftTw(bone, 'x', x);
+    shiftTw(bone, 'y', y);
+    if (bone.emitAnchor) {
+      bone.emitAnchor.x += x;
+      bone.emitAnchor.y += y;
+    }
+    for (const override of Object.values(bone.emitOverrides || {})) {
+      if (override.local || override.kind === 'emitter') continue;
+      shiftTw(override, 'x', x);
+      shiftTw(override, 'y', y);
+    }
+  }
+
+  function placePresetInstance(preset, position, time = Math.round(curTime)) {
+    if (!preset?.bones.length) return;
+    if (presetsView) return;
+    pushUndo();
+    if (playing) setPlaying(false);
+    const instance = makeBone(position.x, position.y, 'presetInstance', nextId++);
+    instance.presetId = preset.id;
+    instance.time = clamp(time, 0, timelineTotal());
+    state.bones.push(instance);
+    selected = new Set([instance.id]);
+    arenaSelected = false;
+    curTime = instance.time;
+    openInspector('properties');
+    renderAll();
+    save();
+  }
+
+  $('preset-place').addEventListener('click', function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (presetsView) switchWorkspace(false);
+    placePresetInstance(preset, state.arena);
+  });
+
+  function registerPresetInstanceDrop(zone, placement) {
+    zone.addEventListener('dragover', (e) => {
+      if (presetsView || !e.dataTransfer?.types.includes(presetDragType)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      zone.classList.add('resource-drop');
+    });
+    zone.addEventListener('drop', (e) => {
+      if (presetsView || !e.dataTransfer?.types.includes(presetDragType)) return;
+      e.preventDefault();
+      const preset = presetById(Number(e.dataTransfer.getData(presetDragType)));
+      const { position, time } = placement(e);
+      canvasSnap = zone === cv && e.ctrlKey;
+      try { placePresetInstance(preset, position, time); }
+      finally { canvasSnap = false; }
+    });
+  }
+  registerPresetInstanceDrop(cv, (e) => ({ position: toGame(e) }));
+  registerPresetInstanceDrop($('tl-scroll'), (e) => ({ position: state.arena, time: tlTimeAt(tlPoint(e).x, tlMetrics()) }));
+  $('preset-name').addEventListener('focus', pushUndo);
+  $('preset-name').addEventListener('input', function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (!preset) return;
+    preset.name = this.value;
+    renderAll();
+    save();
+  });
+
+  /* 所属分组：获得焦点时显示当前预设的分组，输入即写入预设对象 */
+  $('preset-group').addEventListener('focus', function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (!preset) return;
+    pushUndo();
+    this.value = presetGroup(preset);
+  });
+  $('preset-group').addEventListener('input', function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (!preset) return;
+    preset.group = this.value;
+    save();
+  });
+  $('preset-group').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); this.blur(); }
+  });
+
+  const presetFileFormat = 'animora-emitter-preset';
+
+  function presetChain(root, findEmitter) {
+    const chain = [];
+    const seen = new Set();
+    let emitter = root;
+    while (emitter && isEmitter(emitter) && !seen.has(emitter.id)) {
+      chain.push(emitter);
+      seen.add(emitter.id);
+      const targetId = emitterTargetId(emitter.emitTarget);
+      if (targetId === null && Object.hasOwn(BONE_MODES, emitter.emitTarget)) return chain;
+      emitter = findEmitter(targetId);
+    }
+    throw new Error('发射对象有缺失或循环引用。');
+  }
+
+  function parsePresetFile(data, project = false) {
+    const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const isIntegerIn = (value, min, max = Number.MAX_SAFE_INTEGER) =>
+      Number.isSafeInteger(value) && value >= min && value <= max;
+    const invalid = () => { throw new Error(project ? '项目包含无效的战斗框、对象、缓动或引用。' : '预设文件格式无效。'); };
+    function readObjectMetadata(bone, entry) {
+      if (typeof entry.name === 'string') bone.name = entry.name;
+      if (entry.parentBinding !== undefined) {
+        const binding = entry.parentBinding;
+        if (!isObject(binding) || (!isSceneParent(binding.id) && !isIntegerIn(binding.id, 1)) || !isIntegerIn(binding.at, 0) ||
+            !isObject(binding.pose) || !['x', 'y', 'angle'].every(key => Number.isFinite(binding.pose[key])) ||
+            !Number.isSafeInteger(binding.offset)) invalid();
+        bone.parentBinding = structuredClone(binding);
+      }
+      if (entry.repeatEffect !== undefined) {
+        const effect = entry.repeatEffect;
+        if (!canRepeatObject(bone) || !isObject(effect) || !isIntegerIn(effect.loopCount, 1, EMISSION_LIMIT)) invalid();
+        try {
+          const loopExpr = readLoopExpressions(effect.loopExpr);
+          bone.repeatEffect = { loopCount: effect.loopCount, loopExpr, loopPattern: loopPatternData(effect.loopPattern) };
+          validateLoop({ ...bone.repeatEffect, loopTemplate: bone });
+        } catch { invalid(); }
+      }
+      if (bone.kind === 'loop') {
+        try { bone.loopPattern = loopPatternData(entry.loopPattern); } catch { invalid(); }
+      }
+      if (bone.kind === 'loop' && entry.loopTemplate !== undefined) {
+        if (!isObject(entry.loopTemplate) || !isIntegerIn(entry.loopCount, 1, EMISSION_LIMIT)) invalid();
+        const template = readBone({ ...entry.loopTemplate, id: 1 });
+        delete template.id;
+        bone.loopTemplate = template;
+        bone.loopCount = entry.loopCount;
+        bone.loopExpr = readLoopExpressions(entry.loopExpr);
+        try { validateLoop(bone); } catch { invalid(); }
+      }
+      for (const flag of ['hidden', 'solo']) {
+        if (typeof entry[flag] === 'boolean') bone[flag] = entry[flag];
+      }
+      if (entry.timelineCut !== undefined) {
+        if (!isIntegerIn(entry.timelineCut, 1)) invalid();
+        bone.timelineCut = entry.timelineCut;
+      }
+      if (entry.soulCueOffsets !== undefined) {
+        if (!isObject(entry.soulCueOffsets) || !Object.entries(entry.soulCueOffsets).every(([path, offset]) =>
+          /^\d+(\.\d+)*$/.test(path) && Number.isSafeInteger(offset))) invalid();
+        bone.soulCueOffsets = { ...entry.soulCueOffsets };
+      }
+      if (entry.suppressedSoulCues !== undefined) {
+        const paths = entry.suppressedSoulCues;
+        if (!Array.isArray(paths) || !paths.every(path => typeof path === 'string' && /^\d+(\.\d+)*$/.test(path))) invalid();
+        bone.suppressedSoulCues = [...new Set(paths)];
+      }
+      if (bone.kind === 'audio' && entry.audioIn !== undefined) {
+        if (!isIntegerIn(entry.audioIn, 0)) invalid();
+        bone.audioIn = entry.audioIn;
+      }
+      if (isMediaObject(bone)) {
+        for (const key of ['assetId', 'assetName', 'gmlAsset']) {
+          if (typeof entry[key] === 'string') bone[key] = entry[key];
+        }
+      }
+      if (isIntegerIn(entry.track, 0)) bone.track = entry.track;
+      return bone;
+    }
+    if (data?.format !== presetFileFormat || ![1, 2].includes(data.version)) invalid();
+
+    function readTweens(tweens, props) {
+      if (!Array.isArray(tweens)) invalid();
+      return tweens.map((t) => {
+        if (!isObject(t) || !props.includes(t.prop) || !Number.isFinite(t.to) ||
+          (t.from !== undefined && !Number.isFinite(t.from)) || !isIntegerIn(t.dur, 1) ||
+          !isIntegerIn(t.delay, 0) || !TWQ_TYPES.includes(t.type) || !TWQ_EASES.includes(t.ease)) invalid();
+        const { prop, from, to, dur, delay, type, ease } = t;
+        const tween = { prop, from, to, dur, delay, type, ease };
+        if (type === 'CUSTOM' && Array.isArray(t.bez)) tween.bez = t.bez.slice(0, 4);
+        return tween;
+      });
+    }
+
+    const emitterProps = boneTweenProps({ kind: 'emitter' }).map(([key]) => key);
+    function readBone(entry) {
+      if (!isObject(entry) || !isIntegerIn(entry.id, 1) ||
+        !['x', 'y', 'angle', 'rotate', 'hspeed', 'vspeed'].every((key) => Number.isFinite(entry[key])) ||
+        !isIntegerIn(entry.time, 0) || !isIntegerIn(entry.duration, Number.MIN_SAFE_INTEGER)) invalid();
+      if (entry.kind !== 'emitter') {
+        if (!Object.hasOwn(BONE_MODES, entry.kind)) invalid();
+        const bone = makeBone(entry.x, entry.y, entry.kind, entry.id);
+        if (entry.kind === 'presetInstance' && !isIntegerIn(entry.presetId, 1)) invalid();
+        const { definition } = boneMode(bone);
+        if (entry.kind === 'camera') Object.assign(bone, cameraPoseData(entry));
+        for (const key of [...Object.keys(definition.parameters), 'gapCenterOffset']) {
+          const value = entry[key];
+          if (value === undefined) continue;
+          if (!Number.isFinite(value) && typeof value !== 'boolean') invalid();
+          bone[key] = value;
+        }
+        Object.assign(bone, { x: entry.x, y: entry.y, time: entry.time, duration: entry.duration });
+        bone.tws = readTweens(entry.tws, definition.tweenable).map(t => normalizeCustom(bone, t));
+        if (entry.mods) bone.mods = normalizedMods(entry, modHostProps(bone));
+        for (const [key, props] of [['savedLengthTweens', PAIR_LENGTH_KEYS], ['savedGapTweens', ['gapPosition']]]) {
+          if (entry[key] !== undefined) bone[key] = readTweens(entry[key], props);
+        }
+        return readObjectMetadata(bone, entry);
+      }
+      if (!isIntegerIn(entry.duration, -1) || !isIntegerIn(entry.emitInterval, 1) ||
+        !isIntegerIn(entry.emitCount, 1, EMISSION_LIMIT) || !isIntegerIn(entry.emitOffset, 0) ||
+        (entry.emitPhase !== undefined && !isIntegerIn(entry.emitPhase, 0, entry.emitInterval - 1)) ||
+        typeof entry.emitTarget !== 'string') invalid();
+      const emitter = makeBone(entry.x, entry.y, 'emitter', entry.id);
+      for (const key of ['x', 'y', 'time', 'emitTarget', ...emitterOverrideKeys]) emitter[key] = entry[key];
+      if (typeof entry.emitName === 'string') emitter.emitName = entry.emitName.slice(0, 60);
+      const anchor = entry.emitAnchor;
+      if (isObject(anchor) && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
+        emitter.emitAnchor = { x: anchor.x, y: anchor.y };
+      } else if (entry.emitTemplate) {
+        emitter.emitAnchor = { x: entry.x, y: entry.y };
+      }
+      emitter.emitTemplate = entry.emitTemplate === true;
+      emitter.tws = readTweens(entry.tws, emitterProps).map(t => normalizeCustom(emitter, t));
+      if (entry.emitOverrides !== undefined) {
+        if (!isObject(entry.emitOverrides)) invalid();
+        emitter.emitOverrides = Object.fromEntries(Object.entries(entry.emitOverrides).map(([path, override]) => {
+          if (!/^\d+(\.\d+)*$/.test(path) || !isObject(override) || !isObject(override.values)) invalid();
+          const { kind, values } = override;
+          const mode = Object.hasOwn(BONE_MODES, kind) ? BONE_MODES[kind] : null;
+          if (kind !== 'emitter' && !mode) invalid();
+          const allowedKeys = kind === 'emitter' ? ['x', 'y', ...emitterOverrideKeys] : Object.keys(mode.definition.parameters);
+          if (!Object.entries(values).every(([key, value]) =>
+            allowedKeys.includes(key) && (Number.isFinite(value) || typeof value === 'boolean'))) invalid();
+          if (kind === 'emitter') {
+            for (const [key, min, max] of [['duration', -1], ['emitInterval', 1], ['emitCount', 1, EMISSION_LIMIT],
+              ['emitOffset', 0], ['emitPhase', 0]]) {
+              if (values[key] !== undefined && !isIntegerIn(values[key], min, max)) invalid();
+            }
+          }
+          const props = kind === 'emitter' ? emitterProps : mode.definition.tweenable;
+          return [path, { kind, values, tws: readTweens(override.tws ?? [], props), local: override.local === true }];
+        }));
+      }
+      return readObjectMetadata(emitter, entry);
+    }
+
+    const arenaDefault = defaultWorkspaceArena(true);
+    if (data.version === 1) {
+      if (!Array.isArray(data.emitters) || !data.emitters.length) invalid();
+      const emitters = data.emitters.map(readBone);
+      const byId = new Map(emitters.map((emitter) => [emitter.id, emitter]));
+      if (byId.size !== emitters.length) invalid();
+      const chain = presetChain(emitters[0], (id) => byId.get(id));
+      if (chain.length !== emitters.length) invalid();
+      chain.forEach((emitter, index) => {
+        emitter.emitTemplate = index !== 0;
+        translateWorkspaceBone(emitter, -DEFAULT_ARENA.x, -DEFAULT_ARENA.y);
+      });
+      return [{ id: 0, name: chain[0].emitName || '发射器预设', arena: arenaDefault,
+        camera: defaultCamera(), bones: chain }];
+    }
+
+    if (!Array.isArray(data.workspaces) || !data.workspaces.length ||
+      !Array.isArray(data.dependencies)) invalid();
+    const workspaces = data.workspaces.map((entry) => {
+      if (!isObject(entry) || !isIntegerIn(entry.id, project ? 0 : 1) || typeof entry.name !== 'string' ||
+        !Array.isArray(entry.bones) || !isObject(entry.arena)) invalid();
+      const arena = { ...arenaDefault };
+      for (const key of ARENA_PROPS) {
+        const value = key === 'angle' ? entry.arena.angle ?? 0 : entry.arena[key];
+        if (!Number.isFinite(value) || (!['x', 'y', 'angle'].includes(key) && value < 10)) invalid();
+        arena[key] = value;
+      }
+      arena.tws = readTweens(entry.arena.tws, ARENA_PROPS).map(t => normalizeCustom(arena, t, true));
+      if (entry.arena.mods) arena.mods = normalizedMods(entry.arena, ARENA_PROPS);
+      if (entry.total !== undefined && !isIntegerIn(entry.total, 10, 60000)) invalid();
+      const workspace = { id: entry.id, name: entry.name.slice(0, 60), arena,
+        bones: entry.bones.map(readBone), total: entry.total ?? DEFAULT_TIMELINE_TOTAL,
+        soulHidden: entry.soulHidden === true, trackNames: readTrackNames(entry.trackNames), ...timelineAnnotations(entry) };
+      let camera = null;
+      if (entry.camera !== undefined) {
+        if (!isObject(entry.camera)) invalid();
+        camera = defaultCamera();
+        Object.assign(camera, cameraPoseData(entry.camera));
+        camera.movable = entry.camera.movable !== false;
+        if (entry.camera.tws !== undefined && !Array.isArray(entry.camera.tws)) invalid();
+        camera.tws = readTweens(cameraTracks(entry.camera.tws), boneDefinitions.camera.tweenable);
+        if (entry.camera.mods) camera.mods = normalizedMods({ mods: cameraTracks(entry.camera.mods) }, modHostProps(camera));
+        if (Array.isArray(entry.camera.cues)) {
+          camera.cues = entry.camera.cues.map(cue => {
+            if (!isObject(cue) || !isIntegerIn(cue.time, 0)) invalid();
+            return { kind: 'camera', time: cue.time, ...cameraPoseData(cue) };
+          });
+        }
+      }
+      initializeCamera(workspace, camera);
+      if (typeof entry.group === 'string') workspace.group = entry.group;
+      if (typeof entry.diskSourceKey === 'string') workspace.diskSourceKey = entry.diskSourceKey;
+      return workspace;
+    });
+    workspaces[0].bones.push(...data.dependencies.map((entry) => {
+      const emitter = readBone(entry);
+      if (!isEmitter(emitter)) invalid();
+      emitter.emitTemplate = true;
+      return emitter;
+    }));
+    const ids = new Set(workspaces.map((workspace) => workspace.id));
+    const allBones = workspaces.flatMap((workspace) => workspace.bones);
+    const boneIds = new Set(allBones.map((bone) => bone.id));
+    if (ids.size !== workspaces.length || boneIds.size !== allBones.length) invalid();
+    const emitters = new Map(allBones.filter(isEmitter).map((bone) => [bone.id, bone]));
+    const byWorkspace = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+    for (const workspace of workspaces) {
+      const objects = new Map(workspace.bones.map(bone => [bone.id, bone]));
+      for (const bone of workspace.bones) {
+        if (bone.parentBinding) {
+          if (!canBindObject(bone) || (bone.kind === 'audio' && isSceneParent(bone.parentBinding.id))) invalid();
+          const path = new Set([bone.id]);
+          for (let relation = bone.parentBinding; relation; ) {
+            if (isSceneParent(relation.id)) break;
+            const parent = objects.get(relation.id);
+            if (!canBindObject(bone) || !canBindObject(parent) || path.has(parent.id)) invalid();
+            path.add(parent.id);
+            relation = parent.parentBinding;
+          }
+        }
+        if (bone.kind === 'presetInstance' && (!project || workspace.id !== 0 || !byWorkspace.has(bone.presetId))) invalid();
+      }
+    }
+    for (const bone of objectTemplates(allBones)) {
+      if (bone.kind === 'presetInstance' && !byWorkspace.has(bone.presetId)) invalid();
+      if (!isEmitter(bone)) continue;
+      const emitter = bone;
+      const target = emitter.emitTarget;
+      if (!Object.hasOwn(BONE_MODES, target) &&
+        !emitters.has(emitterTargetId(target)) && !byWorkspace.has(presetTargetId(target))) invalid();
+      if (wouldCycle(emitter, target, emitters, (id) => byWorkspace.get(id))) invalid();
+    }
+    return workspaces;
+  }
+
+  $('preset-save').addEventListener('click', async function () {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (!preset) return;
+    const message = $('preset-message');
+    try {
+      const workspaces = new Set([preset]);
+      const dependencies = new Set();
+      const owners = new Map(presetLibrary.flatMap((preset) => preset.bones
+        .filter(isEmitter).map((emitter) => [emitter.id, preset])));
+      const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
+      const pending = [...objectTemplates(preset.bones)].filter(isEmitter);
+      const checked = new Set();
+      while (pending.length) {
+        const emitter = pending.pop();
+        if (checked.has(emitter)) continue;
+        checked.add(emitter);
+        const target = emitter.emitTarget;
+        if (wouldCycle(emitter, target, project)) throw new Error('发射对象存在循环引用。');
+        if (Object.hasOwn(BONE_MODES, target)) continue;
+        const child = project.get(emitterTargetId(target));
+        const preset = presetById(presetTargetId(target)) || owners.get(child?.id);
+        if (preset) {
+          if (workspaces.has(preset)) continue;
+          workspaces.add(preset);
+          pending.push(...[...objectTemplates(preset.bones)].filter(isEmitter));
+        } else if (child) {
+          dependencies.add(child);
+          pending.push(child);
+        } else {
+          throw new Error('发射对象已删除，无法打包预设。');
+        }
+      }
+      const data = { format: presetFileFormat, version: 2, workspaces: [...workspaces], dependencies: [...dependencies] };
+      const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || '预设';
+      message.textContent = await saveLibraryFile('presets', name + '.json', data);
+    } catch (error) {
+      message.textContent = error.message;
+    }
+  });
+  function addImportedPresets(workspaces) {
+    const workspaceIds = new Map(workspaces.map((workspace) => [workspace.id, nextId++]));
+    const bones = workspaces.flatMap((workspace) => workspace.bones);
+    const newIds = new Map(bones.map((bone) => [bone.id, nextId++]));
+    for (const bone of bones) {
+      bone.id = newIds.get(bone.id);
+      if (bone.parentBinding && !isSceneParent(bone.parentBinding.id)) {
+        bone.parentBinding.id = newIds.get(bone.parentBinding.id);
+      }
+    }
+    for (const bone of objectTemplates(bones)) {
+      if (bone.kind === 'presetInstance') bone.presetId = workspaceIds.get(bone.presetId);
+      if (!isEmitter(bone)) continue;
+      const target = emitterTargetId(bone.emitTarget);
+      const preset = presetTargetId(bone.emitTarget);
+      if (target !== null) bone.emitTarget = 'emitter:' + newIds.get(target);
+      if (preset !== null) bone.emitTarget = 'preset:' + workspaceIds.get(preset);
+    }
+    for (const workspace of workspaces) {
+      workspace.id = workspaceIds.get(workspace.id);
+      for (const host of [workspace.arena, ...workspace.bones]) {
+        for (const mod of host.mods || []) {
+          if (mod.kind !== 'formula') continue;
+          mod.expr = mod.expr.replace(/b(\d+)\./g, (ref, id) =>
+            newIds.has(Number(id)) ? 'b' + newIds.get(Number(id)) + '.' : ref);
+        }
+      }
+    }
+    presetLibrary.push(...workspaces);
+    return workspaces[0].id;
+  }
+  $('preset-open').addEventListener('click', () => $('preset-file').click());
+  $('preset-file').addEventListener('change', async function () {
+    const file = this.files[0];
+    this.value = '';
+    if (!file) return;
+    const message = $('preset-message');
+    try {
+      const workspaces = parsePresetFile(JSON.parse(await file.text()));
+      pushUndo();
+      const importedId = addImportedPresets(workspaces);
+      choosePreset(importedId);
+
+      renderAll();
+      save();
+      message.textContent = '已载入预设。';
+    } catch (error) {
+      message.textContent = error instanceof SyntaxError ? '无法读取预设 JSON。' : error.message;
+    }
+  });
+
+  const propsEl = $('props');
+  const inputs = {
+    time: $('i-time'), x: $('i-x'), y: $('i-y'), length: $('i-length'),
+    angle: $('i-angle'), rotate: $('i-rotate'), duration: $('i-duration'),
+    hspeed: $('i-hspeed'), vspeed: $('i-vspeed'),
+    type: $('i-type'), out: $('i-out'), auto: $('i-auto')
+  };
+
+  function syncEmitterFields(b) {
+    const show = !!b && isEmitter(b);
+    $('emitter-fields').hidden = !show;
+    propsEl.classList.toggle('emitter-inspector', show);
+    if (!show) { setEmitterGridOpen(false); return; }
+    const interval = $('emitter-interval');
+    const phase = $('emitter-phase');
+    configureTimeInput(interval, b.emitInterval, b.time, 1);
+    configureTimeInput(phase, emissionPhase(b), b.time, 0, b.emitInterval - 1);
+    interval.parentElement.firstChild.nodeValue = '周期 a（' + timeUnitLabel() + '）';
+    phase.parentElement.firstChild.nodeValue = '余数 b（' + timeUnitLabel() + '）';
+    setVal('emitter-count', b.emitCount);
+    const target = $('emitter-target');
+    const items = Object.entries(OBJECT_LABELS).filter(([kind]) =>
+      !['emitter', 'texture', 'audio', 'camera', 'presetInstance', 'loop', 'parent'].includes(kind));
+    const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
+    for (const other of state.bones) {
+      if (!isEmitter(other) || other === b || wouldCycle(b, 'emitter:' + other.id, project)) continue;
+      items.push(['emitter:' + other.id, emitterLabel(other)]);
+    }
+    for (const preset of presetLibrary) {
+      const value = 'preset:' + preset.id;
+      if (!preset.bones.length || wouldCycle(b, value, project)) continue;
+      items.push([value, '预设 · ' + (preset.name || '#' + preset.id)]);
+    }
+    if (!items.some(([value]) => value === b.emitTarget)) {
+      const child = project.get(emitterTargetId(b.emitTarget));
+      items.push([b.emitTarget, child && !wouldCycle(b, b.emitTarget, project) ? emitterLabel(child) : '目标不可用']);
+    }
+    const emitterTracks = new Map(objectTrackGroups(isEmitter).flatMap(([lane, bones]) =>
+      bones.map(other => ['emitter:' + other.id, lane])));
+    const signature = JSON.stringify([items, [...emitterTracks].map(([value, lane]) => [value, lane, trackLabel(lane)])]);
+    if (target.dataset.options !== signature) {
+      target.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+      const folders = ['骨头', '发射器', '灵魂', '预设弹幕'].map(label => {
+        const folder = document.createElement('details');
+        const title = document.createElement('summary');
+        title.textContent = label;
+        const choices = document.createElement('div');
+        choices.className = 'emitter-folder-items';
+        folder.append(title, choices);
+        return { folder, choices };
+      });
+      const trackChoices = new Map();
+      for (const [value, label] of items) {
+        const index = value.startsWith('emitter:') ? 1 : isSoul({ kind: value }) ? 2 : value.startsWith('preset:') ? 3 : 0;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.target = value;
+        button.textContent = label;
+        const lane = emitterTracks.get(value);
+        if (lane === undefined) folders[index].choices.append(button);
+        else {
+          if (!trackChoices.has(lane)) {
+            const track = document.createElement('details');
+            track.className = 'object-track';
+            const heading = document.createElement('summary');
+            heading.textContent = trackLabel(lane);
+            track.append(heading);
+            folders[index].choices.append(track);
+            trackChoices.set(lane, track);
+          }
+          const track = trackChoices.get(lane);
+          track.append(button);
+          if (value === b.emitTarget) track.open = true;
+        }
+      }
+      for (const { folder, choices } of folders) {
+        folder.open = Array.from(choices.querySelectorAll('[data-target]')).some(button => button.dataset.target === b.emitTarget);
+        if (!choices.childElementCount) {
+          const empty = document.createElement('span');
+          empty.textContent = '暂无可选对象';
+          choices.append(empty);
+        }
+      }
+      $('emitter-target-grid').replaceChildren(...folders.map(({ folder }) => folder));
+      target.dataset.options = signature;
+    }
+    target.value = b.emitTarget;
+    $('emitter-target-button').textContent = (target.selectedOptions[0]?.textContent ?? '选择发射对象') + ' ▾';
+    for (const button of $('emitter-target-grid').querySelectorAll('[data-target]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.target === b.emitTarget));
+    }
+    const first = firstEmissionFrame(b);
+    const count = scheduledEmissionCount(b, first);
+    const last = first + (count - 1) * b.emitInterval;
+    const shots = editableEmissionShots(b);
+    const timing = count === 0 ? '首发帧已达到持续时间，实际发射 0 次。' :
+      '首发 +' + timeText(first, b.time) + ' · 末次 +' + timeText(last, b.time) + ' · 实际发射 ' + count + ' 次';
+    $('emitter-status').textContent = emissionSchedule().errors.get(b.id) || timing;
+    $('edit-emissions').disabled = !shots.length;
+  }
+
+  for (const [id, key] of [['emitter-interval', 'emitInterval'], ['emitter-count', 'emitCount'], ['emitter-phase', 'emitPhase']]) {
+    $(id).addEventListener('focus', pushUndo);
+    $(id).addEventListener('input', function () {
+      const b = primaryBone();
+      if (!b || !isEmitter(b)) return;
+      const value = key === 'emitCount' ? this.valueAsNumber : readTimeValue(this.value, b.time);
+      const max = key === 'emitPhase' ? b.emitInterval - 1 : Infinity;
+      if (!this.checkValidity() || !Number.isSafeInteger(value) || value < (key === 'emitPhase' ? 0 : 1) || value > max) return;
+      const updated = { ...b, [key]: value };
+      if (key === 'emitInterval') updated.emitPhase = Math.min(emissionPhase(b), value - 1);
+      const last = firstEmissionFrame(updated) + (updated.emitCount - 1) * updated.emitInterval;
+      if (!Number.isSafeInteger(last + 1)) return;
+      Object.assign(b, updated);
+      renderAll();
+      save();
+    });
+    $(id).addEventListener('blur', function () {
+      const b = primaryBone();
+      if (b && isEmitter(b)) this.value = key === 'emitCount' ? b[key] : timeInputValue(key === 'emitPhase' ? emissionPhase(b) : b[key], b.time);
+    });
+  }
+  function setEmitterTarget(target) {
+    const b = primaryBone();
+    if (!b || !isEmitter(b) || b.emitTarget === target || wouldCycle(b, target)) return;
+    if (['texture', 'audio', 'camera', 'presetInstance'].includes(target)) return;
+    pushUndo();
+    if (target === 'emitter') {
+      const child = makeBone(b.x, b.y, 'emitter', nextId++);
+      child.emitTemplate = true;
+      child.emitAnchor = { x: child.x, y: child.y };
+      state.bones.push(child);
+      target = 'emitter:' + child.id;
+    }
+    b.emitTarget = target;
+    renderAll();
+    save();
+  }
+  function setEmitterGridOpen(open) {
+    $('emitter-target-grid').hidden = !open;
+    $('emitter-target-button').setAttribute('aria-expanded', String(open));
+  }
+
+  $('emitter-target-button').addEventListener('click', () => setEmitterGridOpen($('emitter-target-grid').hidden));
+  $('emitter-target-grid').addEventListener('click', (e) => {
+    const button = e.target.closest('[data-target]');
+    if (!button) return;
+    setEmitterTarget(button.dataset.target);
+    setEmitterGridOpen(false);
+    $('emitter-target-button').focus();
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!$('emitter-target-drop').contains(e.target)) setEmitterGridOpen(false);
+  });
+  $('emitter-target-drop').addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || $('emitter-target-grid').hidden) return;
+    e.stopPropagation();
+    setEmitterGridOpen(false);
+    $('emitter-target-button').focus();
+  });
+  $('emitter-target').addEventListener('change', function () {
+    setEmitterTarget(this.value);
+  });
+  const emitterDrop = $('emitter-target-drop');
+  function setEmitterObject(source) {
+    const emitter = primaryBone();
+    if (!source || !emitter || !isEmitter(emitter) || isSoul(source) || source.kind === 'camera') return;
+    if (isEmitter(source)) { setEmitterTarget('emitter:' + source.id); return; }
+    if (source.kind === 'presetInstance') { setEmitterTarget('preset:' + source.presetId); return; }
+    const copy = structuredClone(source);
+    translateWorkspaceBone(copy, -copy.x, -copy.y);
+    pushUndo();
+    copy.id = nextId++;
+    copy.time = 0;
+    delete copy.track;
+    delete copy.hidden;
+    delete copy.solo;
+    const preset = newPresetData(source.name || OBJECT_LABELS[source.kind]);
+    preset.bones.push(copy);
+    emitter.emitTarget = 'preset:' + preset.id;
+    renderAll();
+    save();
+  }
+  registerResourceDrop(emitterDrop, (kind, e, asset) => {
+    if (!asset) { setEmitterTarget(kind); return; }
+    const source = makeBone(0, 0, kind, 0);
+    Object.assign(source, { assetId: asset.id, assetName: asset.name, gmlAsset: asset.name.replace(/\.[^.]+$/, ''), name: asset.name });
+    setEmitterObject(source);
+  }, true);
+  emitterDrop.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer.types.some((type) => type === presetDragType || type === objectDragType)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    emitterDrop.classList.add('resource-drop');
+  });
+  emitterDrop.addEventListener('drop', (e) => {
+    if (e.dataTransfer.types.includes(presetDragType)) {
+      e.preventDefault();
+      const preset = presetById(Number(e.dataTransfer.getData(presetDragType)));
+      if (preset?.bones.length) setEmitterTarget('preset:' + preset.id);
+    } else if (e.dataTransfer.types.includes(objectDragType)) {
+      e.preventDefault();
+      setEmitterObject(boneById(Number(e.dataTransfer.getData(objectDragType))));
+    }
+    setEmitterGridOpen(false);
+  });
+  const emissionDialog = $('emission-dialog');
+  let emissionEditor = null;
+
+  function editableEmissionShots(emitter) {
+    return emissionSchedule().shots.filter((shot) => emitter.emitTemplate
+      ? shot.emissionSource === emitter.id
+      : shot.emissionRoot === emitter.id);
+  }
+
+  function emissionOptionValue(shot) {
+    return emissionEditor.template ? shot.emissionRoot + ':' + shot.emissionPath : shot.emissionPath;
+  }
+
+  function emissionEditFields(shot) {
+    if (isEmitter(shot)) {
+      const base = shot.emissionBase;
+      return [
+        ['x', { label: 'X 偏移', type: 'number', default: 0 }],
+        ['y', { label: 'Y 偏移', type: 'number', default: 0 }],
+        ['angle', { label: '角度', type: 'number', default: base.angle }],
+        ['rotate', { label: '角速度（°/帧）', type: 'number', default: base.rotate }],
+        ['hspeed', { label: '水平速度', type: 'number', default: base.hspeed }],
+        ['vspeed', { label: '垂直速度', type: 'number', default: base.vspeed }],
+        ['duration', { label: '持续帧数（-1 为不限）', type: 'integer', default: base.duration, minimum: -1 }],
+        ['emitInterval', { label: '周期 a（帧）', type: 'integer', default: base.emitInterval, minimum: 1 }],
+        ['emitPhase', { label: '余数 b', type: 'integer', default: emissionPhase(base), minimum: 0 }],
+        ['emitCount', { label: '发射次数', type: 'integer', default: base.emitCount, minimum: 1, maximum: EMISSION_LIMIT }],
+      ];
+    }
+    const mode = boneMode(shot);
+    const fields = [];
+    for (const [key, field] of Object.entries(mode.definition.parameters)) {
+      if (key === 'time') continue;
+      if (key === 'angle' && (mode.edge || mode.pair)) {
+        fields.push([key, { label: '角度偏移', type: 'number', default: 0 }]);
+      } else if (field.editable !== false) {
+        const name = key === 'x' || key === 'y' ? key.toUpperCase() + ' 偏移' : field.label;
+        const value = key === 'x' || key === 'y' ? 0 :
+          (shot.useBaseValues ? shot.emissionBase[key] : field.default);
+        fields.push([key, { ...field, label: name, default: value }]);
+      }
+    }
+    return fields;
+  }
+
+  function selectedEmission() {
+    return emissionEditor?.shots.find((shot) => emissionOptionValue(shot) === $('emission-shot').value);
+  }
+
+  function updateEmissionFieldVisibility() {
+    const area = $('emission-fields');
+    const locked = area.querySelector('[data-emission-key="gapLocked"]')?.checked;
+    for (const label of area.querySelectorAll('[data-gap-locked]')) {
+      label.hidden = label.dataset.gapLocked !== String(locked);
+      label.lastElementChild.disabled = label.hidden;
+    }
+  }
+
+  function syncEmissionPhaseLimit() {
+    const area = $('emission-fields');
+    const phase = area.querySelector('[data-emission-key="emitPhase"]');
+    if (!phase) return;
+    const interval = area.querySelector('[data-emission-key="emitInterval"]');
+    if (!interval.checkValidity() || !interval.value) return;
+    const start = selectedEmission().time;
+    const max = Math.max(0, readTimeValue(interval.value, start, 1) - 1);
+    phase.max = timeInputValue(max, start);
+    if (readTimeValue(phase.value, start, 0) > max) phase.value = phase.max;
+  }
+
+  function renderEmissionEditor() {
+    const shot = selectedEmission();
+    const root = boneById(shot.emissionRoot);
+    const stored = root.emitOverrides?.[shot.emissionPath];
+    const values = stored?.kind === shot.kind ? stored.values : {};
+    emissionEditor.legacyOffset = values.emitOffset;
+    emissionEditor.originalInterval = values.emitInterval ?? shot.emissionBase.emitInterval;
+    emissionEditor.tws = stored?.kind === shot.kind ? (stored.tws || []).map((t) => ({ ...t })) : [];
+    if (stored?.local) shiftEmissionTweenCoordinates(shot, emissionEditor.tws, 1);
+    const controls = $('emission-fields');
+    controls.replaceChildren();
+    for (const [key, field] of emissionEditFields(shot)) {
+      const label = document.createElement('label');
+      const input = document.createElement(field.options ? 'select' : 'input');
+      input.dataset.emissionKey = key;
+      if (field.editableWhen) label.dataset.gapLocked = String(field.editableWhen.gapLocked);
+      const value = key === 'emitPhase'
+        ? emissionPhase(emissionHost(shot, values))
+        : values[key] ?? field.default;
+      if (field.options) {
+        input.append(...Object.entries(field.options).map(([id, name]) => new Option(name, id)));
+        input.value = value;
+      } else if (field.type === 'boolean') {
+        input.type = 'checkbox';
+        input.checked = !!value;
+      } else {
+        configureNumberInput(input, field);
+        if (timedObjectFields.has(key)) configureTimeInput(input, value, shot.time, field.minimum ?? 0);
+        else input.value = value ?? '';
+        if (value === undefined && PAIR_LENGTH_KEYS.includes(key)) {
+          input.placeholder = fmt(twBase(emissionHost(shot, values), key));
+        }
+      }
+      const labelText = timedObjectFields.has(key)
+        ? field.label.replace(/（帧）|帧数/g, '') + '（' + timeUnitLabel() + '）' : field.label;
+      if (input.type === 'checkbox') label.append(input, labelText);
+      else label.append(labelText, input);
+      controls.append(label);
+    }
+    updateEmissionFieldVisibility();
+    syncEmissionPhaseLimit();
+    $('emission-tween-hint').textContent = '延迟从生成帧起算，起点留空取生成值。' +
+      (isEmitter(shot) ? ' X / Y 使用发射偏移。' : ' X / Y 使用画布坐标。');
+    renderEmissionTweens();
+  }
+
+  $('edit-emissions').addEventListener('click', function () {
+    const root = primaryBone();
+    if (!root || !isEmitter(root)) return;
+    const shots = editableEmissionShots(root).sort((a, b) => a.time - b.time);
+    if (!shots.length) return;
+    if (playing) setPlaying(false);
+    emissionEditor = { template: !!root.emitTemplate, shots };
+    $('emission-shot').replaceChildren(...shots.map((shot, i) =>
+      new Option('#' + (i + 1) + ' · ' + timeText(shot.time) + ' · ' + OBJECT_LABELS[shot.kind] +
+        (emissionEditor.template ? ' · 来自发射器 #' + shot.emissionRoot : ''), emissionOptionValue(shot))));
+    const current = shots.find((shot) => shot.time >= curTime);
+    $('emission-shot').value = emissionOptionValue(current || shots[shots.length - 1]);
+    renderEmissionEditor();
+    emissionDialog.showModal();
+  });
+  $('emission-shot').addEventListener('change', renderEmissionEditor);
+  $('emission-fields').addEventListener('change', function (e) {
+    if (e.target.dataset.emissionKey === 'gapLocked') {
+      updateEmissionFieldVisibility();
+      renderEmissionTweens();
+    }
+  });
+  $('emission-fields').addEventListener('input', function (e) {
+    if (e.target.dataset.emissionKey === 'emitInterval') syncEmissionPhaseLimit();
+    const host = emissionHost(selectedEmission(), readEmissionValues());
+    for (const input of $('emission-twq-list').querySelectorAll('.twq-from')) {
+      const t = emissionEditor.tws[Number(input.closest('.twq-row').dataset.i)];
+      input.placeholder = fmt(twBase(host, t.prop));
+    }
+  });
+  $('emission-cancel').addEventListener('click', function () { emissionDialog.close(); });
+  emissionDialog.addEventListener('close', function () { emissionEditor = null; });
+
+  function saveEmissionOverride(values, tws = []) {
+    const shot = selectedEmission();
+    const root = boneById(shot.emissionRoot);
+    pushUndo();
+    if (Object.keys(values).length || tws.length) {
+      root.emitOverrides ||= {};
+      if (presetsView) shiftEmissionTweenCoordinates(shot, tws, -1);
+      root.emitOverrides[shot.emissionPath] = { kind: shot.kind, values, tws, local: presetsView };
+    } else if (root.emitOverrides) {
+      delete root.emitOverrides[shot.emissionPath];
+    }
+    emissionDialog.close();
+    curTime = shot.time;
+    renderAll();
+    save();
+  }
+
+  function shiftEmissionTweenCoordinates(shot, tws, direction) {
+    if (isEmitter(shot)) return;
+    const host = { tws };
+    shiftTw(host, 'x', direction * shot.emissionBase.x);
+    shiftTw(host, 'y', direction * shot.emissionBase.y);
+    shiftTw(host, 'angle', direction * shot.emissionAngle);
+    shiftTw(host, 'angleZ', direction * shot.emissionAngle);
+  }
+
+  $('emission-reset').addEventListener('click', function () { saveEmissionOverride({}); });
+  function readEmissionValues() {
+    const values = {};
+    const fields = new Map(emissionEditFields(selectedEmission()));
+    for (const input of $('emission-fields').querySelectorAll('[data-emission-key]:not(:disabled)')) {
+      const key = input.dataset.emissionKey;
+      const field = fields.get(key);
+      const value = input.type === 'checkbox' ? input.checked : input.value === '' ? undefined :
+        timedObjectFields.has(key) ? readTimeValue(input.value, selectedEmission().time) : Number(input.value);
+      if (value !== undefined && value !== field.default) values[key] = value;
+    }
+    if (emissionEditor.legacyOffset !== undefined) {
+      const interval = values.emitInterval ?? selectedEmission().emissionBase.emitInterval;
+      const phase = values.emitPhase ?? fields.get('emitPhase').default;
+      if (interval === emissionEditor.originalInterval && phase === emissionEditor.legacyOffset % interval) {
+        delete values.emitPhase;
+        values.emitOffset = emissionEditor.legacyOffset;
+      }
+    }
+    if (values.emitInterval !== undefined && values.emitPhase === undefined && values.emitOffset === undefined) {
+      values.emitPhase = fields.get('emitPhase').default;
+    }
+    return values;
+  }
+
+  function renderEmissionTweens() {
+    const host = emissionHost(selectedEmission(), readEmissionValues());
+    const props = boneTweenProps(host);
+    $('emission-twq-add').disabled = !props.length;
+    $('emission-twq-list').innerHTML = emissionEditor.tws.map((t, i) =>
+      props.some(([key]) => key === t.prop) ? tweenRow(host, props, t, i) : '').join('');
+  }
+
+  $('emission-twq-add').addEventListener('click', function () {
+    const host = emissionHost(selectedEmission(), readEmissionValues());
+    const prop = boneTweenProps(host)[0]?.[0];
+    if (!prop) return;
+    emissionEditor.tws.push(twqDefault(host, prop));
+    renderEmissionTweens();
+    $('emission-twq-list').lastElementChild?.querySelector('select').focus();
+  });
+  $('emission-twq-list').addEventListener('change', function (e) {
+    const row = e.target.closest('.twq-row');
+    if (!row) return;
+    const host = emissionHost(selectedEmission(), readEmissionValues());
+    updateTweenFromInput(emissionEditor.tws[Number(row.dataset.i)], host, e.target);
+    if (e.target.classList.contains('twq-prop')) renderEmissionTweens();
+  });
+  $('emission-twq-list').addEventListener('click', function (e) {
+    if (!e.target.classList.contains('twq-del')) return;
+    emissionEditor.tws.splice(Number(e.target.closest('.twq-row').dataset.i), 1);
+    renderEmissionTweens();
+  });
+  $('emission-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    const values = readEmissionValues();
+    const host = emissionHost(selectedEmission(), values);
+    saveEmissionOverride(values, emissionTweens(host, emissionEditor.tws));
+  });
+
+  function bindingWouldCycle(child, parent) {
+    const visited = new Set();
+    for (let current = parent; current; current = boneById(current.parentBinding?.id)) {
+      if (current === child || visited.has(current)) return true;
+      visited.add(current);
+    }
+    return false;
+  }
+
+  function syncParentControls() {
+    const children = state.bones.filter(b => selected.has(b.id) && canBindObject(b));
+    $('parent-binding-panel').hidden = !children.length;
+    const host = selectedLoopHost();
+    $('loop-tab').disabled = !host;
+    if (inspectorView === 'loop') {
+      if (!host) openInspector(arenaSelected ? 'arena' : 'properties');
+      else if (host !== editedLoop) loadLoopInspector();
+    } else if (host !== editedLoop) {
+      editedLoop = null;
+    }
+    if (!children.length) return;
+    const control = $('parent-binding');
+    const groups = objectTrackGroups(parent => canBindObject(parent) &&
+      children.every(child => !bindingWouldCycle(child, parent)));
+    const special = children.some(child => child.kind === 'audio') ? [] : [['Arena', 'arena'], ['灵魂', 'soul']];
+    const value = children.every(child => child.parentBinding?.id === children[0].parentBinding?.id)
+      ? String(children[0].parentBinding?.id ?? '') : 'mixed';
+    const signature = JSON.stringify([special, groups.map(([lane, bones]) => [trackLabel(lane), bones.map(b => [b.id, objectLabel(b)])])]);
+    if (control.dataset.choices !== signature) {
+      control.dataset.choices = signature;
+      control.replaceChildren(new Option('无', ''), new Option('多个父物体', 'mixed'),
+        ...special.map(([label, id]) => new Option(label, id)), ...objectTrackOptions(groups));
+      renderGroupedObjectPicker(control);
+    }
+    control.value = value;
+    syncGroupedObjectPicker(control);
+  }
+
+  $('parent-binding').addEventListener('change', event => {
+    if (event.target.value === 'mixed') return;
+    const id = event.target.value;
+    const sceneParent = isSceneParent(id);
+    const parent = id && !sceneParent ? boneById(Number(id)) : null;
+    const children = state.bones.filter(b => selected.has(b.id) && canBindObject(b));
+    if (!children.length || children.some(child => sceneParent ? child.kind === 'audio' : bindingWouldCycle(child, parent))) return;
+    const parentStart = parent?.time ?? 0;
+    const frame = Math.round(curTime);
+    const plans = children.map(child => {
+      let pose = worldObjectPose(child, frame);
+      const local = localObjectPose(child, Math.max(0, Math.min(frame - child.time, objectLifespan(child))));
+      const at = Math.max(child.time, parentStart);
+      const anchor = sceneParent ? sceneParentPose(id, at) : parent && worldObjectPose(parent, at);
+      const relation = anchor ? { id: sceneParent ? id : parent.id, at, pose: anchor,
+        parentStart, offset: child.time - parentStart } : null;
+      if (anchor) {
+        const transform = bindingTransform({ ...child, parentBinding: relation }, frame);
+        if (transform) {
+          const point = rotatePoint(pose.x - transform.x, pose.y - transform.y, -transform.angle);
+          pose = { ...point, angle: pose.angle + transform.angle };
+        }
+      }
+      return { child, pose, local, relation };
+    });
+    pushUndo();
+    for (const { child, pose, local, relation } of plans) {
+      if (child.kind !== 'audio') {
+        const dx = pose.x - local.x, dy = pose.y - local.y, da = local.angle - pose.angle;
+        shiftBoundPose(child, dx, dy, da);
+      }
+      if (relation) child.parentBinding = relation;
+      else delete child.parentBinding;
+      if (child.kind === 'audio') lastBoundAudioTime.set(child, child.time);
+    }
+    renderAll();
+    save();
+  });
+
+  const loopForm = $('loop-form');
+  let editedLoop = null;
+  let editedTemplate = null;
+
+  function copyLoopTemplate(source) {
+    const copy = structuredClone(source);
+    for (const key of ['id', 'track', 'parentBinding', 'hidden', 'solo', 'loopSpan']) delete copy[key];
+    shiftTw(copy, 'x', -copy.x);
+    shiftTw(copy, 'y', -copy.y);
+    copy.x = copy.y = copy.time = 0;
+    return copy;
+  }
+
+  function renderLoopTemplateFields() {
+    const fields = $('loop-template-fields');
+    fields.replaceChildren();
+    if (!editedTemplate) return;
+    const parameters = isEmitter(editedTemplate) ? {
+      angle: numberField('角度', 0), duration: integerField('持续时间', -1, -1),
+      emitInterval: integerField('发射间隔', 5, 1), emitCount: integerField('发射次数', 10, 1)
+    } : boneMode(editedTemplate).definition.parameters;
+    if (editedTemplate.kind === 'loop' && loopPatternData(editedTemplate.loopPattern).mode === 'formula') {
+      for (const [key, title] of [['count', '内层次数'], ['x', '内层相对 X'], ['y', '内层相对 Y'], ['angle', '内层相对角度']]) {
+        const label = document.createElement('label');
+        label.textContent = title;
+        const input = document.createElement('input');
+        if (key === 'count') {
+          Object.assign(input, { type: 'number', min: 1, max: EMISSION_LIMIT, value: editedTemplate.loopCount, required: true });
+          input.onchange = () => { editedTemplate.loopCount = input.valueAsNumber; };
+        } else {
+          input.type = 'text';
+          input.autocomplete = 'off';
+          input.value = editedTemplate.loopExpr?.[key] || '';
+          input.onchange = () => { (editedTemplate.loopExpr ??= {})[key] = input.value.trim(); };
+        }
+        label.append(input);
+        fields.append(label);
+      }
+    }
+    for (const [key, field] of Object.entries(parameters)) {
+      if (['time', 'x', 'y'].includes(key) || field.editable === false) continue;
+      const label = document.createElement('label');
+      label.textContent = '模板' + field.label;
+      const input = document.createElement(field.options ? 'select' : 'input');
+      if (field.options) input.replaceChildren(...Object.entries(field.options).map(([id, name]) => new Option(name, id)));
+      else if (field.type === 'boolean') input.type = 'checkbox';
+      else { input.type = 'number'; input.step = field.type === 'integer' ? '1' : 'any'; input.min = field.minimum ?? ''; }
+      if (input.type === 'checkbox') input.checked = !!editedTemplate[key];
+      else input.value = editedTemplate[key] ?? field.default ?? '';
+      input.onchange = () => {
+        if (input.type === 'checkbox') editedTemplate[key] = input.checked;
+        else if (input.value !== '' && Number.isFinite(Number(input.value))) editedTemplate[key] = Number(input.value);
+      };
+      label.append(input);
+      fields.append(label);
+    }
+  }
+
+  function renderLoopPatternFields(pattern) {
+    const mode = loopForm.elements.mode.value;
+    const fields = $('loop-pattern-fields');
+    fields.replaceChildren();
+    fields.hidden = mode === 'formula';
+    $('loop-formula-fields').hidden = mode !== 'formula';
+    for (const [key, title, fallback] of LOOP_PATTERN_FIELDS[mode]) {
+      const label = document.createElement('label');
+      label.textContent = title;
+      const input = document.createElement('input');
+      input.dataset.patternField = key;
+      if (typeof fallback === 'boolean') {
+        input.type = 'checkbox';
+        input.checked = pattern?.[key] ?? fallback;
+      } else {
+        input.type = 'number';
+        input.required = true;
+        input.step = key === 'columns' ? '1' : 'any';
+        if (key === 'columns') {
+          input.min = 1;
+          input.max = EMISSION_LIMIT;
+        }
+        if (key === 'radius') input.min = 0;
+        input.value = pattern?.[key] ?? fallback;
+      }
+      label.append(input);
+      fields.append(label);
+    }
+  }
+
+  loopForm.elements.mode.onchange = () => renderLoopPatternFields();
+
+  function activeLoopFormulaHost() {
+    return editedLoop?.kind === 'loop' ? editedTemplate : editedLoop;
+  }
+
+  function loopExtraExpressions() {
+    return Object.fromEntries([...$('loop-extra-formulas').querySelectorAll('[data-formula-param]')]
+      .map(input => [input.dataset.formulaParam, input.value.trim()]));
+  }
+
+  function renderLoopExtraFormulas(expressions) {
+    const fields = loopFormulaParameters(activeLoopFormulaHost());
+    const rows = $('loop-extra-formulas');
+    const picker = $('loop-formula-param');
+    rows.replaceChildren();
+    const options = [new Option('选择参数', '')];
+    for (const [key, field] of Object.entries(fields)) {
+      if (['x', 'y', 'angle'].includes(key) || field.editable === false) continue;
+      if (!Object.hasOwn(expressions, key)) {
+        options.push(new Option(field.label, key));
+        continue;
+      }
+      const row = document.createElement('div');
+      row.className = 'loop-extra-formula';
+      const label = document.createElement('label');
+      label.textContent = field.label;
+      const input = document.createElement('input');
+      Object.assign(input, { type: 'text', autocomplete: 'off', value: expressions[key] });
+      input.dataset.formulaParam = key;
+      label.append(input);
+      const remove = document.createElement('button');
+      Object.assign(remove, { type: 'button', textContent: '×', title: '移除' + field.label + '公式' });
+      remove.onclick = () => {
+        const remaining = loopExtraExpressions();
+        delete remaining[key];
+        renderLoopExtraFormulas(remaining);
+      };
+      row.append(label, remove);
+      rows.append(row);
+    }
+    picker.replaceChildren(...options);
+    picker.disabled = options.length === 1;
+  }
+
+  $('loop-formula-param').onchange = event => {
+    const key = event.target.value;
+    if (!key) return;
+    renderLoopExtraFormulas({ ...loopExtraExpressions(), [key]: '' });
+    $('loop-extra-formulas').querySelector('[data-formula-param="' + key + '"]').focus();
+  };
+
+  function selectedLoopHost() {
+    const host = selected.size === 1 ? primaryBone() : null;
+    return canRepeatObject(host) || host?.kind === 'loop' ? host : null;
+  }
+
+  function loadLoopInspector() {
+    editedLoop = selectedLoopHost();
+    if (!editedLoop) return;
+    $('loop-target').textContent = (editedLoop.name || OBJECT_LABELS[editedLoop.kind]) + ' #' + editedLoop.id;
+    const legacy = editedLoop.kind === 'loop';
+    const settings = legacy ? editedLoop : editedLoop.repeatEffect ?? { loopCount: 8, loopPattern: { mode: 'linear' } };
+    $('loop-template-source').hidden = !legacy;
+    $('loop-remove').hidden = legacy || !editedLoop.repeatEffect;
+    editedTemplate = legacy && editedLoop.loopTemplate ? structuredClone(editedLoop.loopTemplate) : null;
+    loopForm.elements.source.replaceChildren(new Option(editedTemplate ? '保留当前模板' : '选择场景对象', ''),
+      ...objectTrackOptions(objectTrackGroups(b => b !== editedLoop && canBindObject(b) && (b.kind !== 'loop' || b.loopTemplate))));
+    renderGroupedObjectPicker(loopForm.elements.source);
+    syncGroupedObjectPicker(loopForm.elements.source);
+    loopForm.elements.count.value = settings.loopCount;
+    const pattern = loopPatternData(settings.loopPattern);
+    loopForm.elements.mode.value = pattern.mode;
+    renderLoopPatternFields(pattern);
+    for (const key of ['x', 'y', 'angle']) loopForm.elements[key].value = settings.loopExpr?.[key] || '';
+    $('loop-error').textContent = '';
+    renderLoopTemplateFields();
+    renderLoopExtraFormulas(settings.loopExpr || {});
+  }
+  loopForm.elements.source.onchange = () => {
+    const source = boneById(Number(loopForm.elements.source.value));
+    editedTemplate = loopForm.elements.source.value && source ? copyLoopTemplate(source) :
+      editedLoop.loopTemplate ? structuredClone(editedLoop.loopTemplate) : null;
+    renderLoopTemplateFields();
+    renderLoopExtraFormulas(loopExtraExpressions());
+  };
+  $('loop-remove').onclick = () => {
+    pushUndo();
+    delete editedLoop.repeatEffect;
+    loadLoopInspector();
+    renderAll();
+    save();
+  };
+  $('loop-cancel').onclick = () => { loadLoopInspector(); openInspector('properties'); };
+  loopForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const count = loopForm.elements.count.valueAsNumber;
+    const expr = readLoopExpressions({ ...loopExtraExpressions(),
+      ...Object.fromEntries(['x', 'y', 'angle'].map(key => [key, loopForm.elements[key].value.trim()])) });
+    try {
+      const legacy = editedLoop.kind === 'loop';
+      if (legacy && !editedTemplate) throw new Error('请选择模板对象。');
+      const values = Object.fromEntries([...loopForm.querySelectorAll('[data-pattern-field]')].map(input =>
+        [input.dataset.patternField, input.type === 'checkbox' ? input.checked : input.valueAsNumber]));
+      const pattern = loopPatternData({ ...values, mode: loopForm.elements.mode.value });
+      const effect = { loopCount: count, loopExpr: expr, loopPattern: pattern };
+      const edited = { ...effect, loopTemplate: legacy ? editedTemplate : editedLoop };
+      validateLoop(edited);
+      if (legacy) for (let loop = editedTemplate; loop?.loopTemplate; loop = loop.loopTemplate) validateLoop(loop);
+      pushUndo();
+      if (legacy) Object.assign(editedLoop, edited);
+      else editedLoop.repeatEffect = effect;
+      loadLoopInspector();
+      renderAll();
+      save();
+    } catch (error) { $('loop-error').textContent = error.message; }
+  });
+
+  const timedObjectFields = new Set(['pause', 'moveTime', 'releaseStay', 'duration', 'emitInterval', 'emitPhase', 'emitOffset']);
+
+  function syncInputs(invalidateSchedule = true) {
+    if (modEditor && (twqHost() !== modEditor.host || !modEditor.host.mods?.includes(modEditor.mod))) {
+      closeFormulaInspector();
+    }
+    if (invalidateSchedule) {
+      syncBoundAudioTimes();
+      emissionCache = null;
+    }
+    const a = state.arena;
+    setVal('a-x', a.x); setVal('a-y', a.y);
+    setVal('a-angle', a.angle);
+    setVal('a-up', a.up); setVal('a-down', a.down);
+    setVal('a-left', a.left); setVal('a-right', a.right);
+    $('a-rect').textContent = '矩形：(' + fmt(a.x - a.left) + ', ' + fmt(a.y - a.up) + ') – (' +
+      fmt(a.x + a.right) + ', ' + fmt(a.y + a.down) + ')，尺寸 ' +
+      fmt(a.left + a.right) + '×' + fmt(a.up + a.down);
+    if ((a.tws || []).length) {
+      const v = arenaView();
+      $('a-rect').textContent += ' · t=' + Math.round(curTime) + ' 预览 ('
+        + fmt(v.x) + ', ' + fmt(v.y) + ') ' + fmt(v.up) + '/' + fmt(v.down) + '/' + fmt(v.left) + '/' + fmt(v.right);
+    }
+
+    const b = primaryBone();
+    syncParentControls();
+    propsEl.classList.toggle('camera-properties', b === state.camera);
+    if (b) arenaSelected = false;
+
+    $('media-binding').hidden = !b || !isMediaObject(b);
+
+    if (b && isMediaObject(b)) setVal('media-gml-name', b.gmlAsset ?? '');
+    $('scene-arena').setAttribute('aria-pressed', String(arenaSelected));
+    $('scene-soul').setAttribute('aria-pressed', String(!!b && isSoul(b)));
+    propsEl.disabled = !b;
+    syncEmitterFields(b);
+    const extra = $('bone-extra');
+    const pair = b && boneMode(b).pair;
+    const unlocked = pair && b.gapLocked === false;
+    $('pair-options').style.display = pair ? '' : 'none';
+    $('pair-options').hidden = !pair;
+    $('pair-gap-locked').checked = !unlocked;
+    const kind = b ? (b.kind || 'normal') + (unlocked ? ':unlocked' : '') : '';
+    if (extra.dataset.kind !== kind) {
+      extra.dataset.kind = kind;
+      extra.replaceChildren();
+      const fields = b && !isEmitter(b) ? boneMode(b).extra.filter(([, field]) =>
+        !field.editableWhen || (field.editableWhen.gapLocked === !unlocked)) : [];
+      if (unlocked) {
+        for (const key of PAIR_LENGTH_KEYS) fields.push([key, boneMode(b).definition.parameters[key]]);
+      }
+      for (const [key, field] of fields) {
+        const label = document.createElement('label');
+        const offsetLabel = b.kind === 'blaster' && GB_OFFSET_LABELS[key];
+        label.textContent = offsetLabel || field.label;
+        if (offsetLabel) label.title = '起始值 = 目标值 + 入场偏移';
+        const input = document.createElement(field.options ? 'select' : 'input');
+        input.dataset.key = key;
+        if (field.options) {
+          input.replaceChildren(...Object.entries(field.options).map(([value, name]) => new Option(name, value)));
+        } else {
+          configureNumberInput(input, field);
+        }
+        label.append(input);
+        extra.append(label);
+      }
+    }
+    $('props-title').textContent = arenaSelected
+      ? (b ? '骨头 #' + b.id : '正在编辑框缓动')
+      : (!b ? '未选中' : (selected.size > 1 ? ('已选 ' + selected.size + ' 个对象') :
+        objectLabel(b)));
+    if (!b) {
+      Object.values(inputs).forEach(input => { input.closest('label').hidden = false; });
+      Object.keys(inputs).forEach(function (k) {
+        if (k === 'out' || k === 'auto') inputs[k].checked = false;
+        else inputs[k].value = '';
+      });
+      $('props-hint').textContent = '从资源管理器选类型，再新建对象。';
+      renderTweenQueue();
+      return;
+    }
+
+    configureTimeInput(inputs.time, b.time);
+    setVal(inputs.x, b.kind === 'blaster' ? b.x + twBase(b, 'targetX') : twBase(b, 'x'));
+    setVal(inputs.y, b.kind === 'blaster' ? b.y + twBase(b, 'targetY') : twBase(b, 'y'));
+    setVal(inputs.length, b.length);
+    setVal(inputs.angle, b.kind === 'blaster' ? twBase(b, 'targetAngle') : twBase(b, 'angle'));
+    setVal(inputs.rotate, b.rotate);
+    configureTimeInput(inputs.duration, b.duration, b.time, boneMode(b).definition.parameters.duration?.minimum ?? -1);
+    setVal(inputs.hspeed, twBase(b, 'hspeed'));
+    setVal(inputs.vspeed, twBase(b, 'vspeed'));
+    const params = (isEmitter(b) ? boneDefinitions.normal : boneMode(b).definition).parameters;
+    const typeOptions = params.type?.options || {};
+    const optionsKey = JSON.stringify(typeOptions);
+    if (inputs.type.dataset.options !== optionsKey) {
+      inputs.type.replaceChildren(...Object.entries(typeOptions).map(([value, label]) => new Option(value + ' ' + label, value)));
+      inputs.type.dataset.options = optionsKey;
+    }
+    inputs.type.value = String(b.type);
+    inputs.out.checked = !!b.out;
+    inputs.auto.checked = !!b.auto_destroy;
+
+    const unused = unusedBoneFields(b);
+    Object.keys(inputs).forEach(function (key) {
+      const input = inputs[key];
+      const field = isEmitter(b) && key === 'duration'
+        ? { label: '持续帧数', type: 'integer', minimum: -1 }
+        : params[key === 'auto' ? 'auto_destroy' : key];
+      if (field && isNumberControl(input)) configureNumberInput(input, field);
+      const label = input.closest('label');
+      const text = input.type === 'checkbox' ? input.nextSibling : label.firstChild;
+      if (field?.label && text?.nodeType === Node.TEXT_NODE) {
+        text.nodeValue = (input.type === 'checkbox' ? ' ' : '') + field.label;
+      }
+      if (key === 'time') { input.step = timeUnit() === 'frames' ? '1' : 'any'; text.nodeValue = '生成时间（' + timeUnitLabel() + '）'; }
+      if (key === 'duration') {
+        configureTimeInput(input, b.duration, b.time, field?.minimum ?? -1);
+        text.nodeValue = (field?.label || '持续时间').replace(/帧数/g, '时长') + '（' + timeUnitLabel() + '）';
+      }
+      if (b.kind === 'blaster' && GB_TARGET_LABELS[key]) text.nodeValue = GB_TARGET_LABELS[key];
+      if (isEmitter(b) && key === 'rotate' && text?.nodeType === Node.TEXT_NODE) text.nodeValue = '角速度（°/帧）';
+      input.disabled = unused.includes(key) || (b === state.camera && key === 'time');
+      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key);
+      label.title = input.disabled ? '此骨头类型的生成方式固定了该属性' : '';
+      if (isEmitter(b) && key === 'duration') label.title = '-1 为不限，发射次数仍有效';
+      if (isNumberControl(input)) input.placeholder = input.disabled ? '—' : '';
+      if (isNumberControl(input) && input.disabled && boneMode(b).pair) input.value = '';
+    });
+    extra.querySelectorAll('input, select').forEach(function (input) {
+      const key = input.dataset.key;
+      const offset = b.kind === 'blaster' && GB_OFFSET_LABELS[key];
+      const value = twBase(b, key);
+      if (timedObjectFields.has(key)) {
+        const field = boneMode(b).definition.parameters[key];
+        configureTimeInput(input, value, b.time, field.minimum ?? 0);
+        input.parentElement.firstChild.nodeValue = field.label.replace(/帧数/g, '时长') + '（' + timeUnitLabel() + '）';
+      } else setVal(input, offset ? (key === 'targetAngle' ? b.angle - value : -value) : value);
+    });
+    renderTweenQueue();
+
+    let hint = isSoul(b) ? '播放时用方向键移动，按住 X 或 Shift 慢走。' :
+      isMediaObject(b) ? '导出时按 GameMaker 资源名引用。' : boneMode(b).fn || '';
+    if (b.kind === 'audio') {
+      const end = audioEndFrame(b);
+      hint = '实际播放 ' + timeText(end - b.time, b.time) + ' · 在 ' + timeText(end) + ' 停止';
+    }
+    if (b.kind === 'camera') hint = '摄像机轨道的显隐只控制画布上能否拖动。';
+    if (b.kind === 'parent') hint = '空父物体的位移和旋转会传给子物体。';
+    if (b.kind === 'loop') hint = emissionSchedule().errors.get(b.id) ||
+      (b.loopTemplate ? '同帧生成 ' + b.loopCount + ' 份' : '在「For 效果」中选择模板。');
+    if (b.kind === 'presetInstance') hint = '引用预设 · ' + (presetById(b.presetId)?.name || '预设不可用');
+    if (b.kind === 'soulBlue') hint = '播放时沿垂直于重力的方向移动，按反重力方向键跳跃。';
+    if (b.kind === 'soulGravity') hint = '在生成帧执行 BlueSoulControl，以当前位置施加重力冲击。';
+    if (b.repeatEffect) hint = emissionSchedule().errors.get(b.id) || 'For 效果 · ' + b.repeatEffect.loopCount + ' 份';
+    if (b.kind === 'circle') hint += ' · 使用游戏函数的默认持续时间';
+    if (pair && unlocked) hint += ' · 拖动蓝色内端手柄可单独调整长度';
+    if (pair && !unlocked) hint += ' · 间隙位置偏移：正值向' + (pair[0] === 'x' ? '右' : '下') + '移动';
+    if (b.tws && b.tws.length) {
+      hint += ' · 队列 ' + boneTweenSummary(b);
+    }
+    if (presetsView && b.emitAnchor) {
+      hint += '相对原点偏移 (' + fmt(templateOffset(b, 'x')) + ', ' + fmt(templateOffset(b, 'y')) + ')';
+    }
+    if (curTime > b.time) {
+      const v = boneView(b);
+      hint += ' · t=' + Math.round(curTime) + ' 时位于 (' + fmt(v.x) + ',' + fmt(v.y) + ')';
+    }
+    if (settings.showOut && boneOutOfArena(boneView(b))) hint += ' · 已越出 Arena';
+    $('props-hint').textContent = hint;
+  }
+
+  function configureNumberInput(input, field) {
+    input.step = field.type === 'integer' ? '1' : 'any';
+    input.min = field.minimum ?? '';
+    input.max = field.maximum ?? '';
+    installNumberControl(input);
+  }
+
+  function isNumberControl(input) {
+    return input instanceof HTMLInputElement && (input.type === 'number' || input.classList.contains('number-control'));
+  }
+
+  const numericLiteral = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+
+  function evaluateNumber(text) {
+    text = text.trim().replace(/[×÷−（）]/g, (char) => ({ '×': '*', '÷': '/', '−': '-', '（': '(', '）': ')' })[char]);
+    if (!text || text.length > 240) return NaN;
+    try {
+      const ast = parseFormulaSrc(text);
+      validateFormulaAst(ast);
+      return evalFormulaAst(ast, { strictDivision: true, var(name) {
+        if (name === 'pi') return Math.PI;
+        if (name === 'e') return Math.E;
+        throw new Error('未知数值变量 ' + name);
+      } });
+    } catch { return NaN; }
+  }
+
+  function numberControlValue(input, value) {
+    const min = input.min === '' ? -Infinity : Number(input.min);
+    const max = input.max === '' ? Infinity : Number(input.max);
+    return clamp(input.step === '1' ? Math.round(value) : Number(value.toFixed(9)), min, max);
+  }
+
+  function displayNumber(text, digits) {
+    if (!numericLiteral.test(text.trim()) || !Number.isFinite(Number(text))) return text;
+    return String(Number(Number(text).toFixed(digits)));
+  }
+
+  const nativeInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+
+  function installNumberControl(input) {
+    if (input.classList.contains('number-control')) return;
+    input.type = 'text';
+    input.classList.add('number-control');
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    if (!input.title) input.title = '输入数值或算式 · 上下拖动 · Shift 慢速 · Ctrl 每次 10';
+    let value = input.value, display = value;
+    Object.defineProperty(input, 'value', {
+      get() {
+        const current = nativeInputValue.get.call(this);
+        return current === display ? value : current;
+      },
+      set(next) {
+        nativeInputValue.set.call(this, next);
+        value = nativeInputValue.get.call(this);
+        display = displayNumber(value, 2);
+        nativeInputValue.set.call(this, display);
+      }
+    });
+    input.value = value;
+    Object.defineProperty(input, 'valueAsNumber', {
+      get() { return numericLiteral.test(this.value.trim()) ? Number(this.value) : NaN; },
+      set(value) { this.value = Number.isFinite(value) ? String(value) : ''; }
+    });
+    const nativeValidity = input.checkValidity;
+    input.checkValidity = function () {
+      const value = this.valueAsNumber;
+      return nativeValidity.call(this) && (this.value === '' || Number.isFinite(value) && numberControlValue(this, value) === value);
+    };
+  }
+
+  const lastNumericValues = new WeakMap();
+  let numberDrag = null;
+  let floatingNumberSource = null;
+  const numberEditor = document.createElement('div');
+  numberEditor.id = 'number-editor';
+  numberEditor.setAttribute('popover', 'manual');
+  const floatingNumber = document.createElement('input');
+  floatingNumber.type = 'text';
+  floatingNumber.autocomplete = 'off';
+  floatingNumber.spellcheck = false;
+  floatingNumber.setAttribute('aria-label', '编辑数值');
+  numberEditor.append(floatingNumber);
+  document.body.append(numberEditor);
+
+  function closeNumberEditor(commit, refocus = false) {
+    const source = floatingNumberSource;
+    if (!source) return;
+    const text = floatingNumber.value.trim();
+    const previous = displayNumber(source.value, 4);
+    let next;
+    if (commit && source.isConnected && text !== previous) {
+      const result = text === '' ? null : evaluateNumber(text);
+      if (result !== null && !Number.isFinite(result)) {
+        numberEditor.setAttribute('aria-invalid', 'true');
+        if (refocus) { floatingNumber.focus(); return; }
+      } else {
+        next = result === null ? '' : displayNumber(String(numberControlValue(source, result)), 4);
+      }
+    }
+    floatingNumberSource = null;
+    numberEditor.hidePopover();
+    if (next !== undefined) {
+      source.value = next;
+      source.dispatchEvent(new Event('input', { bubbles: true }));
+      source.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (refocus && source.isConnected) source.focus();
+  }
+
+  floatingNumber.addEventListener('keydown', event => {
+    if (!['Enter', 'Escape', 'Tab'].includes(event.key)) return;
+    event.stopPropagation();
+    if (event.key !== 'Tab') event.preventDefault();
+    closeNumberEditor(event.key !== 'Escape', event.key !== 'Tab');
+  });
+  floatingNumber.addEventListener('input', () => numberEditor.removeAttribute('aria-invalid'));
+  floatingNumber.addEventListener('blur', () => closeNumberEditor(true));
+  document.addEventListener('pointerdown', event => {
+    if (floatingNumberSource && !numberEditor.contains(event.target)) closeNumberEditor(true);
+  }, true);
+
+  function commitNumberExpression(input, restoreInvalid) {
+    const text = input.value.trim();
+    if (text === '' || numericLiteral.test(text)) return true;
+    const result = evaluateNumber(text);
+    if (!Number.isFinite(result)) {
+      if (restoreInvalid) {
+        input.value = lastNumericValues.get(input) ?? '';
+        input.removeAttribute('aria-invalid');
+      } else input.setAttribute('aria-invalid', 'true');
+      return false;
+    }
+    input.value = String(numberControlValue(input, result));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+
+  document.addEventListener('focusin', (e) => {
+    if (isNumberControl(e.target)) lastNumericValues.set(e.target, e.target.value);
+  }, true);
+  document.addEventListener('input', (e) => {
+    const input = e.target;
+    if (!isNumberControl(input)) return;
+    input.removeAttribute('aria-invalid');
+    const value = input.value.trim();
+    if (value && !numericLiteral.test(value)) {
+      e.stopImmediatePropagation();
+      return;
+    }
+    lastNumericValues.set(input, input.value);
+  }, true);
+  function commitNumberEvent(e) {
+    if (!isNumberControl(e.target)) return;
+    if (!commitNumberExpression(e.target, e.type === 'blur') && e.type !== 'blur') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }
+  document.addEventListener('change', commitNumberEvent, true);
+  document.addEventListener('blur', e => {
+    commitNumberEvent(e);
+    if (isNumberControl(e.target)) e.target.value = e.target.value;
+  }, true);
+  document.addEventListener('dblclick', (e) => {
+    const input = e.target;
+    if (!isNumberControl(input) || input.disabled || input.readOnly) return;
+    floatingNumberSource = input;
+    floatingNumber.value = displayNumber(input.value, 4);
+    numberEditor.removeAttribute('aria-invalid');
+    const rect = input.getBoundingClientRect();
+    const host = input.closest('dialog[open]') ?? document.body;
+    if (numberEditor.parentElement !== host) host.append(numberEditor);
+    numberEditor.showPopover();
+    numberEditor.style.left = clamp(rect.left, 8, innerWidth - numberEditor.offsetWidth - 8) + 'px';
+    numberEditor.style.top = (rect.bottom + numberEditor.offsetHeight + 12 <= innerHeight
+      ? rect.bottom + 4 : Math.max(8, rect.top - numberEditor.offsetHeight - 4)) + 'px';
+    floatingNumber.focus();
+    floatingNumber.select();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') commitNumberEvent(e);
+  }, true);
+
+  document.addEventListener('pointerdown', (e) => {
+    const input = e.target;
+    if (e.button !== 0 || !isNumberControl(input) || input.disabled || input.readOnly) return;
+    numberDrag = { input, id: e.pointerId, start: e.clientY, y: e.clientY, remainder: 0, mode: '', active: false };
+  });
+  document.addEventListener('pointermove', (e) => {
+    const move = numberDrag;
+    if (!move || move.id !== e.pointerId || !e.buttons) return;
+    const input = move.input;
+    if (!move.active) {
+      if (Math.abs(e.clientY - move.start) < 3) return;
+      move.active = true;
+      input.focus();
+      commitNumberExpression(input, true);
+      move.value = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : 0;
+      document.body.classList.add('number-dragging');
+      input.setPointerCapture(e.pointerId);
+    }
+    e.preventDefault();
+    const mode = e.ctrlKey || e.metaKey ? 'ten' : e.shiftKey ? 'slow' : 'normal';
+    if (move.mode !== mode) { move.mode = mode; move.remainder = 0; }
+    const pixels = mode === 'slow' && input.step === '1' ? 60 : 6;
+    const step = mode === 'ten' ? 10 : mode === 'slow' && input.step !== '1' ? 0.1 : 1;
+    move.remainder += (move.y - e.clientY) / pixels;
+    move.y = e.clientY;
+    const ticks = Math.trunc(move.remainder);
+    if (!ticks) return;
+    move.remainder -= ticks;
+    move.value = numberControlValue(input, move.value + ticks * step);
+    input.value = String(move.value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  function endNumberDrag(e) {
+    if (!numberDrag || numberDrag.id !== e.pointerId) return;
+    const move = numberDrag;
+    numberDrag = null;
+    document.body.classList.remove('number-dragging');
+    if (move.active) move.input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  document.addEventListener('pointerup', endNumberDrag);
+  document.addEventListener('pointercancel', endNumberDrag);
+
+  function installNumberControls(root) {
+    if (root instanceof HTMLInputElement && root.type === 'number') installNumberControl(root);
+    root.querySelectorAll?.('input[type="number"]').forEach(installNumberControl);
+  }
+  installNumberControls(document);
+  new MutationObserver((records) => {
+    for (const record of records) for (const node of record.addedNodes) installNumberControls(node);
+  }).observe(document.body, { childList: true, subtree: true });
+
+  $('media-gml-name').addEventListener('focus', pushUndo);
+  $('media-gml-name').addEventListener('change', function () {
+    const b = primaryBone();
+    if (!b || !isMediaObject(b)) return;
+    b.gmlAsset = this.value.trim();
+    save();
+  });
+
+  $('pair-gap-locked').addEventListener('change', function () {
+    const locked = this.checked;
+    pushUndo();
+    for (const b of state.bones) {
+      if (!selected.has(b.id) || !boneMode(b).pair || (b.gapLocked !== false) === locked) continue;
+      if (locked) {
+        const [near, far] = pairParts(b);
+        const dt = viewDt(b);
+        const [firstLength, secondLength] = PAIR_LENGTH_KEYS.map(function (key) {
+          return Math.max(0, tweenValue(b, key, dt));
+        });
+        // 生成函数使用两侧各自扣减的间隙；同时保存偏移以保留不对称开口。
+        b.gap = (far.anchor - near.anchor - firstLength - secondLength) / 2;
+        b.gapCenterOffset = near.anchor + firstLength + b.gap;
+        b.savedLengthTweens = (b.tws || []).filter(function (t) { return PAIR_LENGTH_KEYS.includes(t.prop); });
+        b.tws = (b.tws || []).filter(function (t) { return !PAIR_LENGTH_KEYS.includes(t.prop); });
+        if (b.savedGapTweens?.length) {
+          const shift = tweenValue({ tws: b.savedGapTweens }, 'gapPosition', dt);
+          b.tws.push(...b.savedGapTweens.map(function (t) {
+            return shift ? Object.assign({}, t, { from: (t.from ?? 0) - shift, to: t.to - shift }) : t;
+          }));
+          delete b.savedGapTweens;
+        }
+      } else {
+        b.savedGapTweens = (b.tws || []).filter(function (t) { return t.prop === 'gapPosition'; });
+        b.tws = (b.tws || []).filter(function (t) { return t.prop !== 'gapPosition'; });
+        b.tws = (b.tws || []).concat(b.savedLengthTweens || []);
+        delete b.savedLengthTweens;
+      }
+      b.gapLocked = locked;
+    }
+    twSel = null;
+    renderAll();
+    save();
+  });
+
+  const GB_TARGET_LABELS = { x: '目标 X', y: '目标 Y', angle: '目标角度' };
+  const GB_OFFSET_LABELS = { targetX: '入场 X 偏移', targetY: '入场 Y 偏移', targetAngle: '入场角度偏移' };
+
+  $('bone-extra').addEventListener('focusin', pushUndo);
+  $('bone-extra').addEventListener('input', function (e) {
+    const input = e.target;
+    const b = primaryBone();
+    const key = input.dataset.key;
+    const number = timedObjectFields.has(key) ? readTimeValue(input.value, b.time) :
+      input.tagName === 'SELECT' ? Number(input.value) : input.valueAsNumber;
+    if (!Number.isFinite(number)) return;
+    const value = timedObjectFields.has(key)
+      ? clamp(number, boneMode(b).definition.parameters[key]?.minimum ?? 0, Infinity)
+      : input.tagName === 'SELECT' ? number : clamp(input.step === '1' ? Math.round(number) : number,
+      input.min === '' ? -Infinity : Number(input.min), input.max === '' ? Infinity : Number(input.max));
+    for (const other of [...state.bones, state.camera]) {
+      if (selected.has(other.id) && other.kind === b.kind &&
+          (other.gapLocked === false) === (b.gapLocked === false)) {
+        if (other.kind === 'blaster' && GB_OFFSET_LABELS[key]) {
+          if (key === 'targetAngle') other.angle = twBase(other, key) + value;
+          else {
+            const axis = key === 'targetX' ? 'x' : 'y';
+            other[axis] += twBase(other, key) + value;
+            other[key] = -value;
+          }
+        } else other[key] = value;
+      }
+    }
+    renderAll();
+    save();
+  });
+
+  /* ---------------- 缓动队列（骨头 / 框，共享一套 UI） ---------------- */
+  const TWQ_PROPS_BONE = [['x', 'x'], ['y', 'y'], ['angle', '角度'], ['length', '长度'],
+    ['hspeed', '水平速度'], ['vspeed', '垂直速度'], ['rotate', '自旋']];
+  const TWQ_PROPS_ARENA = [['x', 'x'], ['y', 'y'], ['angle', '角度'], ['up', '上(top)'], ['down', '下'], ['left', '左'], ['right', '右']];
+  const TWQ_TYPES = ['LINEAR', 'SINE', 'QUAD', 'CUBIC', 'QUART', 'QUINT', 'EXPO', 'CIRC', 'BACK', 'ELASTIC', 'BOUNCE', 'CUSTOM'];
+  const TWQ_EASES = ['IN', 'OUT', 'IN_OUT'];
+  function boneTweenProps(b) {
+    if (isEmitter(b)) return TWQ_PROPS_BONE.filter(([key]) => key !== 'length')
+      .map(([key, label]) => [key, key === 'rotate' ? '角速度' : label]);
+    const { gml, parameters, tweenable } = boneMode(b).definition;
+    return tweenable.filter(function (key) {
+      const condition = gml.tweenConditions?.[key];
+      return !condition || condition.gapLocked === (b.gapLocked !== false);
+    }).map((key) => [key, parameters[key].label]);
+  }
+
+  function boneTweenSummary(b) {
+    const labels = new Map(boneTweenProps(b));
+    return b.tws.map(function (t) {
+      return (labels.get(t.prop) || t.prop) + '→' + fmt(t.to) + ' ' + timeText(t.dur, b.time + t.delay);
+    }).join('，');
+  }
+
+  /* 当前队列编辑对象：框优先，否则选中的骨头 */
+  function twqHost() { return arenaSelected ? state.arena : primaryBone(); }
+  function twqProps() {
+    if (arenaSelected) return TWQ_PROPS_ARENA;
+    const targets = twqTargets();
+    if (!targets.length) return [];
+    return boneTweenProps(targets[0]).filter(function ([key]) {
+      return targets.every(function (b) {
+        return boneTweenProps(b).some(function ([prop]) { return prop === key; });
+      });
+    });
+  }
+  function twqTargets() {
+    if (arenaSelected) return [state.arena];
+    return [...state.bones, state.camera].filter(bb => selected.has(bb.id));
+  }
+
+  function twqDefault(obj, prop) {
+    const p = prop || 'x';
+    const t = { prop: p, dur: 60, delay: 0, type: 'CIRC', ease: 'OUT' };
+    const increments = { x: 120, y: obj === state.arena ? 120 : 0, length: 0, angle: 0, alpha: -1,
+      hspeed: 2, vspeed: 2, rotate: 90, scale: 0.25, scaleX: 10, scaleY: 10, scaleZ: 10, gapPosition: 20 };
+    t.to = twBase(obj, p) + (increments[p] ?? 40);
+    return t;
+  }
+
+  const openTweenCards = new WeakMap();
+
+  function renderTweenQueue() {
+    renderModQueue();
+    const listEl = $('twq-list');
+    const host = twqHost();
+    const badge = $('twq-target');
+    const isPresetObject = host?.kind === 'presetInstance';
+    const editMods = $('preset-edit-mods');
+    const isEmitterObject = Boolean(host && isEmitter(host));
+    const isCamera = host === state.camera;
+    editMods.hidden = !isPresetObject && !isEmitterObject && !isCamera;
+    editMods.textContent = isCamera ? '编辑摄像机调制' : isEmitterObject ? '编辑发射器调制' : '编辑预设对象调制';
+    $('twq-heading').hidden = isPresetObject;
+    listEl.hidden = isPresetObject;
+    $('btn-twq-add').disabled = !host || !twqProps().length;
+    if (!host) {
+      listEl.innerHTML = '';
+      badge.textContent = '';
+      $('twq-hint').textContent = '选中骨头，或点 Arena 的「编辑框缓动」后在这里加缓动；灵魂点左上角「灵魂」按钮';
+      return;
+    }
+    const rows = (host.tws || []);
+    badge.textContent = arenaSelected
+      ? 'Arena'
+      : (selected.size > 1 ? ('已选 ' + selected.size + ' 根') : ('#' + host.id));
+    $('twq-hint').textContent = isPresetObject ? '调制作用于场景中的这个预设对象。' : arenaSelected
+      ? '拖块体或两端改时间。起点留空时使用战斗框当前值。'
+      : isSoul(host) ? '灵魂位置缓动：x / y 覆盖灵魂坐标，拖子轨改时间'
+      : '初始值留空 = 取生成值；位置缓动期间覆盖速度，结束后恢复速度移动';
+
+    const props = arenaSelected ? TWQ_PROPS_ARENA : boneTweenProps(host);
+    const qKey = twHostKey(host);
+    const opened = openTweenCards.get(host) || new Set(rows.slice(0, 1));
+    openTweenCards.set(host, opened);
+    listEl.innerHTML = rows.map((t, i) => {
+      const picked = tweenIsSelected(qKey, i);
+      const { s, e } = twTimes(t, host);
+      const label = props.find(([prop]) => prop === t.prop)?.[1] || t.prop;
+      return '<details class="twq-fold' + (picked ? ' is-picked' : '') + '" data-card="' + i + '"' +
+        (opened.has(t) ? ' open' : '') + '><summary>' + label + ' · ' + timeText(s) + '–' + timeText(e) +
+        '<button class="mini twq-del twq-collapsed-delete" type="button" aria-label="删除这条缓动">×</button></summary>' +
+        tweenRow(host, props, t, i, picked) + '</details>';
+    }).join('');
+  }
+
+  function tweenFields(host, props, t, popup = false) {
+    const opts = function (list, cur) {
+      return list.map(function (v) {
+        const val = Array.isArray(v) ? v[0] : v;
+        const lab = Array.isArray(v) ? v[1] : v;
+        return '<option value="' + val + '"' + (val === cur ? ' selected' : '') + '>' + lab + '</option>';
+      }).join('');
+    };
+    const id = name => popup ? ' id="tw-pop-' + name + '"' : '';
+    return '<label>属性<select class="twq-prop"' + id('prop') + '>' + opts(props, t.prop) + '</select></label>' +
+      '<label>起点<input class="twq-from"' + id('from') + ' type="number" step="any" title="留空取生成值" placeholder="' +
+      fmt(twBase(host, t.prop)) + '" value="' + (typeof t.from === 'number' ? t.from : '') + '"></label>' +
+      '<label>终点<input class="twq-to"' + id('to') + ' type="number" step="any" value="' + Number(t.to) + '"></label>' +
+      '<label>时长（' + timeUnitLabel() + '）<input class="twq-dur"' + id('dur') +
+      ' type="number" min="0" step="any" value="' + timeInputValue(t.dur, twHostStart(host) + t.delay) + '"></label>' +
+      '<label><span' + id('delay-label') + '>' + (host === state.arena || host === state.camera ? '开始时间' : '延迟') + '</span>' +
+      '<input class="twq-delay"' + id('delay') + ' type="number" min="0" step="any" value="' +
+      timeInputValue(t.delay, twHostStart(host)) + '"></label>' +
+      '<label class="tween-curve">曲线<select class="twq-type"' + id('type') + '>' +
+      opts(customAllowed(host, t.prop) ? TWQ_TYPES : TWQ_TYPES.filter(type => type !== 'CUSTOM'), t.type) + '</select></label>' +
+      '<label class="tween-ease">方向<select class="twq-ease"' + id('ease') + (t.type === 'CUSTOM' ? ' disabled' : '') + '>' +
+      opts(TWQ_EASES, t.ease) + '</select></label>';
+  }
+
+  function tweenRow(host, props, t, i, isSel = false) {
+    return '<div class="twq-row' + (isSel ? ' sel' : '') + '" data-i="' + i + '">' +
+      tweenFields(host, props, t) +
+      '<button class="mini twq-del" type="button" title="删除这条">×</button>' +
+      (t.type === 'CUSTOM' ? '<button class="mini twq-bez" type="button">编辑贝塞尔</button>' : '') +
+      '</div>';
+  }
+
+  function twqForEach(i, fn) {
+    twqTargets().forEach(function (bb) {
+      if (!Array.isArray(bb.tws)) bb.tws = [];
+      while (bb.tws.length <= i) {
+        const tween = twqDefault(bb, 'x');
+        tween.delay = fitTween(bb, tween, 0);
+        bb.tws.push(tween);
+      }
+      fn(bb.tws[i], bb);
+    });
+  }
+
+  $('twq-list').addEventListener('change', function (e) {
+    const row = e.target.closest('.twq-row');
+    if (!row) return;
+    const i = Number(row.dataset.i);
+    const el = e.target;
+    pushUndo();
+    twqForEach(i, function (t, bb) {
+      updateTweenFromInput(t, bb, el);
+      normalizeCustom(bb, t);
+      t.delay = fitTween(bb, t, twSpan(t).s);
+    });
+    renderAll();
+    save();
+  });
+
+  function updateTweenFromInput(t, host, input) {
+    const value = input.value;
+    const number = parseFloat(value);
+    if (input.classList.contains('twq-prop')) {
+      const props = host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host);
+      if (!props.some(([key]) => key === value)) return;
+      t.prop = value;
+      t.to = twqDefault(host, value).to;
+      delete t.from;
+      delete t.tx;
+      delete t.ty;
+    } else if (input.classList.contains('twq-from')) {
+      if (isFinite(number)) t.from = number;
+      else delete t.from;
+    } else if (input.classList.contains('twq-type')) t.type = value;
+    else if (input.classList.contains('twq-ease')) t.ease = value;
+    else if (isFinite(number)) {
+      if (input.classList.contains('twq-to')) t.to = number;
+      else if (input.classList.contains('twq-dur')) t.dur = Math.max(1, readTimeValue(number, twHostStart(host) + t.delay));
+      else if (input.classList.contains('twq-delay')) t.delay = Math.max(0, readTimeValue(number, twHostStart(host)));
+    }
+  }
+
+  function modQueueLabel(host, mod) {
+    return MOD_LABELS[mod.kind] + ' · ' + mod.prop + ' · ' + timeText(mod.delay, twHostStart(host)) + ' / ' +
+      (mod.dur ? timeText(mod.dur, twHostStart(host) + mod.delay) : '至结束');
+  }
+
+  function renderModQueue() {
+    const host = twqHost();
+    const section = $('modq-box');
+    section.hidden = !modHostProps(host).length;
+    $('modq-hint').textContent = section.hidden ? '选中支持调制的对象后在这里编辑。' : '';
+    $('modq-target').textContent = !host ? '' : host === state.arena ? 'Arena' : '#' + host.id;
+    const list = $('modq-list');
+    if (formulaDock.parentElement !== $('inspect-mods')) $('inspect-mods').append(formulaDock);
+    list.replaceChildren();
+    formulaDock.querySelector('[data-mod-remove]')?.remove();
+    for (const [index, mod] of (section.hidden ? [] : host.mods || []).entries()) {
+      const card = document.createElement('details');
+      const picked = modSel?.key === twHostKey(host) && modSel.id === mod.id;
+      card.dataset.modId = mod.id;
+      card.className = 'modq-row twq-fold' + (picked ? ' is-picked' : '');
+      card.open = modEditor?.mod === mod;
+      const summary = document.createElement('summary');
+      summary.append(document.createTextNode(modQueueLabel(host, mod)));
+      summary.onclick = event => {
+        event.preventDefault();
+        if (card.open) {
+          closeFormulaInspector();
+          renderModQueue();
+        } else openModPop({ host, index });
+      };
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'mini twq-collapsed-delete';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', '删除这条调制');
+      remove.onclick = event => {
+        event.stopPropagation();
+        if (modEditor?.mod === mod) closeFormulaInspector();
+        deleteMod(host, mod.id);
+      };
+      summary.append(remove);
+      card.append(summary);
+      if (card.open) {
+        card.append(formulaDock);
+        const expandedRemove = remove.cloneNode(true);
+        expandedRemove.className = 'mini';
+        expandedRemove.onclick = remove.onclick;
+        formulaDock.querySelector('.mod-actions').append(expandedRemove);
+        expandedRemove.dataset.modRemove = '';
+      }
+      list.append(card);
+    }
+  }
+
+  let modSel = null;
+
+  function deleteMod(host, id) {
+    const index = (host?.mods || []).findIndex(mod => mod.id === id);
+    if (index < 0) return false;
+    pushUndo();
+    host.mods.splice(index, 1);
+    modSel = null;
+    renderAll();
+    save();
+    return true;
+  }
+
+  const modForm = $('mod-form');
+  const formulaDock = $('formula-inspector');
+  const formulaInput = modForm.elements.expr;
+  const formulaHighlight = $('formula-highlight');
+  const numberChips = $('formula-numbers');
+  const formulaDrafts = new WeakMap();
+  let modEditor = null;
+  let formulaEditor = null;
+  let formulaDrag = null;
+
+  function formulaPieces(text) {
+    const pieces = [];
+    const pattern = /(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|[A-Za-z_][A-Za-z0-9_.]*|[^]/gi;
+    for (const match of text.matchAll(pattern)) {
+      const value = match[0];
+      const start = match.index;
+      if (/^[\d.]$/.test(value[0]) && Number.isFinite(Number(value))) {
+        const previous = pieces.at(-1);
+        const prefix = previous?.text === '-' || previous?.text === '+' ? text.slice(0, previous.start).trimEnd().at(-1) : null;
+        if (prefix === undefined || (prefix && '+-*/%^,( '.includes(prefix))) {
+          pieces.pop();
+          pieces.push({ text: previous.text + value, literal: value, start: previous.start, kind: 'number' });
+        } else pieces.push({ text: value, literal: value, start, kind: 'number' });
+      } else {
+        const kind = /^[A-Za-z_]/.test(value) ? (/^\s*\(/.test(text.slice(start + value.length)) ? 'function' : 'variable') : null;
+        pieces.push({ text: value, start, kind });
+      }
+    }
+    return pieces;
+  }
+
+  function syncFormulaScroll() {
+    formulaHighlight.scrollLeft = formulaInput.scrollLeft;
+  }
+
+  function paintFormula(active = null, rebuild = true) {
+    const pieces = formulaPieces(formulaInput.value);
+    let number = 0;
+    formulaHighlight.replaceChildren(...pieces.map(piece => {
+      const index = piece.kind === 'number' ? number++ : -1;
+      if (!piece.kind) return document.createTextNode(piece.text);
+      const span = document.createElement('span');
+      span.className = 'formula-' + piece.kind;
+      if (index === active) span.classList.add('formula-active');
+      span.textContent = piece.text;
+      return span;
+    }));
+    syncFormulaScroll();
+    if (!rebuild) return;
+    numberChips.replaceChildren(...pieces.filter(piece => piece.kind === 'number').map((piece, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = piece.text;
+      button.title = '拖动数字 ' + (index + 1) + ' · Shift 微调 · Ctrl 加速';
+      button.onpointerenter = () => { if (!formulaDrag) paintFormula(index, false); };
+      button.onpointerleave = () => { if (!formulaDrag) paintFormula(null, false); };
+      button.onpointerdown = event => startFormulaDrag(event, button, piece, index);
+      return button;
+    }));
+  }
+
+  function refreshFormulaPreview() {
+    emissionCache = null;
+    draw();
+    drawTimeline();
+  }
+
+  function updateFormulaPreview() {
+    const edit = formulaEditor;
+    if (!edit) return false;
+    const text = formulaInput.value;
+    const { err } = parseFormula(text);
+    $('mod-pop-err').textContent = err || '';
+    if (err) formulaDrafts.set(edit.mod, text);
+    else {
+      formulaDrafts.delete(edit.mod);
+      if (edit.mod.expr !== text) {
+        edit.before ??= snapshot();
+        edit.mod.expr = text;
+        refreshFormulaPreview();
+      }
+    }
+    return !err;
+  }
+
+  function commitFormulaPreview() {
+    const edit = formulaEditor;
+    if (!edit?.before) return;
+    if (edit.mod.expr !== edit.committed) {
+      undoStack.push(edit.before);
+      if (undoStack.length > 120) undoStack.shift();
+      edit.committed = edit.mod.expr;
+      save();
+    }
+    edit.before = null;
+  }
+
+  function closeFormulaInspector() {
+    if (!modEditor) return;
+    commitFormulaPreview();
+    modEditor = formulaEditor = null;
+    formulaDock.hidden = true;
+    $('inspect-mods').append(formulaDock);
+  }
+
+  function startFormulaDrag(event, button, piece, index) {
+    if (event.button !== 0 || !formulaEditor || formulaDrag) return;
+    if (!updateFormulaPreview()) return;
+    event.preventDefault();
+    formulaInput.blur();
+    commitFormulaPreview();
+    const origin = formulaInput.value;
+    const [coefficient, exponent = '0'] = piece.literal.toLowerCase().split('e');
+    const decimals = Math.min(100, Math.max(0, (coefficient.split('.')[1]?.length || 0) - Number(exponent)));
+    const step = 10 ** Math.max(-100, Math.min(100, Number(exponent) - (coefficient.split('.')[1]?.length || 0)));
+    const value = Number(piece.text);
+    const pointer = event.pointerId;
+    let units = 0;
+    let remainder = 0;
+    let previousY = event.clientY;
+    formulaDrag = button;
+    button.dataset.active = '';
+    button.setPointerCapture(pointer);
+    paintFormula(index, false);
+    button.onpointermove = move => {
+      if (move.pointerId !== pointer) return;
+      const multiplier = move.ctrlKey || move.metaKey ? 10 : move.shiftKey ? 0.1 : 1;
+      remainder += previousY - move.clientY;
+      previousY = move.clientY;
+      const steps = Math.trunc(remainder / 4);
+      remainder -= steps * 4;
+      units += steps * multiplier;
+      const delta = Math.round(units * 10) / 10;
+      const next = value + delta * step;
+      if (!Number.isFinite(next)) return;
+      const text = delta ? String(Number(next.toFixed(Math.min(100, decimals + 1)))) : piece.text;
+      const literal = text[0] === '-' && piece.text[0] !== '-' ? '(' + text + ')' : text;
+      formulaInput.value = origin.slice(0, piece.start) + literal + origin.slice(piece.start + piece.text.length);
+      button.textContent = text;
+      updateFormulaPreview();
+      paintFormula(index, false);
+    };
+    const end = () => {
+      formulaDrag = null;
+      button.onpointermove = button.onlostpointercapture = null;
+      commitFormulaPreview();
+      paintFormula();
+    };
+    button.onlostpointercapture = end;
+  }
+
+  formulaInput.addEventListener('scroll', syncFormulaScroll);
+  formulaInput.addEventListener('input', () => {
+    if (!formulaEditor) return;
+    paintFormula();
+    updateFormulaPreview();
+  });
+  formulaInput.addEventListener('blur', commitFormulaPreview);
+  document.addEventListener('pointerdown', event => {
+    if (formulaEditor && !formulaDock.contains(event.target)) commitFormulaPreview();
+  }, true);
+  formulaInput.addEventListener('keydown', event => {
+    if (!formulaEditor || event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (updateFormulaPreview()) formulaInput.blur();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      commitFormulaPreview();
+      formulaDrafts.delete(formulaEditor.mod);
+      formulaInput.value = formulaEditor.mod.expr;
+      $('mod-pop-err').textContent = '';
+      paintFormula();
+      formulaInput.blur();
+    }
+  });
+
+  function openModPop({ host, index }) {
+    const mod = host.mods[index];
+    if (!mod) return;
+    closeFormulaInspector();
+    arenaSelected = host === state.arena;
+    selected = new Set(arenaSelected ? [] : [host.id]);
+    openInspector('mods');
+    twSel = null;
+    modSel = { key: twHostKey(host), id: mod.id };
+    renderList();
+    syncInputs();
+    $('tw-pop').style.display = 'none';
+    $('mod-pop-title').textContent = MOD_LABELS[mod.kind] + '调制';
+    const prop = modForm.elements.prop;
+    const labels = new Map(host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host));
+    prop.replaceChildren(...modHostProps(host).map(name => new Option(labels.get(name) || name, name)));
+    for (const field of modForm.querySelectorAll('[name]')) {
+      const key = field.name;
+      if (['delay', 'dur', 'fadein', 'fadeout', 'interval', 'smooth'].includes(key)) {
+        configureTimeInput(field, mod[key], twHostStart(host) + (key === 'delay' ? 0 : mod.delay));
+      } else field.value = mod[key] ?? '';
+    }
+    for (const group of modForm.querySelectorAll('[data-mod-kind]')) group.hidden = group.dataset.modKind !== mod.kind;
+    $('mod-pop-err').textContent = '';
+    modEditor = { host, mod, committed: mod.expr, before: null };
+    formulaDock.append(modForm);
+    modForm.hidden = false;
+    formulaDock.hidden = false;
+    $('modq-box').open = true;
+    if (mod.kind === 'formula') {
+      formulaEditor = modEditor;
+      formulaInput.value = formulaDrafts.get(mod) ?? mod.expr;
+      $('mod-pop-err').textContent = parseFormula(formulaInput.value).err || '';
+      formulaInput.parentElement.classList.add('is-highlighted');
+      paintFormula();
+    }
+    renderModQueue();
+    formulaDock.parentElement.scrollIntoView({ block: 'nearest' });
+    drawTimeline();
+  }
+
+  function applyModFields(requireValidFormula) {
+    const host = modEditor?.host;
+    const index = (host?.mods || []).indexOf(modEditor?.mod);
+    if (index < 0) { closeFormulaInspector(); return; }
+    const original = host.mods[index];
+    const raw = { ...original, ...Object.fromEntries(new FormData(modForm)) };
+    for (const key of ['delay', 'dur', 'fadein', 'fadeout', 'interval', 'smooth']) {
+      raw[key] = readTimeValue(raw[key], twHostStart(host) + (key === 'delay' ? 0 : original.delay), original[key]);
+    }
+    if (raw.kind === 'formula' && !requireValidFormula) raw.expr = original.expr;
+    if (raw.kind === 'formula' && requireValidFormula) {
+      const { err } = parseFormula(raw.expr);
+      $('mod-pop-err').textContent = err || '';
+      if (err) return;
+    }
+    commitFormulaPreview();
+    const next = normalizedMods({ mods: [raw] }, modHostProps(host))[0];
+    if (JSON.stringify(next) !== JSON.stringify(original)) {
+      pushUndo();
+      Object.assign(original, next);
+      const label = formulaDock.parentElement.querySelector('summary')?.firstChild;
+      if (label) label.textContent = modQueueLabel(host, original);
+      refreshFormulaPreview();
+      save();
+    }
+  }
+  modForm.addEventListener('submit', event => {
+    event.preventDefault();
+    applyModFields(true);
+  });
+  modForm.addEventListener('change', event => {
+    if (event.target !== formulaInput) applyModFields(false);
+  });
+  $('mod-pop-close').onclick = () => { closeFormulaInspector(); renderModQueue(); };
+
+  for (const button of document.querySelectorAll('[data-mod-add]')) {
+    button.onclick = () => {
+      const host = twqHost();
+      const [prop] = modHostProps(host);
+      if (!prop) return;
+      const id = (host.mods || []).reduce((max, mod) => Math.max(max, mod.id), 0) + 1;
+      pushUndo();
+      host.mods = normalizedMods({ mods: [...(host.mods || []), { id, prop, kind: button.dataset.modAdd }] }, modHostProps(host));
+      twOpenState[twHostKey(host)] = true;
+      renderAll();
+      save();
+      openModPop({ host, index: host.mods.length - 1 });
+    };
+  }
+
+  $('twq-list').addEventListener('click', function (e) {
+    const deleting = e.target.closest('.twq-del');
+    const summary = e.target.closest('.twq-fold > summary');
+    if (summary && !deleting) {
+      e.preventDefault();
+      const card = summary.parentElement;
+      const host = twqHost();
+      const tween = host?.tws[Number(card.dataset.card)];
+      const opened = host && openTweenCards.get(host);
+      if (!tween || !opened) return;
+      card.open = !card.open;
+      if (card.open) opened.add(tween);
+      else opened.delete(tween);
+      return;
+    }
+    const row = e.target.closest('.twq-row');
+    const card = e.target.closest('.twq-fold');
+    if (!row && !deleting) return;
+    const i = Number(row?.dataset.i ?? card?.dataset.card);
+    if (!Number.isInteger(i)) return;
+    if (e.target.classList.contains('twq-bez')) {
+      const host = twqHost();
+      if (host) openTwPop({ host, key: twHostKey(host), index: i, tw: host.tws[i] });
+      return;
+    }
+    if (deleting) {
+      e.preventDefault();
+      pushUndo();
+      twqTargets().forEach(function (bb) {
+        if (Array.isArray(bb.tws)) bb.tws.splice(i, 1);
+      });
+      twSel = null;
+      renderAll();
+      save();
+      return;
+    }
+    /* 点行（非输入控件）→ 在时间轴上选中这条缓动 */
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'BUTTON') return;
+    const host = twqHost();
+    if (!host) return;
+    twSel = { key: twHostKey(host), index: i };
+    twOpenState[twHostKey(host)] = true;
+    renderTweenQueue();
+    drawTimeline();
+  });
+
+  $('preset-edit-mods').addEventListener('click', () => {
+    if (!modHostProps(twqHost()).length) return;
+    openInspector('mods');
+    renderTweenQueue();
+  });
+
+  $('btn-twq-add').addEventListener('click', function () {
+    const prop = twqProps()[0]?.[0];
+    const host = twqHost();
+    if (!host || !prop) return;
+    pushUndo();
+    twqTargets().forEach(function (bb) {
+      if (!Array.isArray(bb.tws)) bb.tws = [];
+      const tween = twqDefault(bb, prop);
+      tween.delay = fitTween(bb, tween, 0);
+      bb.tws.push(tween);
+    });
+    const index = host.tws.length - 1;
+    selectTw({ host, key: twHostKey(host), index });
+    save();
+  });
+
+  $('a-tw').addEventListener('click', function () {
+    selectArenaInspector('tweens');
+  });
+
+  function setVal(el, v) {
+    if (typeof el === 'string') el = $(el);
+    if (!el) return;
+    if (document.activeElement === el) return;
+    el.value = v;
+  }
+
+  function applyField(key, value) {
+    [...state.bones, state.camera].forEach(function (b) {
+      if (!selected.has(b.id) || (b === state.camera && key === 'time')) return;
+      if (unusedBoneFields(b).includes(key === 'auto_destroy' ? 'auto' : key)) return;
+      const field = boneMode(b).definition.parameters[key];
+      const frames = key === 'time' ? readTimeValue(value) : key === 'duration' ? readTimeValue(value, b.time) : value;
+      const number = typeof frames === 'number'
+        ? clamp(frames, field?.minimum ?? -Infinity, field?.maximum ?? Infinity) : frames;
+      switch (key) {
+        case 'x': b.x = number - (b.kind === 'blaster' ? twBase(b, 'targetX') : 0); break;
+        case 'y': b.y = number - (b.kind === 'blaster' ? twBase(b, 'targetY') : 0); break;
+        case 'length': b.length = number; break;
+        case 'angle':
+          if (b.kind === 'blaster') {
+            b.angle += number - twBase(b, 'targetAngle');
+            b.targetAngle = number;
+          } else b.angle = normAngle(number);
+          break;
+        case 'rotate': b.rotate = number; break;
+        case 'duration': b.duration = Math.round(isEmitter(b) ? Math.max(-1, number) : number); break;
+        case 'hspeed': b.hspeed = number; break;
+        case 'vspeed': b.vspeed = number; break;
+        case 'time': b.time = Math.round(number); break;
+        case 'type': if (Object.hasOwn(field?.options || {}, number)) b.type = number; break;
+        case 'out': b.out = value ? 1 : 0; break;
+        case 'auto_destroy': b.auto_destroy = !!value; break;
+      }
+    });
+    renderAll();
+    save();
+  }
+
+  ['x', 'y', 'length', 'angle', 'rotate', 'duration', 'hspeed', 'vspeed', 'time'].forEach(function (key) {
+    const el = inputs[key];
+    el.addEventListener('focus', pushUndo);
+    el.addEventListener('input', function () {
+      const v = parseFloat(el.value);
+      if (isNaN(v)) return;
+      applyField(key, v);
+    });
+  });
+  inputs.type.addEventListener('change', function () {
+    pushUndo();
+    applyField('type', parseInt(inputs.type.value, 10));
+  });
+  inputs.out.addEventListener('change', function () {
+    pushUndo();
+    applyField('out', inputs.out.checked);
+  });
+  inputs.auto.addEventListener('change', function () {
+    pushUndo();
+    applyField('auto_destroy', inputs.auto.checked);
+  });
+
+  ['a-x', 'a-y', 'a-angle', 'a-up', 'a-down', 'a-left', 'a-right'].forEach(function (id) {
+    const el = $(id);
+    el.addEventListener('focus', pushUndo);
+    el.addEventListener('input', function () {
+      const v = parseFloat(el.value);
+      if (isNaN(v)) return;
+      const k = id.slice(2);
+      state.arena[k] = ['up', 'down', 'left', 'right'].includes(k) ? Math.max(10, v) : v;
+      renderAll();
+      save();
+    });
+  });
+
+  $('a-reset').addEventListener('click', function () {
+    pushUndo();
+    state.arena = defaultWorkspaceArena(presetsView);
+    renderAll();
+    save();
+  });
+
+  /* ---------------- 列表 ---------------- */
+  const listEl = $('bone-list');
+  const collapsedObjectTracks = new WeakMap();
+
+  function trackLabel(lane) {
+    return state.trackNames?.[lane] || { arena: 'Arena', camera: '摄像机', soul: '灵魂' }[lane] || '轨道 ' + (lane + 1);
+  }
+
+  function objectLabel(b) {
+    return b.name?.trim() || (b.kind === 'presetInstance' && presetById(b.presetId)?.name) ||
+      b.assetName || (OBJECT_LABELS[b.kind] || '骨头') + ' #' + b.id;
+  }
+
+  function objectTrackGroups(include = () => true) {
+    const order = new Map(state.bones.map((bone, index) => [bone.id, index]));
+    return twLanePack(state.bones).flatMap((lane, index) => {
+      const bones = lane.items.map(({ b }) => b).filter(include)
+        .sort((a, b) => order.get(a.id) - order.get(b.id));
+      return bones.length ? [[index, bones]] : [];
+    });
+  }
+
+  function objectTrackOptions(groups) {
+    return groups.map(([lane, bones]) => {
+      const group = document.createElement('optgroup');
+      group.label = trackLabel(lane);
+      group.append(...bones.map(b => new Option(objectLabel(b), b.id)));
+      return group;
+    });
+  }
+
+  function renderGroupedObjectPicker(control) {
+    const previous = control.nextElementSibling;
+    if (previous?.classList.contains('object-picker')) previous.remove();
+    control.hidden = true;
+    const picker = document.createElement('details');
+    picker.className = 'object-picker';
+    const summary = document.createElement('summary');
+    const options = document.createElement('div');
+    options.className = 'object-picker-options';
+    function choice(option) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.value = option.value;
+      button.textContent = option.textContent;
+      button.disabled = option.value === 'mixed';
+      button.onclick = () => {
+        picker.open = false;
+        control.value = option.value;
+        syncGroupedObjectPicker(control);
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+        if (summary.isConnected) summary.focus();
+      };
+      return button;
+    }
+    for (const item of control.children) {
+      if (item instanceof HTMLOptionElement) {
+        if (item.value !== 'mixed') options.append(choice(item));
+        continue;
+      }
+      const track = document.createElement('details');
+      track.className = 'object-track';
+      const heading = document.createElement('summary');
+      heading.textContent = item.label;
+      track.append(heading, ...Array.from(item.children, choice));
+      options.append(track);
+    }
+    picker.append(summary, options);
+    control.after(picker);
+  }
+
+  function syncGroupedObjectPicker(control) {
+    const picker = control.nextElementSibling;
+    picker.querySelector('summary').textContent = control.selectedOptions[0]?.textContent || '选择对象';
+    for (const button of picker.querySelectorAll('[data-value]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.value === control.value));
+    }
+  }
+
+  document.addEventListener('pointerdown', event => {
+    for (const picker of document.querySelectorAll('.object-picker[open]')) {
+      if (!picker.contains(event.target)) picker.open = false;
+    }
+  });
+
+  function renameTrack(lane) {
+    const name = prompt('重命名轨道', trackLabel(lane));
+    if (name == null) return;
+    pushUndo();
+    const tracks = state.trackNames ??= {};
+    if (name.trim()) tracks[lane] = name.trim().slice(0, 64);
+    else delete tracks[lane];
+    renderAll();
+    save();
+  }
+
+  function renameObject(b) {
+    const name = prompt('重命名对象', objectLabel(b));
+    if (name == null) return;
+    pushUndo();
+    b.name = name.trim();
+    renderAll();
+    save();
+  }
+
+
+
+  function renderList() {
+    $('scene-arena').querySelector('span').textContent = state.trackNames?.arena || '战斗框';
+    $('scene-soul').querySelector('span').textContent = trackLabel('soul');
+    const soulVisible = !state.soulHidden;
+    const soulToggle = $('scene-soul-vis');
+    soulToggle.setAttribute('aria-pressed', String(soulVisible));
+    $('btn-del').disabled = selected.size > 0 && !state.bones.some(isSelectedForDeletion) &&
+      !emissionSchedule().soulCues.some(isSelectedForDeletion);
+    $('btn-batch').disabled = !selected.size;
+    const objects = state.bones.filter(b => !isSoul(b) && b.kind !== 'camera');
+    $('bone-count').textContent = '(' + objects.length + ')';
+    let collapsed = collapsedObjectTracks.get(state);
+    if (!collapsed) collapsedObjectTracks.set(state, collapsed = new Set());
+    const escape = value => value.replace(/[&<>]/g, character =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character]);
+    function item(b) {
+      const oob = (settings.showOut && boneOutOfArena(boneView(b))) ? '<span class="oob" title="越出 Arena">⚠</span>' : '';
+      return '<li class="row' + (selected.has(b.id) ? ' selected' : '') + (b.hidden ? ' is-hidden' : '') +
+        '" data-id="' + b.id + '" draggable="true" title="双击重命名">' +
+        '<span class="dot" style="background:' + (isEmitter(b) ? '#6caaf2' : (TYPE_COLORS[b.type] || '#fff')) + '"></span>' +
+        '<span class="main" title="' + escape(objectLabel(b)).replace(/"/g, '&quot;') + ' · ' + timeText(b.time) + '">' +
+        escape(objectLabel(b)) + ' ' + oob + '</span>' +
+        '<span class="sub">' + timeText(b.time) + '</span>' +
+        '<button class="tag vis' + (b.hidden ? ' off' : '') + '" data-act="vis" title="显示/隐藏" aria-label="显示对象" aria-pressed="' + !b.hidden + '">' + (b.hidden ? '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg>' : '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg>') + '</button>' +
+        '<button class="tag solo' + (b.solo ? ' on' : '') + '" data-act="solo" title="独奏" aria-label="独奏" aria-pressed="' + !!b.solo + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-headphones"/></svg></button>' +
+        '<button class="tag" data-act="rename" title="重命名对象" aria-label="重命名对象"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button>' +
+        '<button class="del" title="删除" aria-label="删除"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"/></svg></button>' +
+        '</li>';
+    }
+    listEl.innerHTML = objectTrackGroups().map(([lane, bones]) =>
+      '<li><details class="object-track" data-lane="' + lane + '"' + (collapsed.has(lane) ? '' : ' open') +
+      '><summary>' + escape(trackLabel(lane)) + ' <button type="button" data-rename-track title="重命名轨道" ' +
+      'aria-label="重命名轨道"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button></summary><ul>' + bones.map(item).join('') + '</ul></details></li>').join('');
+  }
+
+  listEl.addEventListener('dblclick', function (e) {
+    const row = e.target.closest('.row');
+    if (!row || e.target.closest('button')) return;
+    const b = boneById(parseInt(row.dataset.id, 10));
+    if (!b) return;
+    renameObject(b);
+  });
+
+  listEl.addEventListener('click', function (e) {
+    const summary = e.target.closest('.object-track > summary');
+    if (summary) {
+      e.preventDefault();
+      const group = summary.parentElement;
+      const lane = Number(group.dataset.lane);
+      if (e.target.closest('[data-rename-track]')) renameTrack(lane);
+      else {
+        group.open = !group.open;
+        const collapsed = collapsedObjectTracks.get(state);
+        if (group.open) collapsed.delete(lane);
+        else collapsed.add(lane);
+      }
+      return;
+    }
+    const row = e.target.closest('.row');
+    if (!row) return;
+    const id = parseInt(row.dataset.id, 10);
+    const act = e.target.closest('button')?.dataset.act;
+    if (act === 'rename') { renameObject(boneById(id)); return; }
+    if (act === 'vis' || act === 'solo') {
+      const b = boneById(id);
+      if (!b) return;
+      pushUndo();
+      if (act === 'vis') {
+        b.hidden = !b.hidden;
+        if (isSoul(b) && b.hidden) stopGameEffect('snd_dong');
+      } else b.solo = !b.solo;
+      draw();
+      drawTimeline();
+      renderList();
+      save();
+      return;
+    }
+    if (e.target.classList.contains('del')) {
+      selected = new Set([id]);
+      deleteSelected();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) selectToggle(id);
+    else if (e.shiftKey) selectRange(id);
+    else selectSingle(id);
+    if (inspectorView === 'arena') openInspector('properties');
+    twSel = modSel = null;
+    const b = boneById(id);
+    if (b) curTime = clamp(b.time, 0, timelineTotal());
+    tlReveal(id);
+    renderAll();
+    revealRows();
+  });
+
+  listEl.addEventListener('dragstart', function (e) {
+    const row = e.target.closest('.row');
+    if (!row) return;
+    dragRowId = parseInt(row.dataset.id, 10);
+    e.dataTransfer.setData('text/plain', String(dragRowId));
+    e.dataTransfer.setData(objectDragType, String(dragRowId));
+    e.dataTransfer.effectAllowed = 'copyMove';
+  });
+  listEl.addEventListener('dragover', function (e) {
+    const row = e.target.closest('.row');
+    if (!row || dragRowId == null) return;
+    e.preventDefault();
+    listEl.querySelectorAll('.row.dragover').forEach(function (r) { r.classList.remove('dragover'); });
+    row.classList.add('dragover');
+  });
+  listEl.addEventListener('dragleave', function (e) {
+    const row = e.target.closest('.row');
+    if (row) row.classList.remove('dragover');
+  });
+  listEl.addEventListener('drop', function (e) {
+    const row = e.target.closest('.row');
+    if (!row || dragRowId == null) return;
+    e.preventDefault();
+    const targetId = parseInt(row.dataset.id, 10);
+    const from = state.bones.findIndex(function (b) { return b.id === dragRowId; });
+    const to = state.bones.findIndex(function (b) { return b.id === targetId; });
+    dragRowId = null;
+    if (from < 0 || to < 0 || from === to) { renderList(); return; }
+    pushUndo();
+    const item = state.bones.splice(from, 1)[0];
+    state.bones.splice(to, 0, item);
+    renderAll();
+    save();
+  });
+  listEl.addEventListener('dragend', function () {
+    dragRowId = null;
+    renderList();
+  });
+
+  /* ---------------- 时间轴 ---------------- */
+  const tlCv = $('tl-cv');
+  const tlCtx = tlCv.getContext('2d');
+  const tlScroll = $('tl-scroll');
+  const tlRuler = $('tl-ruler');
+  const tlRulerCtx = tlRuler.getContext('2d');
+  const tlGrip = $('tl-grip');
+  const tlTip = $('tl-tip');
+
+  /* 时间轴高度：拖手柄自由调整，双击恢复默认，记在 localStorage */
+  function applyTlHeight(saveIt) {
+    const maxH = Math.max(TL_H_MIN, window.innerHeight - 240);
+    tlHeight = clamp(Math.round(tlHeight), TL_H_MIN, maxH);
+    tlScroll.style.height = tlHeight + 'px';
+    if (saveIt) {
+      try { localStorage.setItem(TL_H_KEY, String(tlHeight)); } catch (e) { /* ignore */ }
+    }
+  }
+
+  (function initTlHeight() {
+    const v = parseFloat(localStorage.getItem(TL_H_KEY));
+    if (isFinite(v) && v > 0) tlHeight = v;
+    applyTlHeight(false);
+  })();
+
+  /* 总长：读取上次设定值 */
+  (function initTlTotal() {
+    const v = Math.round(parseFloat(localStorage.getItem(TL_TOTAL_KEY)));
+    if (isFinite(v) && v > 0) sceneState.total = clamp(v, 10, 60000);
+    $('tl-total').value = String(sceneState.total);
+  })();
+
+  let gripDrag = null;
+  tlGrip.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    try { tlGrip.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    gripDrag = { y: e.clientY, h: tlHeight };
+  });
+  tlGrip.addEventListener('pointermove', function (e) {
+    if (!gripDrag) return;
+    tlHeight = gripDrag.h - (e.clientY - gripDrag.y);
+    applyTlHeight(false);
+    drawTimeline();
+  });
+  ['pointerup', 'pointercancel'].forEach(function (name) {
+    tlGrip.addEventListener(name, function () {
+      if (!gripDrag) return;
+      gripDrag = null;
+      applyTlHeight(true);
+      drawTimeline();
+    });
+  });
+  tlGrip.addEventListener('dblclick', function () {
+    tlHeight = TL_H_DEFAULT;
+    applyTlHeight(true);
+    drawTimeline();
+  });
+
+  function tlMetrics() {
+    const total = timelineTotal();
+    const w = Math.max(320, tlScroll.clientWidth || 320);
+    let laneCount = twRows().length;
+    if (tlDrag && tlDrag.mode === 'bar' && tlDrag.moved && tlDrag.preview) {
+      laneCount = Math.max(laneCount, twRows(tlDrag.preview).length);
+    }
+    const lanes = Math.max(1, laneCount);
+
+    const h = Math.max(TL_RULER + lanes * TL_LANE + 6, tlHeight);
+    const x0 = clamp(Math.round(w * 0.15), 84, 150), x1 = w - TL_PAD_R;
+    const span = Math.max(1, x1 - x0);
+    const viewSpan = Math.max(1, Math.round(total / tlZoom));
+    tlOffset = clamp(tlOffset, 0, Math.max(0, total - viewSpan));
+    return { total: total, w: w, h: h, x0: x0, x1: x1, span: span,
+             viewSpan: viewSpan, off: tlOffset, ppf: span / viewSpan };
+  }
+  function tlX(t, m) { return m.x0 + (t - m.off) * m.ppf; }
+  function tlTimeAt(x, m) { return clamp(Math.round(m.off + (x - m.x0) / m.ppf), 0, m.total); }
+  function tlTimeAtF(x, m) { return m.off + (x - m.x0) / m.ppf; }
+
+  /* ================= 缓动子轨（原型） ================= */
+  const TW_COLORS = {
+    x: '#4ea1ff', y: '#38c7a0', angle: '#ffb454', length: '#b58cff',
+    hspeed: '#ff7a8a', vspeed: '#ffa06b', rotate: '#d98cff', alpha: '#8fd6ff',
+    up: '#6fc3ff', down: '#4fd6b8', left: '#ffd166', right: '#e08cff'
+  };
+  let twSel = null;        // { key, index }
+  let twOpenState = {};    // 每根骨头的显式展开状态
+  let tlOpenAll = true;
+  const keepTweenSubtracks = $('tl-keep-open');
+  const keepTweenSubtracksKey = 'uteu_keep_tween_subtracks';
+  try { keepTweenSubtracks.checked = localStorage.getItem(keepTweenSubtracksKey) !== 'false'; } catch {}
+  keepTweenSubtracks.addEventListener('change', () => {
+    try { localStorage.setItem(keepTweenSubtracksKey, String(keepTweenSubtracks.checked)); } catch {}
+    drawTimeline();
+  });
+
+  function resetTweenSubtracksOnSelection() {
+    if (!keepTweenSubtracks.checked) twOpenState = {};
+  }
+  let tlOnlySel = false;   // 只展示选中元素的缓动
+
+  function twHostKey(host) { return host === state.arena ? 'arena' : host === state.camera ? 'camera' : ('b' + host.id); }
+  function twHostStart(host) { return host === state.arena ? 0 : (host.time || 0); }
+  function twHostTws(host) { return Array.isArray(host.tws) ? host.tws : []; }
+  function twTimes(tw, host) {
+    const s = twHostStart(host) + Math.max(0, tw.delay || 0);
+    return { s: s, e: s + Math.max(1, tw.dur || 1) };
+  }
+  function twIsOpen(host) {
+    if (!tlOpenAll || !(twHostTws(host).length || host.mods?.length)) return false;
+    const on = host === state.arena ? arenaSelected : selected.has(host.id);
+    if (!on && !keepTweenSubtracks.checked) return false;
+    const key = twHostKey(host);
+    if (twOpenState[key] !== undefined) return twOpenState[key];
+    /* 选中后默认收起缓动子轨，双击对象条再展开 */
+    return false;
+  }
+  function twHostByKey(key) {
+    if (key === 'arena') return state.arena;
+    if (key === 'camera') return state.camera;
+    return boneById(Number(String(key).replace(/^b/, ''))) || null;
+  }
+  function twCurrent() {
+    if (!twSel) return null;
+    const host = twHostByKey(twSel.key);
+    if (!host) return null;
+    const tw = twHostTws(host)[twSel.index];
+    if (!tw) return null;
+    return { host: host, tw: tw, index: twSel.index, key: twSel.key };
+  }
+  /* 轨道排版：手动指定的轨道优先落位，其余按开始帧自动装箱；同一轨道内不重叠 */
+  function timelineBarDuration(b) {
+    if (b.kind === 'camera') return 1;
+    if (Number.isSafeInteger(b.timelineCut)) return b.timelineCut;
+    if (b.kind === 'audio') return audioEndFrame(b) - b.time;
+    if (b.kind === 'presetInstance' || b.kind === 'loop') {
+      const life = objectLifespan(b);
+      return Number.isFinite(life) ? life : -1;
+    }
+    return b.kind === 'blaster' ? blasterLifespan(b) : b.duration;
+  }
+
+  function twLanePack(list, override) {
+    const meta = list.filter((b) => !isSoul(b)).map(function (b) {
+      const ov = override ? override.get(b.id) : null;
+      const t = ov ? ov.t : (b.time || 0);
+      const d = ov ? ov.d : timelineBarDuration(b);
+      const tr = ov && ov.track !== undefined ? ov.track : b.track;
+      return { b: b, t: t, end: d < 0 ? Infinity : t + d, track: typeof tr === 'number' ? tr : null };
+    });
+    meta.sort(function (p, q) { return p.t - q.t || p.b.id - q.b.id; });
+    const lanes = [];
+    function laneAt(i) {
+      while (lanes.length <= i) lanes.push({ items: [] });
+      return lanes[i];
+    }
+    const auto = [];
+    meta.forEach(function (it) {
+      if (it.track == null || it.track < 0) { auto.push(it); return; }
+      laneAt(Math.floor(it.track)).items.push(it);
+    });
+    const overlaps = function (lane, it) {
+      return lane.items.some(function (o) { return o.t < it.end && it.t < o.end; });
+    };
+    auto.forEach(function (it) {
+      for (let i = 0; i < lanes.length; i++) {
+        if (!overlaps(lanes[i], it)) { lanes[i].items.push(it); return; }
+      }
+      lanes.push({ items: [it] });
+    });
+    lanes.forEach(function (lane) {
+      lane.items.sort(function (p, q) { return p.t - q.t || p.b.id - q.b.id; });
+    });
+    return lanes;
+  }
+
+  /* 目标轨道上的就地吸附：与已有对象冲突时，取最近的合法开始帧（紧贴对象首或尾） */
+  function tlFitTime(desired, d, items, exclude) {
+    const endOf = function (o) {
+      const duration = timelineBarDuration(o);
+      return duration < 0 ? Infinity : o.time + duration;
+    };
+    const others = items.filter(function (o) { return !exclude.has(o.id); });
+    const clash = function (t) {
+      const e = d < 0 ? Infinity : t + d;
+      return others.some(function (o) { return o.time < e && t < endOf(o); });
+    };
+    if (!clash(desired)) return Math.round(desired);
+    const cands = [];
+    others.forEach(function (o) {
+      if (Number.isFinite(endOf(o))) cands.push(endOf(o));
+      if (d >= 0) cands.push(o.time - d);
+    });
+    let maxEnd = 0;
+    others.forEach(function (o) { maxEnd = Math.max(maxEnd, endOf(o)); });
+    cands.push(maxEnd);
+    let best = null, bestD = Infinity;
+    cands.forEach(function (c) {
+      if (!isFinite(c)) return;
+      c = Math.round(c);
+      if (c < 0 || clash(c)) return;
+      const dd = Math.abs(c - desired);
+      if (dd < bestD) { bestD = dd; best = c; }
+    });
+    return best;
+  }
+
+  const MOD_COLORS = { formula: '#e7a66b', random: '#c391cf' };
+
+  function pushModRows(rows, host) {
+    (host.mods || []).forEach((mod, index) => {
+      rows.push({ kind: 'mod', host, key: twHostKey(host), index, mod });
+    });
+  }
+
+  function modTimes(row) {
+    const start = twHostStart(row.host) + row.mod.delay;
+    return { s: start, e: Math.max(start, Math.min(timelineTotal(), start + modDuration(row.mod, row.host))) };
+  }
+
+  function drawModBar(g, m, row, y, height) {
+    const time = modTimes(row);
+    const left = tlX(time.s, m);
+    const right = tlX(time.e, m);
+    const width = Math.max(3, right - left);
+    if (row.mod.delay > 0) {
+      const origin = tlX(twHostStart(row.host), m);
+      g.fillStyle = 'rgba(255,255,255,0.08)';
+      g.fillRect(origin, y + height / 2 - 1, left - origin, 2);
+    }
+    g.fillStyle = MOD_COLORS[row.mod.kind];
+    g.globalAlpha = 0.72;
+    g.fillRect(left, y + 2, width, height - 4);
+    g.globalAlpha = 1;
+    if (row.mod.kind === 'random') {
+      g.save();
+      g.beginPath();
+      g.rect(left, y + 2, width, height - 4);
+      g.clip();
+      g.beginPath();
+      g.strokeStyle = '#3b2744';
+      for (let x = Math.max(m.x0 - height, left - height); x < Math.min(right, m.w + height); x += 6) {
+        g.moveTo(x, y + height);
+        g.lineTo(x + height, y);
+      }
+      g.stroke();
+      g.restore();
+    }
+    if (row.host !== state.arena && Number.isFinite(objectLifespan(row.host))) {
+      const lifetimeEnd = tlX(boneEnd(row.host), m);
+      if (lifetimeEnd < right) {
+        g.fillStyle = 'rgba(0,0,0,0.45)';
+        g.fillRect(Math.max(left, lifetimeEnd), y + 2, right - Math.max(left, lifetimeEnd), height - 4);
+      }
+    }
+    if (modSel?.key === row.key && modSel.id === row.mod.id) {
+      g.strokeStyle = '#e4efff';
+      g.strokeRect(left, y + 2, width, height - 4);
+    }
+  }
+
+  function pushTweenRows(rows, host) {
+    const grouped = new Map();
+    for (const [index, tw] of twHostTws(host).entries()) {
+      if (!grouped.has(tw.prop)) grouped.set(tw.prop, []);
+      grouped.get(tw.prop).push({ tw, index });
+    }
+    for (const clips of grouped.values()) {
+      const lanes = [];
+      clips.sort((a, b) => twSpan(a.tw).s - twSpan(b.tw).s || a.index - b.index);
+      for (const clip of clips) {
+        const span = twSpan(clip.tw);
+        let lane = lanes.find(item => item.end <= span.s);
+        if (!lane) {
+          lane = { clips: [], end: 0 };
+          lanes.push(lane);
+        }
+        lane.clips.push(clip);
+        lane.end = span.e;
+      }
+      for (const lane of lanes) {
+        rows.push({ kind: 'tw', host, key: twHostKey(host), ...lane.clips[0], clips: lane.clips });
+      }
+    }
+  }
+
+  function tweenIsSelected(key, index) {
+    return twSel?.key === key && (twSel.indices ? twSel.indices.includes(index) : twSel.index === index);
+  }
+
+  function fitTweenGroup(host, group, desired, exclude = null) {
+    const blocked = [];
+    const candidates = new Set([desired, 0]);
+    for (const item of group) {
+      const relative = twSpan(item);
+      for (const other of twHostTws(host)) {
+        if (other === exclude || item.prop !== other.prop) continue;
+        const existing = twSpan(other);
+        const left = existing.s - relative.e;
+        const right = existing.e - relative.s;
+        blocked.push([left, right]);
+        if (left >= 0) candidates.add(left);
+        if (right >= 0) candidates.add(right);
+      }
+    }
+    return [...candidates].filter(start => !blocked.some(([a, b]) => start > a && start < b))
+      .sort((a, b) => Math.abs(a - desired) - Math.abs(b - desired) || b - a)[0];
+  }
+
+  function fitTween(host, tween, desired) {
+    return fitTweenGroup(host, [{ ...tween, delay: 0 }], Math.max(0, desired), tween);
+  }
+
+  function twRows(override) {
+    const rows = [];
+    if (!tlOnlySel || arenaSelected) {
+      rows.push({ kind: 'bone', host: state.arena, key: 'arena' });
+      if (twIsOpen(state.arena)) {
+        pushTweenRows(rows, state.arena);
+        pushModRows(rows, state.arena);
+      }
+    }
+    if (!tlOnlySel || selected.has('camera')) {
+      rows.push({ kind: 'camera', host: state.camera, key: 'camera' });
+      if (twIsOpen(state.camera)) {
+        pushTweenRows(rows, state.camera);
+        pushModRows(rows, state.camera);
+      }
+    }
+    const souls = effectiveSoulCues(emissionSchedule().soulCues, b => {
+      const parent = b.emissionRoot == null ? null : boneById(b.emissionRoot);
+      const offset = parent ? (override?.get(parent.id)?.t ?? parent.time) - parent.time : 0;
+      return (override?.get(b.id)?.t ?? b.time) + offset;
+    });
+    if (!souls.length || souls[0].t > 0) souls.unshift({ b: fallbackSoul, t: 0 });
+    souls.forEach((item, i) => { item.end = souls[i + 1]?.t ?? Infinity; });
+    rows.push({ kind: 'lane', lane: -1, soul: true, items: souls, key: 'soul' });
+    /* 灵魂的位置缓动也挂子轨：选中灵魂就展开，和普通对象双击展开等效 */
+    souls.forEach(function (item) {
+      const b = item.b;
+      if (b === fallbackSoul || !twHostTws(b).length) return;
+      if (tlOnlySel && !selected.has(b.id)) return;
+      if (!tlOpenAll || (!twIsOpen(b) && !selected.has(b.id))) return;
+      pushTweenRows(rows, b);
+    });
+    twLanePack(state.bones, override).forEach(function (lane, i) {
+      const items = tlOnlySel ? lane.items.filter(it => selected.has(it.b.id)) : lane.items;
+      if (tlOnlySel && !items.length) return;
+      rows.push({ kind: 'lane', lane: i, items, key: 'lane' + i });
+      items.forEach(function (it) {
+        if (!twIsOpen(it.b)) return;
+        pushTweenRows(rows, it.b);
+        pushModRows(rows, it.b);
+      });
+    });
+    return rows;
+  }
+  function twPropAllowed(host, prop) {
+    if (host === state.arena) return ARENA_PROPS.includes(prop);
+    return boneTweenProps(host).some(function ([key]) { return key === prop; });
+  }
+  function twRowIndex(key, index) {
+    const rows = twRows();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.kind === 'tw' && r.key === key && r.clips.some(clip => clip.index === index)) return i;
+    }
+    return -1;
+  }
+
+  const BEATS_PER_BAR = 4;
+
+  function beatGridStep(m) {
+    const first = tempoCoordinate(m.off);
+    const last = tempoCoordinate(m.off + m.viewSpan);
+    const pixelsPerBeat = m.span / Math.max(1e-7, last - first);
+    const widths = [0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256];
+    return widths.find(step => step * pixelsPerBeat >= 14) ?? widths.at(-1);
+  }
+
+  function beatGridFrame(beat) {
+    return Math.max(0, Math.round(tempoCoordinate(beat, true)));
+  }
+
+  function timelineRulerTicks(m) {
+    const first = timeCoordinate(m.off);
+    const last = timeCoordinate(Math.min(m.total, m.off + m.viewSpan));
+    const musical = timeUnit() === 'beats';
+    const nice = timeUnit() === 'frames'
+      ? [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 2400, 6000, 12000]
+      : [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 4, 8, 16, 30, 60, 120, 240, 600, 1200];
+    const step = musical ? beatGridStep(m) :
+      nice.find(value => value * m.span / Math.max(1e-7, last - first) >= 46) ?? nice.at(-1);
+    const ticks = [];
+    const barPixels = BEATS_PER_BAR * m.span / Math.max(1e-7, last - first);
+    const barStride = Math.max(1, step / BEATS_PER_BAR);
+    const labelEvery = barStride * Math.max(1, Math.ceil(30 / (barPixels * barStride)));
+    for (let index = Math.ceil(Math.max(0, first) / step - 1e-7); index * step <= last + 1e-7; index++) {
+      const position = index * step;
+      const bar = musical && position % BEATS_PER_BAR === 0;
+      const level = !musical || bar ? 2 : Number.isInteger(position) ? 1 : 0;
+      let label = musical ? null : fmt(position);
+      const barIndex = position / BEATS_PER_BAR;
+      if (bar && barIndex % labelEvery === 0) label = barIndex + 1;
+      const frame = musical ? beatGridFrame(position) : coordinateFrame(position);
+      if (frame > m.total) break;
+      const lastTick = ticks.at(-1);
+      if (lastTick?.frame === frame) {
+        if (level > lastTick.level) Object.assign(lastTick, { label, level });
+      } else ticks.push({ frame, label, level });
+    }
+    return ticks;
+  }
+
+  function drawTimeline() {
+    TL_RULER = TL_TICKS + (state.markers?.length ? TL_LABEL_HEIGHT : 0);
+    tlRuler.style.height = TL_RULER + 'px';
+    tlRuler.style.marginBottom = -TL_RULER + 'px';
+    const m = tlMetrics();
+    const pw = Math.max(1, Math.round(m.w * dpr));
+    const ph = Math.max(1, Math.round(m.h * dpr));
+    if (tlCv.width !== pw || tlCv.height !== ph) {
+      tlCv.width = pw;
+      tlCv.height = ph;
+      tlCv.style.width = m.w + 'px';
+      tlCv.style.height = m.h + 'px';
+    }
+    const g = tlCtx;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, m.w, m.h);
+    g.fillStyle = '#080808';
+    g.fillRect(0, 0, m.w, m.h);
+
+    /* 泳道底纹：骨头轨隔行，缓动子轨另用浅一档 */
+    const rows = twRows();
+    const pv = tlDrag && tlDrag.mode === 'bar' && tlDrag.moved ? tlDrag.preview : null;
+    const pvRows = pv ? twRows(pv) : null;
+    const soloRows = state.bones.some(function (b) { return !!b.solo; });
+    rows.forEach(function (row, i) {
+      const y = TL_RULER + i * TL_LANE;
+      if (row.kind === 'tw') {
+        g.fillStyle = 'rgba(255,255,255,0.015)';
+        g.fillRect(0, y, m.w, TL_LANE);
+      } else if (i % 2 === 1) {
+        g.fillStyle = 'rgba(255,255,255,0.025)';
+        g.fillRect(0, y, m.w, TL_LANE);
+      }
+    });
+
+    /* A/B 循环区间底色 */
+    if (abA != null && abB != null && abB > abA) {
+      const ax = tlX(abA, m), bx = tlX(abB, m);
+      g.fillStyle = 'rgba(255,255,255,0.09)';
+      g.fillRect(ax, TL_RULER, Math.max(1, bx - ax), m.h - TL_RULER);
+      g.fillStyle = 'rgba(255,255,255,0.5)';
+      g.fillRect(ax, TL_RULER, 1, m.h - TL_RULER);
+      g.fillRect(bx - 1, TL_RULER, 1, m.h - TL_RULER);
+    }
+
+    /* 刻度：按可见跨度选择步长（缩放后自动加密/变稀） */
+    const ticks = timelineRulerTicks(m);
+    const musical = timeUnit() === 'beats';
+    const opacity = musical ? [0.035, 0.075, 0.19] : [0.09, 0.09, 0.09];
+    g.lineWidth = 1;
+    for (const level of [0, 1, 2]) {
+      g.strokeStyle = 'rgba(255,255,255,' + opacity[level] + ')';
+      g.beginPath();
+      for (const tick of ticks) {
+        if (tick.level !== level) continue;
+        const x = Math.round(tlX(tick.frame, m)) + 0.5;
+        g.moveTo(x, TL_RULER);
+        g.lineTo(x, m.h);
+      }
+      g.stroke();
+    }
+
+    /* 尺子 */
+    g.fillStyle = '#191919';
+    g.fillRect(0, 0, m.w, TL_RULER);
+    g.font = '13.333333px FZXS, monospace';
+    g.textBaseline = 'middle';
+    g.textAlign = 'left';
+    g.strokeStyle = 'rgba(255,255,255,0.3)';
+    for (const tick of ticks) {
+      const x = Math.round(tlX(tick.frame, m)) + 0.5;
+      const markHeight = musical ? [3, 6, 10][tick.level] : 4;
+      g.beginPath(); g.moveTo(x, TL_TICKS - markHeight); g.lineTo(x, TL_TICKS); g.stroke();
+      if (tick.label !== null) {
+        g.fillStyle = musical ? '#d9e1ee' : 'rgba(255,255,255,0.73)';
+        g.fillText(String(tick.label), x + 3, musical ? 8 : TL_TICKS / 2 + 0.5);
+      }
+    }
+
+    /* 发射器子弹存活到发射结束之后的尾段：按发射器 id 汇总最晚消失帧 */
+    const bulletTail = new Map();
+    if (state.bones.some(isEmitter)) {
+      for (const shot of emissionSchedule().shots) {
+        if (shot.lifeEnd === undefined) continue;   // 嵌套发射器实例，不算子弹
+        if (shot.emissionRoot !== shot.emissionSource) continue;
+        bulletTail.set(shot.emissionSource,
+          Math.max(bulletTail.get(shot.emissionSource) ?? 0, shot.lifeEnd));
+      }
+    }
+
+    /* 骨头轨 + 缓动子轨 */
+    rows.forEach(function (row, i) {
+      const y = TL_RULER + i * TL_LANE + 1.5;
+      const bh = TL_LANE - 3;
+
+      if (row.kind === 'mod') { drawModBar(g, m, row, y, bh); return; }
+      if (row.kind === 'camera') {
+        const start = tlX(0, m), end = tlX(m.total, m);
+        g.fillStyle = selected.has('camera') ? '#ff0' : '#282828';
+        g.fillRect(start, y, Math.max(2, end - start), bh);
+        return;
+      }
+      if (row.kind !== 'tw') {
+        const host = row.host;
+        if (host === state.arena) {
+          const ax0 = tlX(0, m), ax1 = tlX(m.total, m);
+          g.globalAlpha = arenaSelected ? 1 : 0.7;
+          g.fillStyle = arenaSelected ? '#ff0' : '#363636';
+          g.fillRect(ax0, y, Math.max(2.5, ax1 - ax0), bh);
+          g.globalAlpha = 1;
+          if (arenaSelected) {
+            g.strokeStyle = '#ffffff';
+            g.strokeRect(ax0 + 0.5, y + 0.5, Math.max(2, ax1 - ax0 - 1), bh - 1);
+          }
+          return;
+        }
+        row.items.forEach(function (it) {
+          drawBoneBar(g, m, it.b, y, bh, soloRows, bulletTail, row.soul ? it.end : undefined);
+        });
+        return;
+      }
+
+      for (const { tw, index } of row.clips) {
+        const host = row.host;
+        const tt = twTimes(tw, host);
+        const x0 = tlX(tt.s, m);
+        const x1 = tlX(tt.e, m);
+        const w = Math.max(3, x1 - x0);
+        const col = TW_COLORS[tw.prop] || '#9aa1b2';
+        const sel = tweenIsSelected(row.key, index);
+
+        /* 延迟段：骨头起点 → 缓动起点 */
+        if ((tw.delay || 0) > 0) {
+          const dx0 = tlX(twHostStart(host), m);
+          const dx1 = x0;
+          const dw = Math.max(0, dx1 - dx0);
+          g.fillStyle = 'rgba(255,255,255,0.055)';
+          g.fillRect(dx0, y + 2, dw, bh - 4);
+          g.save();
+          g.beginPath();
+          g.rect(dx0, y + 2, dw, bh - 4);
+          g.clip();
+          g.strokeStyle = 'rgba(255,255,255,0.15)';
+          g.lineWidth = 1;
+          for (let hx = dx0 - bh; hx < dx1; hx += 5) {
+            g.beginPath(); g.moveTo(hx, y + bh); g.lineTo(hx + bh, y); g.stroke();
+          }
+          g.restore();
+        }
+
+        g.globalAlpha = sel ? 0.85 : 0.55;
+        g.fillStyle = col;
+        const lineY = y + bh / 2;
+        g.fillRect(x0, lineY - 2, w, 4);
+        g.globalAlpha = 1;
+
+        /* 超出骨头存活时长的部分：暗色遮罩 */
+        if (host !== state.arena && host.duration >= 0) {
+          const ex = tlX(host.time + host.duration, m);
+          if (ex < x1) {
+            g.fillStyle = 'rgba(0,0,0,0.5)';
+            g.fillRect(Math.max(x0, ex), y, x1 - Math.max(x0, ex), bh);
+          }
+        }
+
+        if (sel) {
+          g.strokeStyle = 'rgba(130,175,230,0.45)';
+          g.strokeRect(x0 + 0.5, y + 0.5, Math.max(2, w - 1), bh - 1);
+        }
+        const keyY = y + bh / 2;
+        const radius = Math.max(2.5, Math.min(4.5, bh / 2 - 1));
+        g.lineWidth = 1;
+        diamond(g, x0, keyY, radius, sel && twSel.index === index && twSel.edge === 'start' ? '#ff0' : '#d9e0ea', '#252930');
+        diamond(g, x1, keyY, radius, sel && twSel.index === index && twSel.edge === 'end' ? '#ff0' : '#d9e0ea', '#252930');
+      }
+    });
+
+    if (!state.bones.length && m.h - TL_RULER - rows.length * TL_LANE >= 28) {
+      g.fillStyle = 'rgba(255,255,255,0.52)';
+      g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText('拖动资源到此处添加弹幕', (m.w + m.x0) / 2, TL_RULER + rows.length * TL_LANE + 18);
+    }
+
+    /* A/B 标记 */
+    if (abA != null) drawAbMark(g, tlX(abA, m), 'A', m);
+    if (abB != null) drawAbMark(g, tlX(abB, m), 'B', m);
+
+    /* 框选区域 */
+    if (tlDrag && tlDrag.mode === 'marquee' && tlDrag.moved) {
+      const x1 = Math.min(tlDrag.x, tlDrag.curX), x2 = Math.max(tlDrag.x, tlDrag.curX);
+      const y1 = Math.min(tlDrag.y, tlDrag.curY), y2 = Math.max(tlDrag.y, tlDrag.curY);
+      g.fillStyle = 'rgba(255,255,255,0.12)';
+      g.fillRect(x1, y1, x2 - x1, y2 - y1);
+      g.strokeStyle = 'rgba(255,255,255,0.75)';
+      g.lineWidth = 1;
+      g.strokeRect(x1 + 0.5, y1 + 0.5, Math.max(1, x2 - x1 - 1), Math.max(1, y2 - y1 - 1));
+    }
+
+    /* 悬停目标帧辅助线 */
+    if (tlHover != null && tlDrag == null && tlHoverBoneId == null) {
+      const hx = tlX(tlHover.f, m);
+      if (hx >= m.x0 - 1 && hx <= m.x1 + 1) {
+        g.strokeStyle = 'rgba(255,255,255,0.28)';
+        g.setLineDash([3, 3]);
+        g.beginPath();
+        g.moveTo(Math.round(hx) + 0.5, 0);
+        g.lineTo(Math.round(hx) + 0.5, m.h);
+        g.stroke();
+        g.setLineDash([]);
+        g.fillStyle = 'rgba(20,22,28,0.9)';
+        g.fillRect(hx + 3, 1, 38, 15);
+        g.fillStyle = '#cfd4df';
+        g.font = '10px FZXS, Consolas, monospace';
+        g.textAlign = 'left';
+        g.textBaseline = 'middle';
+        g.fillText(String(tlHover.f), hx + 6, 9);
+      }
+    }
+
+    /* 播放头 */
+    const px = tlX(clamp(curTime, 0, m.total), m);
+    const playheadColor = '#ffffff';
+    g.strokeStyle = playheadColor;
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(Math.round(px) + 0.5, 0);
+    g.lineTo(Math.round(px) + 0.5, m.h);
+    g.stroke();
+    g.fillStyle = playheadColor;
+    g.beginPath();
+    g.moveTo(px - 4, 0);
+    g.lineTo(px + 4, 0);
+    g.lineTo(px, 6);
+    g.closePath();
+    g.fill();
+    /* 拖动对象时：落点虚线占位框 + 参考线 + 跟随鼠标的条与时间标签 */
+    if (pvRows) {
+      const pa = pv.get(tlDrag.id);
+      if (pa) {
+        g.save();
+        g.strokeStyle = tlDrag.invalid ? 'rgba(255,110,110,0.85)' : 'rgba(255,255,255,0.55)';
+        g.lineWidth = 1;
+        g.setLineDash([3, 4]);
+        const gx0 = tlX(clamp(pa.t, 0, m.total), m);
+        const gx1 = tlX(clamp(pa.d < 0 ? m.total : pa.t + pa.d, 0, m.total), m);
+        g.beginPath(); g.moveTo(Math.round(gx0) + 0.5, TL_RULER); g.lineTo(Math.round(gx0) + 0.5, m.h); g.stroke();
+        g.beginPath(); g.moveTo(Math.round(gx1) + 0.5, TL_RULER); g.lineTo(Math.round(gx1) + 0.5, m.h); g.stroke();
+        g.restore();
+      }
+      pvRows.forEach(function (row, i) {
+        if (row.kind !== 'lane') return;
+        const yy = TL_RULER + i * TL_LANE + 1.5;
+        row.items.forEach(function (it) {
+          const p = pv.get(it.b.id);
+          if (!p) return;
+          const preview = row.soul && Number.isFinite(it.end) ? { ...p, d: it.end - it.t } : p;
+          drawBoneGhost(g, m, it.b, yy, TL_LANE - 3, preview, tlDrag.invalid && it.b.id === tlDrag.id);
+        });
+      });
+      if (tlDrag.follow) {
+        const fh = TL_LANE - 3;
+        const fy = clamp(tlDrag.follow.y - fh / 2, TL_RULER, Math.max(TL_RULER, m.h - fh));
+        tlDrag.items.forEach(function (it) {
+          const bb = boneById(it.id);
+          if (bb) drawBoneFollow(g, m, bb, fy, fh, it.t + tlDrag.follow.delta, it.d);
+        });
+        if (pa) {
+          const label = tlDrag.targetLane === -1 ? trackLabel('soul') + ' · ' + timeText(pa.t) :
+            (tlDrag.invalid ? '⚠ 重叠 · ' : '') + trackLabel(tlDrag.targetLane ?? 0) + ' · '
+              + timeText(pa.t) + ' → ' + (pa.d < 0 ? '∞' : timeText(pa.t + pa.d)) + '  (' + (pa.d < 0 ? '∞' : timeText(pa.d, pa.t)) + ')';
+          g.font = '10px FZXS, Consolas, monospace';
+          const lw = g.measureText(label).width + 12;
+          const fx = tlX(clamp(tlDrag.t0 + tlDrag.follow.delta, 0, m.total), m);
+          const bx = clamp(fx, m.x0 + 2, Math.max(m.x0 + 2, m.w - lw - 2));
+          const by = Math.max(2, fy - 17);
+          g.fillStyle = 'rgba(16,18,22,0.92)';
+          tlRect(g, bx, by, lw, 15);
+          g.fill();
+          g.strokeStyle = tlDrag.invalid ? 'rgba(255,120,120,0.8)' : 'rgba(255,255,255,0.55)';
+          g.lineWidth = 1;
+          tlRect(g, bx + 0.5, by + 0.5, lw - 1, 14);
+          g.stroke();
+          g.fillStyle = tlDrag.invalid ? '#ffb3b3' : '#dce7f5';
+          g.textAlign = 'left';
+          g.textBaseline = 'middle';
+          g.fillText(label, bx + 6, by + 8);
+        }
+      }
+    }
+
+    if (tlDrag?.mode === 'laneOrder' && tlDrag.moved) {
+      const top = tlDrag.followY - TL_LANE / 2;
+      const height = TL_LANE - 3;
+      for (const { b } of tlDrag.row.items) drawBoneFollow(g, m, b, top, height, b.time, timelineBarDuration(b));
+    }
+    drawTrackLabels(g, m, rows);
+    drawTimelineAnnotations(g, m);
+    if (tlDrag?.mode === 'laneOrder' && tlDrag.moved) {
+      const { row, index } = tlDrag.target;
+      const after = row.lane > tlDrag.row.lane;
+      const y = TL_RULER + (index + Number(after)) * TL_LANE;
+      g.fillStyle = '#ffffff';
+      g.fillRect(0, y - 1, m.w, 2);
+    }
+    const rulerHeight = Math.round(TL_RULER * dpr);
+    if (tlRuler.width !== pw || tlRuler.height !== rulerHeight) {
+      tlRuler.width = pw;
+      tlRuler.height = rulerHeight;
+      tlRuler.style.width = m.w + 'px';
+    }
+    tlRulerCtx.drawImage(tlCv, 0, 0, pw, rulerHeight, 0, 0, pw, rulerHeight);
+  }
+
+  function tlRect(g, x, y, w, h) {
+    g.beginPath();
+    g.rect(x, y, w, h);
+  }
+
+  function drawAudioWaveform(g, m, bone, x, y, width, height, duration) {
+    const data = audioWaveform(bone);
+    const left = Math.max(x + 3, m.x0);
+    const right = Math.min(x + width - 3, m.w);
+    if (right <= left || height < 7) return;
+    const center = y + height / 2;
+    const usable = Math.max(1, height / 2 - 3);
+    g.save();
+    tlRect(g, x, y, width, height);
+    g.clip();
+    g.strokeStyle = '#9bdecc';
+    g.lineWidth = 1;
+    g.beginPath();
+    const sourceStart = audioInFrame(bone);
+    for (let px = left; px < right; px += 2) {
+      let peak = 0;
+      if (data) {
+        const factor = data.peaks.length / data.frames;
+        const start = clamp(Math.floor((sourceStart + (px - x) / width * duration) * factor), 0, data.peaks.length - 1);
+        const stop = clamp(Math.ceil((sourceStart + (px + 2 - x) / width * duration) * factor), start + 1, data.peaks.length);
+        for (let i = start; i < stop; i++) peak = Math.max(peak, data.peaks[i]);
+      }
+      const amplitude = Math.max(0.6, peak * usable);
+      g.moveTo(px + 0.5, center - amplitude);
+      g.lineTo(px + 0.5, center + amplitude);
+    }
+    g.stroke();
+    g.restore();
+  }
+
+  /* 单根骨头的轨道条 */
+  function drawBoneBar(g, m, b, y, bh, soloRows, bulletTail, cueEnd) {
+    if (b.kind === 'blaster') {
+      drawBlasterBar(g, m, b, y, bh, b.hidden || (soloRows && !b.solo));
+      return;
+    }
+    const t0 = clamp(b.time, 0, m.total);
+    const t1 = clamp(cueEnd ?? (Number.isFinite(objectLifespan(b)) ? boneEnd(b) : m.total), t0, m.total);
+    const x0 = tlX(t0, m);
+    const x1 = tlX(t1, m);
+    const w = Math.max(2.5, x1 - x0);
+    const alive = curTime >= b.time && curTime < (cueEnd ?? b.time + objectLifespan(b));
+    const sel = selected.has(b.id);
+    if (b.kind === 'camera') {
+      diamond(g, x0, y + bh / 2, Math.min(7, bh / 3), '#43b8d0', sel ? '#fff' : '#9deaff');
+      return;
+    }
+    const dimmed = isSoul(b) ? state.soulHidden || !soulIsVisible(b) : b.hidden || (soloRows && !b.solo);
+    const dragging = !!tlDrag && tlDrag.mode === 'bar' && tlDrag.moved
+      && (tlDrag.items || []).some(function (it) { return it.id === b.id; });
+    g.globalAlpha = (sel ? 1 : (alive || isSoul(b) ? 0.8 : 0.4)) * (dimmed ? 0.35 : 1) * (dragging ? 0.35 : 1);
+    g.fillStyle = sel ? '#ffff00' : b.kind === 'audio' ? '#444' : b.kind === 'presetInstance' ? '#c8c8c8' :
+      isEmitter(b) ? '#adadad' : isSoul(b) ? '#424242' : (TYPE_COLORS[b.type] || '#ffffff');
+    tlRect(g, x0, y, w, bh);
+    g.fill();
+    if (isSoul(b)) {
+      // 用窄色条区分灵魂模式，轨道背景保持灰阶。
+      g.fillStyle = b.kind === 'soulRed' ? '#ff3349' : '#489dff';
+      g.fillRect(x0, y, Math.min(4, w), bh);
+    }
+    if (b.kind === 'audio') {
+      const label = b.name || b.assetName || '音频';
+      const header = bh >= 22 ? 13 : 0;
+      drawAudioWaveform(g, m, b, x0, y + header, w, bh - header, t1 - t0);
+      if (header && w > 16) {
+        g.fillStyle = sel ? '#000' : '#fff';
+        g.font = '10px FZXS, sans-serif';
+        g.textAlign = 'left';
+        g.textBaseline = 'middle';
+        g.fillText(label, x0 + 6, y + 7, w - 12);
+      }
+    }
+    g.globalAlpha = 1;
+    if (tlHoverBoneId === b.id && !dragging) {
+      g.fillStyle = 'rgba(255,255,255,0.16)';
+      tlRect(g, x0, y, w, bh);
+      g.fill();
+      g.strokeStyle = 'rgba(255,255,255,0.55)';
+      g.lineWidth = 1;
+      tlRect(g, x0 + 0.5, y + 0.5, Math.max(2, w - 1), bh - 1);
+      g.stroke();
+    }
+    if (isEmitter(b)) {
+      const tailX = tlX(Math.min(bulletTail.get(b.id) ?? 0, m.total), m);
+      if (tailX > x1 + 0.5) {
+        g.globalAlpha = 0.18;
+        g.fillStyle = '#82b9f5';
+        g.fillRect(x1, y, tailX - x1, bh);
+        g.globalAlpha = 1;
+      }
+    }
+
+    if (w > (b.name ? 16 : 64) && b.kind !== 'audio') {
+      const n = twHostTws(b).length;
+      g.fillStyle = isSoul(b) && !sel ? '#fff' : '#080808';
+      g.font = '13.333333px FZXS, monospace';
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      const duration = timelineBarDuration(b);
+      const label = b.name || (b.kind === 'presetInstance' ? (presetById(b.presetId)?.name || OBJECT_LABELS[b.kind]) :
+        isSoul(b) ? OBJECT_LABELS[b.kind] + (b.emissionRoot == null ? '' : ' · 预设/发射器') : '#' + b.id +
+        (duration >= 0 ? ' ' + timeText(duration, b.time) : ' ∞') + (n ? ' ⇢' + n : ''));
+      g.fillText(label, x0 + 9, y + bh / 2, w - 14);
+    }
+    if (presetsView && isEmitter(b)) {
+      g.fillStyle = '#26445d';
+      for (const shot of emissionSchedule().shots) {
+        if (shot.emissionSource === b.id) g.fillRect(tlX(shot.time, m), y + bh - 6, 2, 5);
+      }
+    }
+    if (sel) {
+      g.strokeStyle = '#111';
+      g.lineWidth = 2;
+      tlRect(g, x0 + 1, y + 1, Math.max(2, w - 2), bh - 2);
+      g.stroke();
+      g.strokeStyle = '#ff0';
+      g.lineWidth = 2;
+      tlRect(g, x0 - 1.5, y - 1.5, w + 3, bh + 3);
+      g.stroke();
+    }
+    if (tlDrag && tlDrag.dropKey === twHostKey(b)) {
+      g.strokeStyle = '#ffffff';
+      g.strokeRect(x0 - 1.5, y - 1.5, w + 3, bh + 3);
+    }
+  }
+
+  /* 松手后的落点占位框：虚线描边 + 很淡的填充 */
+  function drawBoneGhost(g, m, b, y, bh, p, invalid) {
+    const t0 = clamp(p.t, 0, m.total);
+    const t1 = clamp(p.d < 0 ? m.total : p.t + p.d, t0, m.total);
+    const x0 = tlX(t0, m), x1 = tlX(t1, m);
+    const w = Math.max(2.5, x1 - x0);
+    g.fillStyle = invalid ? 'rgba(255,107,107,0.16)'
+      : (isEmitter(b) ? 'rgba(130,185,245,0.14)' : 'rgba(255,255,255,0.10)');
+    tlRect(g, x0, y, w, bh);
+    g.fill();
+    g.strokeStyle = invalid ? 'rgba(255,120,120,0.95)' : 'rgba(255,255,255,0.8)';
+    g.lineWidth = 1;
+    g.setLineDash([4, 3]);
+    tlRect(g, x0 + 0.5, y + 0.5, Math.max(2, w - 1), bh - 1);
+    g.stroke();
+    g.setLineDash([]);
+  }
+
+  /* 跟随鼠标的拖动条 */
+  function drawBoneFollow(g, m, b, y, bh, t, d) {
+    const t0 = clamp(t, 0, m.total);
+    const t1 = clamp(d < 0 ? m.total : t + d, t0, m.total);
+    const x0 = tlX(t0, m), x1 = tlX(t1, m);
+    const w = Math.max(3, x1 - x0);
+    g.globalAlpha = 0.9;
+    g.fillStyle = isEmitter(b) ? '#82b9f5' : (TYPE_COLORS[b.type] || '#ffffff');
+    tlRect(g, x0, y, w, bh);
+    g.fill();
+    g.globalAlpha = 1;
+    g.strokeStyle = 'rgba(255,255,255,0.9)';
+    g.lineWidth = 1;
+    tlRect(g, x0 + 0.5, y + 0.5, Math.max(2, w - 1), bh - 1);
+    g.stroke();
+    if (w > 40) {
+      g.fillStyle = 'rgba(0,0,0,0.66)';
+      g.font = '9px FZXS, Consolas, monospace';
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      g.fillText('#' + b.id, x0 + 4, y + bh / 2 + 0.5);
+    }
+  }
+
+  // 时间轴与对象列表共用 Lucide 图形，预先缓存 Canvas 路径。
+  const gutterIcons = new Map();
+  for (const name of ['eye', 'eye-off', 'headphones']) {
+    const path = new Path2D();
+    for (const shape of $('ui-' + name).children) {
+      if (shape.localName === 'path') path.addPath(new Path2D(shape.getAttribute('d')));
+      if (shape.localName === 'circle') {
+        const x = shape.cx.baseVal.value, y = shape.cy.baseVal.value, radius = shape.r.baseVal.value;
+        path.moveTo(x + radius, y);
+        path.arc(x, y, radius, 0, 2 * Math.PI);
+      }
+    }
+    gutterIcons.set(name, path);
+  }
+
+  function drawGutterChip(g, x, y, name, on) {
+    g.save();
+    g.translate(x + 3, y + 1);
+    g.scale(14 / 24, 14 / 24);
+    g.lineCap = g.lineJoin = 'round';
+    g.lineWidth = 2;
+    g.strokeStyle = on ? (name === 'headphones' ? '#ffd166' : '#c5d9ef') : '#7f8da0';
+    g.stroke(gutterIcons.get(name));
+    g.restore();
+  }
+
+  function drawTrackLabels(g, m, rows) {
+    g.fillStyle = '#101010';
+    g.fillRect(0, 0, m.x0, m.h);
+    g.fillStyle = '#191919';
+    g.fillRect(0, 0, m.x0, TL_RULER);
+    g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+    g.textAlign = 'left';
+    g.textBaseline = 'middle';
+    g.fillStyle = '#a9afb9';
+    g.fillText('轨道', 9, TL_RULER / 2);
+    rows.forEach(function (row, i) {
+      const y = TL_RULER + i * TL_LANE;
+      if (row.kind === 'mod') {
+        g.fillStyle = MOD_COLORS[row.mod.kind];
+        g.fillText(MOD_LABELS[row.mod.kind] + ' · ' + row.mod.prop, 22, y + TL_LANE / 2, m.x0 - 28);
+        return;
+      }
+      if (row.kind === 'camera') {
+        if (selected.has('camera')) {
+          g.fillStyle = '#383838'; g.fillRect(0, y, m.x0, TL_LANE);
+        }
+        g.fillStyle = selected.has('camera') ? '#ff0' : '#fff';
+        g.font = '13.333333px FZXS, sans-serif';
+        g.fillText(trackLabel('camera'), 9, y + TL_LANE / 2, m.x0 - 38);
+        drawGutterChip(g, m.x0 - 25, y + TL_LANE / 2 - 8, row.host.movable ? 'eye' : 'eye-off', row.host.movable);
+        return;
+      }
+      const isTween = row.kind === 'tw';
+      const isArena = !isTween && row.host === state.arena;
+      const bones = row.items ? row.items.map(function (it) { return it.b; }) : null;
+      const active = isTween ? row.clips.some(clip => tweenIsSelected(row.key, clip.index)) :
+        isArena ? arenaSelected : bones ? bones.some(function (b) { return selected.has(b.id); }) : false;
+      if (active) {
+        g.fillStyle = '#191900';
+        g.fillRect(0, y, m.x0, TL_LANE);
+      }
+      let label;
+      if (isTween) {
+        const props = row.host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(row.host);
+        label = props.find(function ([key]) { return key === row.tw.prop; })?.[1] || row.tw.prop;
+      } else if (isArena) {
+        label = trackLabel('arena');
+      } else if (row.soul) {
+        label = trackLabel('soul');
+      } else {
+        label = trackLabel(row.lane);
+      }
+      const allHidden = bones?.length && bones.every(function (b) { return b.hidden; });
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+      g.fillStyle = active ? '#ff0' : isTween ? '#b0b8c4' : (allHidden ? '#7b828d' : '#e0e5ec');
+      g.fillText(label, isTween ? 22 : 9, y + TL_LANE / 2, m.x0 - (isTween ? 28 : 54));
+      /* 轨道级「显 / 独」：控制该轨道上全部对象 */
+      if (bones && !isArena && !row.soul) {
+        drawGutterChip(g, m.x0 - 46, y + TL_LANE / 2 - 8, allHidden ? 'eye-off' : 'eye', !allHidden);
+        drawGutterChip(g, m.x0 - 22, y + TL_LANE / 2 - 8, 'headphones', bones.some(b => b.solo));
+      }
+      g.fillStyle = '#303030';
+      g.fillRect(0, y + TL_LANE - 1, m.x0, 1);
+    });
+    g.fillStyle = '#494949';
+    g.fillRect(m.x0 - 1, 0, 1, m.h);
+  }
+
+  function drawAbMark(g, x, label, m) {
+    if (x < -12 || x > m.w + 12) return;
+    g.fillStyle = '#ffffff';
+    g.beginPath();
+    g.moveTo(x, TL_RULER - 1);
+    g.lineTo(x + 4, TL_RULER - 6);
+    g.lineTo(x - 4, TL_RULER - 6);
+    g.closePath();
+    g.fill();
+    g.font = '9px FZXS, Consolas, monospace';
+    g.textAlign = 'left';
+    g.textBaseline = 'middle';
+    g.fillText(label, x + 5, TL_RULER - 6);
+  }
+
+  /* ---------------- 时间轴交互 ---------------- */
+  const TL_EDGE = 5;
+
+  function drawTimelineAnnotations(g, m) {
+    if (TL_RULER === TL_TICKS) return;
+    g.fillStyle = '#252a34';
+    g.fillRect(0, TL_TICKS, m.w, TL_LABEL_HEIGHT);
+    g.font = '10px FZXS, sans-serif';
+    g.textAlign = 'left';
+    g.textBaseline = 'middle';
+    g.fillStyle = '#b8bfce';
+    g.fillText('标签', 9, TL_TICKS + TL_LABEL_HEIGHT / 2);
+    g.save();
+    g.beginPath();
+    g.rect(m.x0, TL_TICKS, m.w - m.x0, TL_LABEL_HEIGHT);
+    g.clip();
+    for (const marker of state.markers || []) {
+      if (marker.frame > m.total) break;
+      const x = tlX(marker.frame, m);
+      if (x < m.x0 - 130 || x > m.w) continue;
+      const width = Math.min(125, g.measureText(marker.label).width + 13);
+      g.fillStyle = '#46402e';
+      tlRect(g, x - 4, TL_TICKS + 1, width, TL_LABEL_HEIGHT - 2);
+      g.fill();
+      g.fillStyle = '#ffda8a';
+      diamond(g, x, TL_TICKS + TL_LABEL_HEIGHT / 2, 3, '#ffda8a', '#ffda8a');
+      g.fillText(marker.label, x + 6, TL_TICKS + TL_LABEL_HEIGHT / 2, width - 11);
+    }
+    g.restore();
+    const playheadX = tlX(curTime, m);
+    if (playheadX >= m.x0 && playheadX <= m.x1) {
+      g.fillStyle = '#f2f6ff';
+      g.fillRect(Math.round(playheadX), TL_TICKS, 1, TL_LABEL_HEIGHT);
+    }
+  }
+
+  const markerDialog = $('timeline-marker-dialog');
+  const markerForm = $('timeline-marker-form');
+  let editingMarker = null;
+
+  function openTimelineMarker(marker = null) {
+    editingMarker = marker;
+    const fields = markerForm.elements;
+    configureTimeInput(fields.frame, marker?.frame ?? Math.round(curTime), 0, 0, timelineTotal());
+    fields.label.value = marker?.label ?? '';
+    $('timeline-marker-delete').hidden = !marker;
+    markerDialog.showModal();
+    fields.label.focus();
+  }
+
+  function saveTimelineAnnotations() {
+    drawTimeline();
+    save();
+  }
+
+  $('tl-add-marker').onclick = () => openTimelineMarker();
+  $('timeline-marker-cancel').onclick = () => markerDialog.close();
+  $('timeline-marker-delete').onclick = () => {
+    if (!editingMarker) return;
+    pushUndo();
+    state.markers = state.markers.filter(marker => marker !== editingMarker);
+    markerDialog.close();
+    saveTimelineAnnotations();
+  };
+  markerForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const frame = readTimeValue(markerForm.elements.frame.value);
+    const label = markerForm.elements.label.value.trim();
+    if (!label || !Number.isSafeInteger(frame) || frame < 0 || frame > timelineTotal()) return;
+    pushUndo();
+    state.markers = [...(state.markers || []).filter(marker => marker !== editingMarker && marker.frame !== frame),
+      { frame, label }].sort((a, b) => a.frame - b.frame);
+    markerDialog.close();
+    saveTimelineAnnotations();
+  });
+
+  const beatDialog = $('timeline-beat-dialog');
+  const beatForm = $('timeline-beat-form');
+  const beatError = $('timeline-beat-error');
+
+  $('tl-beats').onclick = () => {
+    $('timeline-beat-help').textContent = '每行输入「开始时间（' + timeUnitLabel() +
+      '） BPM」。第一行也可只填 BPM，从 0 开始。清空列表恢复 120 BPM。';
+    const list = beatForm.elements.tempos;
+    list.placeholder = '0 120' + String.fromCharCode(10) + timeInputValue(480) + ' 150';
+    list.value = (state.tempos || []).map(tempo => timeInputValue(tempo.frame) + ' ' + tempo.bpm).join(String.fromCharCode(10));
+    beatError.textContent = '';
+    beatDialog.showModal();
+  };
+  $('timeline-beat-cancel').onclick = () => beatDialog.close();
+  beatForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const tempos = [];
+    const lines = beatForm.elements.tempos.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    for (const [index, line] of lines.entries()) {
+      const values = line.split(/[\s,，]+/).map(Number);
+      const [position, bpm] = index === 0 && values.length === 1 ? [0, values[0]] : values;
+      const frame = timeUnit() === 'beats' ? Math.round(tempoCoordinate(position, true, tempos)) : readTimeValue(position);
+      if (values.length > 2 || !Number.isSafeInteger(frame) || frame < 0 || frame > timelineTotal() ||
+          !Number.isFinite(bpm) || bpm < 1 || bpm > 600 || (index && frame <= tempos[index - 1].frame)) {
+        beatError.textContent = '第 ' + (index + 1) + ' 行无效。开始时间需递增，BPM 范围为 1–600。';
+        return;
+      }
+      tempos.push({ frame, bpm });
+    }
+    pushUndo();
+    state.tempos = tempos;
+    beatDialog.close();
+    saveTimelineAnnotations();
+  });
+
+  const timelineSnapPreference = 'uteu_timeline_snap';
+  const timelineSnapToggle = $('tl-snap');
+  try { timelineSnapToggle.checked = localStorage.getItem(timelineSnapPreference) !== 'false'; } catch {}
+  timelineSnapToggle.addEventListener('change', () => {
+    try { localStorage.setItem(timelineSnapPreference, String(timelineSnapToggle.checked)); } catch {}
+  });
+
+  const snapTargetControls = [...document.querySelectorAll('[data-snap-target]')];
+  const snapTargetPreference = 'uteu_timeline_snap_targets';
+  const snapTargets = {};
+  try { Object.assign(snapTargets, JSON.parse(localStorage.getItem(snapTargetPreference)) || {}); } catch {}
+  for (const input of snapTargetControls) {
+    const key = input.dataset.snapTarget;
+    input.checked = snapTargets[key] !== false;
+    input.addEventListener('change', () => {
+      snapTargets[key] = input.checked;
+      try { localStorage.setItem(snapTargetPreference, JSON.stringify(snapTargets)); } catch {}
+    });
+  }
+  document.addEventListener('pointerdown', event => {
+    const menu = $('tl-snap-menu');
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  });
+
+  function timelineElementEdges(exclude, clip) {
+    const points = new Set();
+    for (const row of twRows()) {
+      if (row.kind === 'lane') {
+        for (const item of row.items) {
+          if (exclude.has(item.b.id) || exclude.has(item.b.emissionRoot)) continue;
+          points.add(item.t);
+          if (Number.isFinite(item.end)) points.add(item.end);
+        }
+      } else if (row.kind === 'tw' && !exclude.has(row.host.id)) {
+        for (const item of row.clips) {
+          if (item.tw === clip) continue;
+          const { s, e } = twTimes(item.tw, row.host);
+          points.add(s);
+          points.add(e);
+        }
+      } else if (row.kind === 'mod' && !exclude.has(row.host.id) && row.mod !== clip) {
+        const { s, e } = modTimes(row);
+        points.add(s);
+        points.add(e);
+      }
+    }
+    return points;
+  }
+
+  function tlSnap(t, excludeId, m, off, edges = [0], clip = null) {
+    if (off || !timelineSnapToggle.checked) return Math.round(t);
+    const excluded = excludeId instanceof Set ? excludeId : new Set(excludeId == null ? [] : [excludeId]);
+    const limit = 6 / m.ppf;
+    function closest(points) {
+      const sorted = [...points].sort((a, b) => a - b);
+      let best = null, distance = limit + Number.EPSILON;
+      for (const offset of edges) {
+        const edge = t + offset;
+        let lo = 0, hi = sorted.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (sorted[mid] < edge) lo = mid + 1;
+          else hi = mid;
+        }
+        for (const target of [sorted[lo - 1], sorted[lo]]) {
+          const delta = Math.abs(target - edge);
+          if (delta < distance) { best = target - offset; distance = delta; }
+        }
+      }
+      return best;
+    }
+    const points = snapTargets.elements !== false ? timelineElementEdges(excluded, clip) : new Set();
+    if (snapTargets.markers !== false) {
+      for (const marker of state.markers || []) if (marker.frame <= m.total) points.add(marker.frame);
+    }
+    const aligned = closest(points);
+    if (aligned !== null) return Math.round(aligned);
+    const guides = [];
+    if (snapTargets.playhead !== false) guides.push(curTime);
+    if (snapTargets.loop !== false) {
+      if (abA != null) guides.push(abA);
+      if (abB != null) guides.push(abB);
+    }
+    if (timeUnit() !== 'beats' && snapTargets.grid !== false) {
+      guides.push(0, m.total);
+      for (const offset of edges) guides.push(Math.round((t + offset) / 60) * 60);
+    }
+    const guide = closest(guides);
+    if (guide !== null) return Math.round(guide);
+    if (timeUnit() === 'beats' && snapTargets.beatGrid !== false) {
+      const step = beatGridStep(m);
+      let best = t, distance = Infinity;
+      for (const offset of edges) {
+        const edge = t + offset;
+        const beat = Math.round(tempoCoordinate(edge) / step) * step;
+        const frame = beatGridFrame(beat);
+        const delta = Math.abs(frame - edge);
+        if (delta < distance) { best = frame - offset; distance = delta; }
+      }
+      return Math.round(best);
+    }
+    return Math.round(t);
+  }
+
+  function blasterMarkers(b, m) {
+    const { squeeze, retreat, fade } = blasterAlarms(b);
+    const phases = [
+      ['time', 0, '生', '生成帧', '#e2e8f0'],
+      ['moveTime', twBase(b, 'moveTime'), '移', '移动帧数', '#86d3ff'],
+      ['pause', squeeze, '等', '移动完成后的等待帧数', '#c3a9ff'],
+      ['releaseStay', retreat, '留', '开火后停留帧数', '#ffce78'],
+      ['duration', fade, '淡', '退场至光束淡出的帧数', '#fc9da9']
+    ];
+    let last = -Infinity;
+    const markers = phases.map(([key, offset, icon, label, color]) => {
+      const frame = b.time + offset;
+      const anchor = tlX(frame, m);
+      return { key, frame, anchor, icon, label, color };
+    }).filter((marker) => marker.anchor >= m.x0 - 0.5 && marker.anchor <= m.x1 + 0.5);
+    const right = m.x1 - 7;
+    return markers.map((marker, i) => {
+      const x = clamp(marker.anchor, Math.max(last + 15, m.x0 + 7), right - 15 * (markers.length - i - 1));
+      last = x;
+      return { ...marker, x };
+    });
+  }
+
+  function drawBlasterBar(g, m, b, y, h, dimmed) {
+    const x = tlX(b.time, m);
+    const end = tlX(boneEnd(b), m);
+    const fade = Math.min(end, tlX(b.time + blasterAlarms(b).fade, m));
+    const fire = tlX(b.time + blasterAlarms(b).fire, m);
+    const picked = selected.has(b.id);
+    const center = y + h / 2;
+    g.save();
+    g.globalAlpha = dimmed ? 0.3 : 1;
+    g.fillStyle = picked ? '#345a77' : '#26394b';
+    g.fillRect(x, y, fade - x, h);
+    if (end > fade) {
+      const tail = g.createLinearGradient(fade, 0, end, 0);
+      tail.addColorStop(0, 'rgba(143,164,195,0.50)');
+      tail.addColorStop(1, 'rgba(143,164,195,0.07)');
+      g.fillStyle = tail;
+      g.fillRect(fade, y, end - fade, h);
+      g.strokeStyle = 'rgba(170,193,224,0.55)';
+      g.setLineDash([3, 3]);
+      g.strokeRect(fade, y + 0.5, end - fade, Math.max(0, h - 1));
+      g.setLineDash([]);
+    }
+    if (picked) {
+      g.strokeStyle = '#7fd4ff';
+      g.strokeRect(x, y + 0.5, fade - x, Math.max(0, h - 1));
+    }
+    g.fillStyle = '#ffce78';
+    if (fire < end) g.fillRect(fire, y, 2, h);
+    for (const marker of blasterMarkers(b, m)) {
+      if (marker.anchor > end) continue;
+      g.strokeStyle = marker.color;
+      g.beginPath();
+      g.moveTo(marker.anchor, y + h);
+      g.lineTo(marker.x, y + h);
+      g.stroke();
+      g.fillStyle = marker.color;
+      tlRect(g, marker.x - 6, y, 12, h);
+      g.fill();
+      if (h >= 9) {
+        g.font = '9px FZXS, sans-serif';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillStyle = '#111923';
+        g.fillText(marker.icon, marker.x, center);
+      }
+    }
+    g.restore();
+  }
+
+  function tlHit(p, m) {
+    const tf = tlTimeAtF(p.x, m);
+    const phX = tlX(curTime, m);
+    const lane = Math.floor((p.y - TL_RULER) / TL_LANE);
+    if (p.x < m.x0 - 4) {
+      const row = twRows()[lane];
+      if (!row) return { type: 'gutter' };
+      if (row.kind === 'mod') return { type: 'modLabel', row };
+      if (row.kind === 'tw') return { type: 'twLabel', row: row };
+      if (row.kind === 'camera') return { type: p.x >= m.x0 - 26 ? 'cameraVis' : 'cameraBar', row };
+      if (row.host === state.arena) return { type: 'arenaBar', row: row };
+      const cy = TL_RULER + lane * TL_LANE + TL_LANE / 2;
+      if (!row.soul && Math.abs(p.y - cy) <= 8) {
+        if (p.x >= m.x0 - 22 && p.x <= m.x0 - 2) return { type: 'laneSolo', row: row };
+        if (p.x >= m.x0 - 46 && p.x <= m.x0 - 26) return { type: 'laneVis', row: row };
+      }
+      return { type: 'laneLabel', row: row };
+    }
+    if (p.y >= TL_TICKS && p.y < TL_RULER && p.x >= m.x0) {
+      const marker = (state.markers || []).find(item => {
+        const dx = p.x - tlX(item.frame, m);
+        return item.frame <= m.total && dx >= -5 && dx <= Math.min(121, item.label.length * 9 + 7);
+      });
+      if (marker) return { type: 'timelineMarker', marker };
+    }
+    /* 尺子区域：播放头优先，其余定位 */
+    if (p.y < TL_RULER) {
+      if (Math.abs(p.x - phX) <= 4) return { type: 'playhead' };
+      return { type: 'ruler', t: clamp(Math.round(tf), 0, m.total) };
+    }
+    const rows = twRows();
+    if (lane >= 0 && lane < rows.length) {
+      const row = rows[lane];
+      if (row.kind === 'mod') {
+        const time = modTimes(row);
+        const left = tlX(time.s, m), right = tlX(time.e, m);
+        const reach = Math.min(TL_EDGE, Math.max(2, (right - left) / 3));
+        const start = Math.abs(p.x - left), end = Math.abs(p.x - right);
+        if (Math.min(start, end) <= reach) return { type: start < end ? 'modL' : 'modR', row };
+        if (p.x >= left && p.x <= right) return { type: 'modBar', row };
+        return { type: 'empty', t: clamp(Math.round(tf), 0, m.total) };
+      }
+      /* 缓动子轨：块体 / 两端 */
+      if (row.kind === 'tw') {
+        let nearest = null;
+        for (const clip of row.clips) {
+          const time = twTimes(clip.tw, row.host);
+          const x0 = tlX(time.s, m), x1 = tlX(time.e, m);
+          const start = Math.abs(p.x - x0), end = Math.abs(p.x - x1);
+          const reach = Math.min(TL_EDGE, Math.max(2, (x1 - x0) / 3));
+          const target = { ...row, ...clip };
+          const distance = Math.min(start, end);
+          if (distance <= reach && (!nearest || distance < nearest.distance)) {
+            nearest = { type: start < end ? 'twL' : 'twR', row: target, distance };
+          }
+          if (p.x > x0 + reach && p.x < x1 - reach) return { type: 'twBar', row: target };
+        }
+        return nearest || { type: 'empty', t: clamp(Math.round(tf), 0, m.total), row };
+      }
+      if (row.kind === 'bone') {
+        return { type: 'arenaBar', row: row };
+      }
+      if (row.kind === 'camera') return { type: 'cameraBar', row };
+      for (let k = row.items.length - 1; k >= 0; k--) {
+        const b = row.items[k].b;
+        if (b.kind === 'camera') {
+          if (Math.abs(p.x - tlX(b.time, m)) <= 7) return { type: 'bar', bone: b };
+          continue;
+        }
+        if (b.kind === 'blaster') {
+          const y = TL_RULER + lane * TL_LANE + 1.5;
+          const marker = blasterMarkers(b, m).find((mark) => mark.anchor <= tlX(boneEnd(b), m) && Math.abs(p.x - mark.x) <= 6 &&
+            p.y >= y && p.y <= y + TL_LANE - 3);
+          if (marker) return { type: 'blasterMarker', bone: b, marker };
+          if (tf >= b.time && tf <= boneEnd(b)) return { type: 'bar', bone: b };
+          continue;
+        }
+        const duration = timelineBarDuration(b);
+        const end = row.soul ? row.items[k].end : duration >= 0 ? b.time + duration : m.total;
+        if (tf >= b.time && tf <= end) {
+          if (row.soul) {
+            const start = tlX(b.time, m);
+            const atStart = k > 0 && p.x - start <= TL_EDGE;
+            const index = k + (!atStart && k + 1 < row.items.length ? 1 : 0);
+            if (index === 0) return { type: 'fixedSoul', bone: b, t: tlTimeAt(p.x, m) };
+            const boundary = row.items[index];
+            if (b.emissionRoot != null || boundary.b.emissionRoot != null) {
+              return { type: 'fixedSoul', bone: b, t: tlTimeAt(p.x, m) };
+            }
+            return { type: 'soulBoundary', bone: b, boundary: boundary.b,
+              min: row.items[index - 1].t + 1, max: Math.min(m.total, row.items[index + 1]?.t ?? m.total) - 1 };
+          }
+          const x0 = tlX(b.time, m), x1 = tlX(end, m);
+          if (!row.soul && !isEmitter(b) && b.kind !== 'presetInstance' && (x1 - x0 >= 14 || b.kind === 'audio' && duration >= 0)) {
+            const edge = Math.min(TL_EDGE, (x1 - x0) / 3);
+            if (p.x - x0 <= edge) return { type: 'trimL', bone: b };
+            if (x1 - p.x <= edge && (b.kind !== 'audio' || duration >= 0)) return { type: 'trimR', bone: b };
+          }
+          return { type: 'bar', bone: b };
+        }
+      }
+    }
+    if (Math.abs(p.x - phX) <= 4) return { type: 'playhead' };
+    return { type: 'empty', t: clamp(Math.round(tf), 0, m.total) };
+  }
+
+  function tlCursor(p, m) {
+    const hit = tlHit(p, m);
+    let c = 'default';
+    if (['bar', 'ruler', 'arenaBar', 'twBar', 'modBar'].includes(hit.type)) c = 'grab';
+    if (hit.type === 'modL' || hit.type === 'modR') c = 'ew-resize';
+    else if (hit.type === 'soulBoundary' || hit.type === 'blasterMarker' || hit.type === 'trimL' || hit.type === 'trimR' ||
+      hit.type === 'playhead' || hit.type === 'twL' || hit.type === 'twR') c = 'ew-resize';
+    else if (hit.type === 'laneLabel') c = hit.row.soul ? 'pointer' : 'grab';
+    else if (gutterTips[hit.type]) c = 'pointer';
+    if (tlDrag && tlDrag.mode === 'twBody') c = 'grabbing';
+    if (tlDrag && tlDrag.mode === 'bar') c = 'grabbing';
+    if (tlDrag && tlDrag.mode === 'blasterMarker') c = 'ew-resize';
+    if (tlDrag && tlDrag.mode === 'soulBoundary') c = 'ew-resize';
+    tlCv.style.cursor = tlRuler.style.cursor = tlDrag ? (tlDrag.dropKey ? 'copy' : c) : c;
+  }
+
+  /* 悬停色条时显示骨头信息 */
+  const gutterTips = { laneVis: '显示或隐藏整条轨道', laneSolo: '独奏整条轨道', cameraVis: '允许或禁止拖动摄像机' };
+  function showTlTip(p, m) {
+    const hit = tlHit(p, m);
+    if (gutterTips[hit.type]) {
+      const rect = tlCv.getBoundingClientRect();
+      tlTip.textContent = gutterTips[hit.type];
+      tlTip.style.display = 'block';
+      tlTip.style.left = Math.max(4, Math.min(rect.left + p.x + 14, innerWidth - tlTip.offsetWidth - 8)) + 'px';
+      tlTip.style.top = Math.max(4, rect.top + p.y - tlTip.offsetHeight - 8) + 'px';
+      return;
+    }
+    if (hit.type === 'twBar' || hit.type === 'twL' || hit.type === 'twR') {
+      const row = hit.row;
+      const tt = twTimes(row.tw, row.host);
+      const lines = [];
+      lines.push((row.host === state.arena ? 'Arena' : '#' + row.host.id) + ' · ' + row.tw.prop + ' → ' + fmt(row.tw.to));
+      const startLabel = row.host === state.arena ? '开始时间' : '延迟';
+      lines.push(timeText(tt.s) + '–' + timeText(tt.e) + '（' + timeText(row.tw.dur, tt.s) +
+        (row.tw.delay ? '，' + startLabel + ' ' + timeText(row.tw.delay, twHostStart(row.host)) : '') + '）');
+      lines.push(row.tw.type + '.' + row.tw.ease + ' · 点菱形跳帧 · 拖菱形改起止帧 · 双击编辑');
+      tlTip.innerHTML = lines.join('<br>');
+      tlTip.style.display = 'block';
+      const cr = tlCv.getBoundingClientRect();
+      const tw2 = tlTip.offsetWidth, th2 = tlTip.offsetHeight;
+      let x = cr.left + p.x + 14;
+      let y = cr.top + p.y + 16;
+      if (x + tw2 > window.innerWidth - 8) x = cr.left + p.x - tw2 - 10;
+      if (y + th2 > window.innerHeight - 8) y = cr.top + p.y - th2 - 10;
+      tlTip.style.left = Math.max(4, x) + 'px';
+      tlTip.style.top = Math.max(4, y) + 'px';
+      return;
+    }
+    if (!['bar', 'trimL', 'trimR', 'blasterMarker', 'soulBoundary', 'fixedSoul'].includes(hit.type)) {
+      tlTip.style.display = 'none';
+      return;
+    }
+    const b = hit.bone;
+    const rows = [];
+    const duration = timelineBarDuration(b);
+    rows.push('#' + b.id + ' · type ' + b.type + ' · ' +
+      (duration >= 0 ? timeText(b.time) + '–' + timeText(boneEnd(b)) + '（' + timeText(duration, b.time) + '）' : timeText(b.time) + '–∞'));
+    if (b.kind === 'blaster') {
+      rows.push('目标 (' + fmt(b.x + twBase(b, 'targetX')) + ', ' + fmt(b.y + twBase(b, 'targetY')) +
+        ') · ' + fmt(twBase(b, 'targetAngle')) + '°');
+    } else rows.push('(' + fmt(b.x) + ', ' + fmt(b.y) + ') · L' + fmt(b.length) + ' · ' + fmt(b.angle) + '°');
+    const xt = xTw(b), yt = yTw(b);
+    if (xt) {
+      rows.push('x 缓动 ' + xt.type + '.' + xt.ease + ' · ' + timeText(xt.dur, b.time + xt.delay) + ' · → ' +
+        fmt(xt.to) + (xt.delay ? ' · 延迟 ' + timeText(xt.delay, b.time) : ''));
+    }
+    if (yt) {
+      rows.push('y 缓动 ' + yt.type + '.' + yt.ease + ' · ' + timeText(yt.dur, b.time + yt.delay) + ' · → ' +
+        fmt(yt.to) + (yt.delay ? ' · 延迟 ' + timeText(yt.delay, b.time) : ''));
+    }
+    const hsT = twBase(b, 'hspeed'), vsT = twBase(b, 'vspeed');
+    if (hsT || vsT) rows.push('速度 (' + fmt(hsT) + ', ' + fmt(vsT) + ') px/帧');
+    if (b.auto_destroy) rows.push('撞即销毁');
+    if (b.tws && b.tws.length) {
+      rows.push('队列 ' + boneTweenSummary(b));
+    }
+    if (hit.marker) {
+      rows.splice(0, rows.length, hit.marker.label + ' ' + timeText(twBase(b, hit.marker.key), hit.marker.key === 'time' ? 0 : b.time),
+        '拖动调整 · 点击跳到 ' + timeText(hit.marker.frame));
+    }
+    if (isSoul(b)) {
+      rows.splice(0, rows.length, OBJECT_LABELS[b.kind]);
+      if (hit.boundary) rows.push('拖动调整切换时间（' + timeText(hit.boundary.time) + '）');
+    }
+    tlTip.innerHTML = rows.join('<br>');
+    tlTip.style.display = 'block';
+    const cr = tlCv.getBoundingClientRect();
+    const tw = tlTip.offsetWidth, th = tlTip.offsetHeight;
+    let x = cr.left + p.x + 14;
+    let y = cr.top + p.y + 16;
+    if (x + tw > window.innerWidth - 8) x = cr.left + p.x - tw - 10;
+    if (y + th > window.innerHeight - 8) y = cr.top + p.y - th - 10;
+    tlTip.style.left = Math.max(4, x) + 'px';
+    tlTip.style.top = Math.max(4, y) + 'px';
+  }
+
+  function tlClampTime(t, lo, hi) { return clamp(Math.round(t), Math.floor(lo), Math.ceil(hi)); }
+
+  function updateTimeUI() {
+    $('tl-unit').value = timeUnit();
+    $('tl-snap-beat-grid').hidden = timeUnit() !== 'beats';
+    $('tl-snap-second-grid').hidden = timeUnit() === 'beats';
+    $('tl-zoom-v').textContent = timeText(tlMetrics().viewSpan, tlOffset);
+    $('tl-time').textContent = 't = ' + (timeUnit() === 'frames' ? Math.round(curTime) : timeText(Math.round(curTime)));
+    configureTimeInput($('tl-total'), timelineTotal(), 0, 10, 60000);
+    configureTimeInput($('tl-goto'), Math.round(curTime), 0, 0, timelineTotal());
+  }
+
+  function clampTimelineToWorkspace() {
+    const total = timelineTotal();
+    tlZoom = Math.min(tlZoom, total);
+    curTime = clamp(curTime, 0, total);
+    if (abA != null) abA = Math.min(abA, total);
+    if (abB != null) abB = Math.min(abB, total);
+    if (abA != null && abB != null && abB <= abA) abB = null;
+    tlMetrics();
+    syncZoomUI();
+    refreshAbUI();
+  }
+
+  function applyTlTotal(value) {
+    const parsed = readTimeValue(value);
+    const total = Number.isFinite(parsed) ? clamp(parsed, 10, 60000) : DEFAULT_TIMELINE_TOTAL;
+    $('tl-total').value = timeInputValue(total);
+    if (total === timelineTotal()) return;
+    pushUndo();
+    state.total = total;
+    clampTimelineToWorkspace();
+    renderAll();
+    save();
+  }
+
+  function seek(t) {
+    curTime = clamp(Math.round(t), 0, timelineTotal());
+    updateTimeUI();
+    syncInputs(false);
+    draw();
+    drawTimeline();
+  }
+
+  function syncZoomUI() {
+    const { total, viewSpan } = tlMetrics();
+    const zoom = Math.log(tlZoom * 2) / Math.log(total * 2);
+    $('tl-zoom').value = String(Math.round(zoom * 1000));
+    $('tl-zoom-v').textContent = timeText(viewSpan, tlOffset);
+  }
+
+  function zoomTimeline(value, x, m) {
+    const frame = tlTimeAtF(x, m);
+    tlZoom = clamp(value, 0.5, m.total);
+    const ppf = m.span / Math.max(1, Math.round(m.total / tlZoom));
+    tlOffset = frame - (x - m.x0) / ppf;
+    syncZoomUI();
+    drawTimeline();
+  }
+
+  function refreshAbUI() {
+    $('tl-set-a').textContent = abA == null ? 'A: –' : 'A: ' + timeText(abA);
+    $('tl-set-b').textContent = abB == null ? 'B: –' : 'B: ' + timeText(abB);
+    $('tl-clear-ab').disabled = !(abA != null && abB != null && abB > abA);
+  }
+
+  function playRange() {
+    const total = timelineTotal();
+    if (abA != null && abB != null && abB > abA) return { a: clamp(abA, 0, total), b: clamp(abB, 0, total) };
+    return { a: 0, b: total };
+  }
+
+  let soulPreview = null;
+  const soulKeys = new Set();
+  const playingAudio = new Map();
+  const gmSoundFiles = {
+    snd_exclamation: 'snd_exclamation.wav', snd_bone_out: 'snd_bone_out.wav',
+    snd_gb_charge: 'snd_gb_charge.wav', snd_gb_release: 'snd_gb_release.wav', snd_dong: 'snd_dong.ogg'
+  };
+  const effectVoices = new Map();
+  let lastEffectFrame = null;
+
+  function stopGameEffect(name) {
+    const voices = effectVoices.get(name);
+    if (!voices) return;
+    for (const audio of voices) audio.pause();
+    effectVoices.delete(name);
+  }
+
+  function playGameEffect(name, restart = false) {
+    if (restart) stopGameEffect(name);
+    if (!effectVoices.has(name)) effectVoices.set(name, new Set());
+    const voices = effectVoices.get(name);
+    const audio = new Audio(gmAssetRoot + gmSoundFiles[name]);
+    audio.playbackRate = playSpeed;
+    voices.add(audio);
+    const done = () => {
+      voices.delete(audio);
+      if (!voices.size && effectVoices.get(name) === voices) effectVoices.delete(name);
+    };
+    audio.addEventListener('ended', done, { once: true });
+    audio.addEventListener('error', done, { once: true });
+    audio.play().catch(done);
+  }
+
+  function resetGameEffects() {
+    for (const name of effectVoices.keys()) stopGameEffect(name);
+    lastEffectFrame = null;
+  }
+
+  function syncGameEffects(objects) {
+    const previous = lastEffectFrame ?? curTime - 0.001;
+    const cues = [];
+    const cue = (time, name, restart) => {
+      if (time > previous && time <= curTime) cues.push({ time, name, restart });
+    };
+    for (const b of objects) {
+      if (b.kind === 'boneWall') {
+        cue(b.time, 'snd_exclamation', true);
+        cue(b.time + b.pause, 'snd_bone_out');
+      } else if (b.kind === 'blaster') {
+        const { charge, fire } = blasterAlarms(b);
+        cue(b.time + charge, 'snd_gb_charge', true);
+        cue(b.time + fire, 'snd_gb_release', true);
+      }
+    }
+    cues.sort((a, b) => a.time - b.time);
+    for (const item of cues) playGameEffect(item.name, item.restart);
+    lastEffectFrame = curTime;
+  }
+
+  function stopPreviewAudio(id) {
+    const voice = playingAudio.get(id);
+    voice.audio.pause();
+    URL.revokeObjectURL(voice.url);
+    playingAudio.delete(id);
+  }
+
+  function syncPreviewAudio(objects) {
+    const active = new Set();
+    for (const b of objects) {
+      if (b.kind !== 'audio') continue;
+      const asset = findMediaAsset(b);
+      if (!asset) continue;
+      active.add(b.id);
+      let voice = playingAudio.get(b.id);
+      if (!voice) {
+        const url = URL.createObjectURL(typedMediaBlob(asset));
+        voice = { url, audio: new Audio(url), waiting: false, started: false };
+        playingAudio.set(b.id, voice);
+      }
+      const audio = voice.audio;
+      const elapsed = (curTime - b.time + audioInFrame(b)) / 60;
+      if (audio.readyState < 1) continue;
+      if (elapsed >= audio.duration) {
+        audio.pause();
+        continue;
+      }
+      if (!voice.started || Math.abs(audio.currentTime - elapsed) > 0.15) audio.currentTime = elapsed;
+      voice.started = true;
+      audio.playbackRate = playSpeed;
+      if (audio.paused && !voice.waiting && !voice.failed) {
+        voice.waiting = true;
+        audio.play().catch(() => { voice.failed = true; }).finally(() => { voice.waiting = false; });
+      }
+    }
+    for (const id of playingAudio.keys()) if (!active.has(id)) stopPreviewAudio(id);
+  }
+
+  // 参照 battle_soul_red/blue 的 Step 事件和 Player_CustomInitialData 的初始速度。
+  const soulGravity = {
+    0: { x: 1, y: 0, jump: 'ArrowLeft' }, 90: { x: 0, y: -1, jump: 'ArrowDown' },
+    180: { x: -1, y: 0, jump: 'ArrowRight' }, 270: { x: 0, y: 1, jump: 'ArrowUp' }
+  };
+
+  function confineSoul(point, arena) {
+    const local = arenaLocal(arena, point.x, point.y);
+    const unit = rotatePoint(1, 0, arena.angle);
+    // 工程用精灵四个轴向边缘点测战斗框，精灵宽高均为 16。
+    const inset = 8 * Math.max(Math.abs(unit.x), Math.abs(unit.y));
+    return arenaWorld(arena, clamp(local.x, -arena.left + inset, arena.right - inset),
+      clamp(local.y, -arena.up + inset, arena.down - inset));
+  }
+
+  function firstPlatformContact(start, travel, platforms) {
+    let first = null;
+    for (const platform of platforms) {
+      const pose = platform.view;
+      const angle = -pose.angle;
+      const local = rotatePoint(start.x - pose.x, start.y - pose.y, -angle);
+      const velocity = rotatePoint(travel.x, travel.y, -angle);
+      const limits = { x: pose.length / 2 + 5, y: 8 };
+      let entry = -Infinity, exit = Infinity;
+      for (const axis of ['x', 'y']) {
+        const speed = velocity[axis];
+        if (Math.abs(speed) < 1e-8) {
+          if (Math.abs(local[axis]) > limits[axis]) entry = Infinity;
+          continue;
+        }
+        const min = (-limits[axis] - local[axis]) / speed;
+        const max = (limits[axis] - local[axis]) / speed;
+        entry = Math.max(entry, Math.min(min, max));
+        exit = Math.min(exit, Math.max(min, max));
+      }
+      if (entry >= -1e-6 && entry <= 1 && entry <= exit && (!first || entry < first.t)) {
+        first = { t: Math.max(0, entry), platform };
+      }
+    }
+    return first;
+  }
+
+  function stepSoul(point, actor, arena, platforms) {
+    if (actor.followBoard && point.board) {
+      point.x += arena.x - point.board.x;
+      point.y += arena.y - point.board.y;
+    }
+    point.board = arena;
+    const horizontal = Number(soulKeys.has('ArrowRight')) - Number(soulKeys.has('ArrowLeft'));
+    const vertical = Number(soulKeys.has('ArrowDown')) - Number(soulKeys.has('ArrowUp'));
+    const speed = soulKeys.has('x') || soulKeys.has('Shift') ? 1 : 2;
+    point.light = clamp(point.light + (speed === 1 ? 0.2 : -0.2), 0, 1);
+    if (actor.kind === 'soulRed') {
+      Object.assign(point, confineSoul({ x: point.x + horizontal * speed, y: point.y + vertical * speed }, arena));
+      return;
+    }
+
+    const gravity = soulGravity[actor.gravityDir] || soulGravity[270];
+    const oldPlatform = point.platform;
+    const support = platforms.find((platform) => platform.b.id === oldPlatform?.id);
+    if (point.jumpState === 0 && support?.b.sticky) {
+      point.x += support.view.x - oldPlatform.x;
+      point.y += support.view.y - oldPlatform.y;
+    }
+    // Step_0：先处理方向键及上升速度，然后沿重力方向移动。
+    if (point.move < 0) point.move += 0.20;
+    if (point.jumpState === 0 && soulKeys.has(gravity.jump)) {
+      point.jumpState = 1;
+      point.move = -5;
+    }
+    const start = confineSoul({ x: point.x + (gravity.y ? horizontal * speed : 0),
+      y: point.y + (gravity.x ? vertical * speed : 0) }, arena);
+    const travel = { x: gravity.x * point.move, y: gravity.y * point.move };
+    const contact = point.move >= 0 ? firstPlatformContact(start, {
+      x: travel.x + gravity.x, y: travel.y + gravity.y
+    }, platforms) : null;
+    const distance = contact ? Math.min(point.move, contact.t * (point.move + 1)) : point.move;
+    const wanted = { x: start.x + gravity.x * distance, y: start.y + gravity.y * distance };
+    const bounded = confineSoul(wanted, arena);
+    Object.assign(point, bounded);
+    const clipped = (wanted.x - bounded.x) * gravity.x + (wanted.y - bounded.y) * gravity.y;
+    const test = { x: bounded.x + gravity.x, y: bounded.y + gravity.y };
+    const testBound = confineSoul(test, arena);
+    const onBoard = (test.x - testBound.x) * gravity.x + (test.y - testBound.y) * gravity.y > 1e-6;
+    // Step_2：支撑检测、松键短跳、下落加速度和落地状态。
+    if (point.jumpState === 1) {
+      if (clipped < -1e-6) {
+        point.move = 0;
+        point.jumpState = 2;
+      } else if (!soulKeys.has(gravity.jump)) {
+        point.move = -1;
+        point.jumpState = 2;
+      } else if (point.move >= 0) {
+        point.jumpState = 2;
+      }
+    }
+    const onPlatform = point.move >= 0 && clipped <= 1e-6 && contact?.platform;
+    if (point.move >= 0 && (onBoard || onPlatform)) {
+      if (point.impact) {
+        if (!state.soulHidden && soulIsVisible(actor)) playGameEffect('snd_dong');
+        point.impact = false;
+      }
+      point.jumpState = 0;
+      point.move = onPlatform ? 0 : 1;
+    } else if (point.jumpState !== 1) {
+      point.jumpState = 2;
+      point.move = point.move <= 10 ? point.move + 0.15 : 10;
+    }
+    point.platform = onPlatform ? { id: onPlatform.b.id, x: onPlatform.view.x, y: onPlatform.view.y } : null;
+  }
+
+  function advanceSoulPreview(objects, dt) {
+    const actor = soulAtTime(curTime);
+    if (soulPreview?.id !== actor.id) {
+      const control = actor.kind === 'soulGravity';
+      const impact = control || (actor.kind === 'soulBlue' && actor.impactSpeed > 0);
+      const position = control || actor === fallbackSoul ? soulPreview || arenaView() :
+        soulPreview && !actor.resetPosition && soulPreview.id !== fallbackSoul.id ? soulPreview : actor;
+      soulPreview = { id: actor.id, x: position.x, y: position.y, move: impact ? (actor.impactSpeed ?? 10) : 0,
+        jumpState: impact ? 2 : 0, impact, frames: 0, light: 0, platform: null };
+    }
+    const point = soulPreview;
+    point.frames += dt;
+    if (point.frames < 1) return;
+    /* 缓动区间内由缓动接管位置，并把模拟位置同步到缓动值，结束后从那里继续受玩家控制 */
+    const soulDt = Math.max(0, curTime - (actor.time || 0));
+    const pinned = (actor.tws || []).some(function (t) {
+      if (!t || (t.prop !== 'x' && t.prop !== 'y')) return false;
+      const span = twSpan(t);
+      return soulDt >= span.s && soulDt <= span.e;
+    });
+    const arena = arenaView();
+    const platforms = actor.kind !== 'soulRed' ? objects.filter((b) => b.kind === 'platform')
+      .map((b) => ({ b, view: boneView(b) })) : [];
+    while (point.frames >= 1) {
+      stepSoul(point, actor, arena, platforms);
+      point.frames--;
+    }
+    /* 走完这一步再钉一次，保证缓动区间内玩家的位移不会叠加到缓动结果上 */
+    if (pinned) {
+      const pose = localObjectPose(actor, soulDt);
+      point.x = pose.x;
+      point.y = pose.y;
+      point.platform = null;
+    }
+  }
+
+  function setPlaying(v) {
+    playing = !!v;
+    $('tl-play').setAttribute('aria-pressed', String(playing));
+    $('tl-play').querySelector('span').textContent = playing ? '暂停' : '播放';
+    playLast = 0;
+    if (!playing) {
+      soulPreview = null;
+      soulKeys.clear();
+      for (const id of playingAudio.keys()) stopPreviewAudio(id);
+      resetGameEffects();
+    }
+    if (playing) {
+      const r = playRange();
+      if (curTime < r.a || curTime >= r.b) curTime = r.a;
+      requestAnimationFrame(playStep);
+    }
+  }
+
+  function playStep(ts) {
+    if (!playing) return;
+    if (!playLast) playLast = ts;
+    const ms = Math.min(100, ts - playLast);
+    playLast = ts;
+    const r = playRange();
+    curTime += ms * 60 / 1000 * playSpeed;
+    if (curTime >= r.b) {
+      if ($('tl-loop').checked) {
+        curTime = r.a;
+        soulPreview = null;
+        for (const id of playingAudio.keys()) stopPreviewAudio(id);
+        resetGameEffects();
+      } else {
+        curTime = r.b;
+        setPlaying(false);
+      }
+    }
+    if (playing) {
+      const previewOn = previewVisibility();
+      const visible = state.bones.filter(b => !b.repeatEffect).concat(emissionSchedule().bones).filter((b) =>
+        previewOn(boneById(b.loopRoot ?? b.emissionRoot) || b) && !b.hidden);
+      const objects = visible.filter((b) => curTime >= b.time && curTime - b.time < objectLifespan(b));
+      advanceSoulPreview(objects, ms * 60 / 1000 * playSpeed);
+      syncPreviewAudio(objects);
+      syncGameEffects(visible);
+    }
+    updateTimeUI();
+    draw();
+    drawTimeline();
+    if (playing) requestAnimationFrame(playStep);
+  }
+
+  function tlPoint(e) {
+    const r = (e.target === tlRuler ? tlRuler : tlCv).getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  function seekNearTimelineEdge(drag, x) {
+    drag.pointerX = x;
+    const m = tlMetrics();
+    seek(tlTimeAt(clamp(x, m.x0, m.x1), m));
+    if (!drag.scrollFrame) {
+      drag.scrollAt = performance.now();
+      drag.scrollFrame = requestAnimationFrame(function tick(now) {
+        drag.scrollFrame = 0;
+        if (tlDrag !== drag) return;
+        const metrics = tlMetrics();
+        const edge = Math.min(32, metrics.span / 4);
+        const pointer = drag.pointerX;
+        const pressure = pointer < metrics.x0 + edge
+          ? -clamp((metrics.x0 + edge - pointer) / edge, 0, 1)
+          : clamp((pointer - metrics.x1 + edge) / edge, 0, 1);
+        const dt = clamp((now - drag.scrollAt) / 1000, 0, 0.05);
+        drag.scrollAt = now;
+        const next = clamp(metrics.off + pressure * metrics.viewSpan * dt,
+          0, Math.max(0, metrics.total - metrics.viewSpan));
+        if (next !== metrics.off) {
+          tlOffset = next;
+          seek(tlTimeAt(clamp(pointer, metrics.x0, metrics.x1), tlMetrics()));
+        }
+        if (pressure && (next !== metrics.off || dt === 0)) drag.scrollFrame = requestAnimationFrame(tick);
+      });
+    }
+  }
+
+  function scrollTimelineWhileDragging(drag, pointer) {
+    drag.pointer = { clientX: pointer.clientX, clientY: pointer.clientY, altKey: pointer.altKey };
+    if (drag.scrollFrame) return;
+    drag.scrollAt = performance.now();
+    drag.scrollFrame = requestAnimationFrame(function tick(now) {
+      drag.scrollFrame = 0;
+      if (tlDrag !== drag) return;
+      const m = tlMetrics();
+      const p = tlPoint(drag.pointer);
+      const viewport = tlScroll.getBoundingClientRect();
+      const edge = Math.min(28, viewport.height / 4);
+      const pressure = (position, lo, hi) =>
+        clamp((position - hi + edge) / edge, 0, 1) - clamp((lo + edge - position) / edge, 0, 1);
+      const x = drag.mode === 'laneOrder' ? 0 : pressure(p.x, m.x0, m.x1);
+      const y = pressure(drag.pointer.clientY, viewport.top, viewport.bottom);
+      const dt = clamp((now - drag.scrollAt) / 1000, 0.001, 0.05);
+      drag.scrollAt = now;
+      const oldTop = tlScroll.scrollTop;
+      tlOffset = clamp(m.off + x * m.viewSpan * dt, 0, Math.max(0, m.total - m.viewSpan));
+      if (y) tlScroll.scrollTop += y * 480 * dt;
+      if (m.off === tlOffset && oldTop === tlScroll.scrollTop) return;
+      moveTimelinePointer(drag.pointer, true);
+      if (tlDrag === drag) drag.scrollFrame = requestAnimationFrame(tick);
+    });
+  }
+
+  let tlAnchorId = null;
+
+  function selectSingle(id) {
+    selected = new Set([id]);
+    tlAnchorId = id;
+    resetTweenSubtracksOnSelection();
+  }
+  function selectToggle(id) {
+    if (selected.has(id)) selected.delete(id); else selected.add(id);
+    tlAnchorId = id;
+    if (!keepTweenSubtracks.checked) delete twOpenState['b' + id];
+  }
+  function selectRange(id) {
+    const a = state.bones.findIndex(function (x) { return x.id === tlAnchorId; });
+    const c = state.bones.findIndex(function (x) { return x.id === id; });
+    if (a < 0 || c < 0) { selectSingle(id); return; }
+    const lo = Math.min(a, c), hi = Math.max(a, c);
+    selected = new Set(state.bones.slice(lo, hi + 1).map(function (x) { return x.id; }));
+    resetTweenSubtracksOnSelection();
+  }
+
+  function tlSelect(b, mode) {
+    twSel = modSel = null;
+    if (inspectorView === 'arena') openInspector('properties');
+    if (mode === 'toggle') selectToggle(b.id);
+    else if (mode === 'range') selectRange(b.id);
+    else if (!selected.has(b.id)) selectSingle(b.id);
+    renderList();
+    syncInputs();
+    revealRows();
+  }
+
+  function revealRows() {
+    const row = listEl.querySelector('.row.selected');
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  }
+
+  /* 把某根骨头的时间区间滚动到时间轴可见范围 */
+  function tlReveal(id) {
+    const b = boneById(id);
+    if (!b) return;
+    const m = tlMetrics();
+    const pad = m.viewSpan * 0.05;
+    const t0 = b.time;
+    const duration = timelineBarDuration(b);
+    const t1 = b.time + (duration >= 0 ? duration : 1);
+    if (t0 < m.off + pad) tlOffset = Math.max(0, t0 - pad);
+    else if (t1 > m.off + m.viewSpan - pad) tlOffset = t1 - m.viewSpan + pad;
+    tlMetrics();
+  }
+
+  /* 在时间轴上选中一条缓动，同时把左侧面板切到对应宿主 */
+  function selectTw(row, edge, indices) {
+    modSel = null;
+    openInspector('tweens');
+    twSel = { key: row.key, index: row.index, edge, indices };
+    twOpenState[row.key] = true;
+    $('twq-heading').open = true;
+    const cards = openTweenCards.get(row.host) || new Set();
+    for (const index of indices || [row.index]) cards.add(row.host.tws[index]);
+    openTweenCards.set(row.host, cards);
+    if (row.host === state.arena) {
+      arenaSelected = true;
+      selected.clear();
+    } else {
+      arenaSelected = false;
+      selected = new Set([row.host.id]);
+      tlAnchorId = row.host.id;
+    }
+    renderList();
+    syncInputs();
+    $('twq-list').querySelector('[data-card="' + row.index + '"]')?.scrollIntoView({ block: 'nearest' });
+    draw();
+    drawTimeline();
+  }
+
+  function deleteTwSel() {
+    const cur = twCurrent();
+    if (!cur) { twSel = null; return; }
+    pushUndo();
+    for (const index of [...(twSel.indices || [cur.index])].sort((a, b) => b - a)) cur.host.tws.splice(index, 1);
+    twSel = null;
+    renderAll();
+    save();
+  }
+
+  /* 时间轴上就地编辑缓动 */
+  const bezInputs = [...$('tw-pop-bez').querySelectorAll('input')];
+  const bezPreset = $('bez-preset');
+  bezPreset.add(new Option('选择预设', ''));
+  BEZ_PRESETS.forEach(([label], index) => bezPreset.add(new Option(label, index)));
+  bezPreset.onchange = () => {
+    const curve = BEZ_PRESETS[Number(bezPreset.value)]?.[1];
+    if (bezPreset.value === '' || !curve) return;
+    bezInputs.forEach((input, i) => { input.value = curve[i]; });
+    pushUndo();
+    applyTwPop();
+  };
+  bezInputs.forEach(input => input.addEventListener('change', () => { pushUndo(); applyTwPop(); }));
+
+  function renderBezierControls(tw) {
+    $('tw-pop-bez').hidden = tw.type !== 'CUSTOM';
+    $('tw-pop-ease').disabled = tw.type === 'CUSTOM';
+    const custom = $('tw-pop-type').querySelector('option[value="CUSTOM"]');
+    if (custom) custom.disabled = !customAllowed(twCurrent().host, tw.prop);
+    if (tw.type !== 'CUSTOM') return;
+    const graph = $('bez-preview');
+    const ctx = graph.getContext('2d');
+    ctx.clearRect(0, 0, graph.width, graph.height);
+    ctx.strokeStyle = '#7fd4ff';
+    ctx.beginPath();
+    for (let i = 0; i <= 64; i++) {
+      const progress = i / 64;
+      ctx.lineTo(4 + (graph.width - 8) * progress, graph.height - 9 - (graph.height - 18) * twEaseValue(tw, progress));
+    }
+    ctx.stroke();
+  }
+
+  function openTwPop(row) {
+    selectTw(row);
+    const el = $('tw-pop');
+    const host = row.host;
+    const tw = twHostTws(host)[row.index];
+    if (!tw) return;
+    $('tw-pop-title').textContent = (host === state.arena ? 'Arena' : host === state.camera ? '摄像机' : '#' + host.id) + ' · ' + tw.prop;
+    const props = host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host);
+    $('tw-pop-fields').innerHTML = tweenFields(host, props, tw, true);
+    bezInputs.forEach((input, i) => { input.value = twBez(tw)[i]; });
+    renderBezierControls(tw);
+    el.style.display = 'block';
+    /* 定位到块附近 */
+    const m = tlMetrics();
+    const tt = twTimes(tw, host);
+    const lane = twRowIndex(row.key, row.index);
+    const cr = tlCv.getBoundingClientRect();
+    const tr = $('timeline').getBoundingClientRect();
+    let left = cr.left - tr.left + tlX(tt.s, m);
+    let top = cr.top - tr.top + TL_RULER + (lane + 1) * TL_LANE + 2;
+    left = clamp(left, 4, Math.max(4, tr.width - el.offsetWidth - 4));
+    if (top + el.offsetHeight > tr.height - 4) top = Math.max(4, top - el.offsetHeight - TL_LANE);
+    el.style.left = Math.round(left) + 'px';
+    el.style.top = Math.round(top) + 'px';
+    $('tw-pop-to').focus();
+    $('tw-pop-to').select();
+  }
+
+  function applyTwPop() {
+    const cur = twCurrent();
+    if (!cur) return;
+    const tw = cur.tw;
+    tw.prop = $('tw-pop-prop').value;
+    const num = function (v, def) { const n = parseFloat(v); return isFinite(n) ? n : def; };
+    const fromRaw = String($('tw-pop-from').value).trim();
+    if (fromRaw === '') delete tw.from;
+    else tw.from = num(fromRaw, twBase(cur.host, tw.prop));
+    tw.to = num($('tw-pop-to').value, tw.to);
+    const start = twHostStart(cur.host);
+    const delay = readTimeValue($('tw-pop-delay').value, start, tw.delay || 0);
+    tw.dur = Math.max(1, readTimeValue($('tw-pop-dur').value, start + (tw.delay || 0), tw.dur));
+    tw.delay = fitTween(cur.host, tw, delay);
+    tw.type = $('tw-pop-type').value;
+    tw.ease = $('tw-pop-ease').value;
+    if (tw.type === 'CUSTOM') tw.bez = bezInputs.map(input => input.valueAsNumber);
+    Object.assign(tw, normalizeCustom(cur.host, tw));
+    $('tw-pop-type').value = tw.type;
+    $('tw-pop-delay').value = timeInputValue(tw.delay, start);
+    $('tw-pop-dur').value = timeInputValue(tw.dur, start + tw.delay);
+    renderBezierControls(tw);
+    renderAll();
+    save();
+  }
+
+  $('tw-pop-fields').addEventListener('change', () => {
+    pushUndo();
+    applyTwPop();
+  });
+  $('tw-pop-close').addEventListener('click', function () { $('tw-pop').style.display = 'none'; });
+  $('tw-pop-del').addEventListener('click', function () {
+    $('tw-pop').style.display = 'none';
+    deleteTwSel();
+    drawTimeline();
+  });
+  $('tw-pop').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); pushUndo(); applyTwPop(); $('tw-pop').style.display = 'none'; drawTimeline(); }
+    else if (e.key === 'Escape') { e.preventDefault(); $('tw-pop').style.display = 'none'; }
+  });
+
+  tlScroll.addEventListener('pointerdown', beginTimelinePointer);
+
+  function beginTimelinePointer(e) {
+    if (e.target !== tlCv && e.target !== tlRuler) return;
+    tlCv.focus({ preventScroll: true });
+    if (e.button !== 0 && e.button !== 1) return;
+    if (playing) setPlaying(false);
+    tlTip.style.display = 'none';
+    tlHover = null;
+    tlHoverBoneId = null;
+    try { e.target.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    const p = tlPoint(e), m = tlMetrics();
+
+    if (e.button === 1) {
+      e.preventDefault();
+      tlDrag = { mode: 'pan', x: p.x, y: p.y, off: m.off, moved: true,
+        lane0: TL_LANE, clientY: e.clientY, scrollTop0: tlScroll.scrollTop };
+      tlCv.style.cursor = 'grabbing';
+      return;
+    }
+    const hit = tlHit(p, m);
+    if (hit.type.startsWith('mod')) {
+      const { host, mod } = hit.row;
+      twSel = null;
+      modSel = { key: hit.row.key, id: mod.id };
+      if (inspectorView === 'mods') {
+        for (const card of $('modq-list').children) {
+          card.classList.toggle('is-picked', twqHost() === host && card.dataset.modId === String(mod.id));
+        }
+      }
+      if (hit.type !== 'modLabel') {
+        tlDrag = { mode: hit.type, host, mod, delay: mod.delay,
+          duration: Math.max(1, modTimes(hit.row).e - modTimes(hit.row).s),
+          x: p.x, y: p.y, baseOff: m.off, moved: false };
+      }
+      drawTimeline();
+      return;
+    }
+    modSel = null;
+    if (hit.type === 'timelineMarker') { seek(hit.marker.frame); return; }
+    if (hit.type === 'playhead') {
+      tlDrag = { mode: 'seek', moved: false, x: p.x, y: p.y };
+      return;
+    }
+    if (hit.type === 'cameraVis') {
+      pushUndo();
+      state.camera.movable = !state.camera.movable;
+      renderAll();
+      save();
+      return;
+    }
+    if (hit.type === 'cameraBar') {
+      arenaSelected = false;
+      selected = new Set(['camera']);
+      twSel = null;
+      openInspector('properties');
+      renderAll();
+      return;
+    }
+    if (hit.type === 'arenaBar') {
+      selectArenaInspector('arena');
+      return;
+    }
+    if (hit.type === 'gutter') return;
+    if (hit.type === 'fixedSoul' || hit.type === 'soulBoundary') {
+      if (hit.bone === fallbackSoul) {
+        /* 没有灵魂时点灵魂轨就是点默认红色灵魂：落成一条 0 帧的红灵魂再选中 */
+        if (ensureDefaultSoul()) { save(); renderAll(); }
+        const first = state.bones.find(function (x) { return x.kind === 'soulRed' || x.kind === 'soulBlue'; });
+        if (first) tlSelect(first, '');
+      } else {
+        tlSelect(hit.bone, '');
+      }
+      if (hit.type === 'fixedSoul') { seek(hit.t); return; }
+      tlDrag = { mode: 'soulBoundary', id: hit.boundary.id, keyTime: hit.boundary.time, min: hit.min, max: hit.max,
+        x: p.x, y: p.y, baseOff: m.off, moved: false };
+      tlCv.style.cursor = 'ew-resize';
+      return;
+    }
+    if (hit.type === 'laneVis' || hit.type === 'laneSolo') {
+      const bones = hit.row.items.map(function (it) { return it.b; });
+      if (bones.length) {
+        pushUndo();
+        if (hit.type === 'laneVis') {
+          const allHidden = bones.every(function (b) { return b.hidden; });
+          bones.forEach(function (b) { b.hidden = !allHidden; });
+        } else {
+          const anySolo = bones.some(function (b) { return b.solo; });
+          bones.forEach(function (b) { b.solo = !anySolo; });
+        }
+        renderAll();
+        save();
+      }
+      return;
+    }
+    if (hit.type === 'twLabel') { selectTw(hit.row); return; }
+    if (hit.type === 'laneLabel') {
+      tlDrag = { mode: 'laneOrder', row: hit.row, x: p.x, y: p.y, baseOff: m.off, moved: false };
+      return;
+    }
+    if (hit.type === 'twBar' || hit.type === 'twL' || hit.type === 'twR') {
+      const row = hit.row;
+      const edge = hit.type === 'twL' ? 'start' : hit.type === 'twR' ? 'end' : undefined;
+      selectTw(row, edge);
+      if ((e.ctrlKey || e.metaKey) && hit.type === 'twBar') {
+        tlDrag = { mode: 'marquee', x: p.x, y: p.y, curX: p.x, curY: p.y, tweenHost: row.host, moved: false };
+        return;
+      }
+      const index = row.index;
+      const tw = twHostTws(row.host)[index];
+      tlDrag = {
+        mode: hit.type === 'twBar' ? 'twBody' : hit.type,
+        key: row.key, index: index, host: row.host,
+        x: p.x, y: p.y, baseOff: m.off, alt: !!e.altKey, moved: false,
+        delay0: tw.delay || 0, dur0: tw.dur,
+        abs0: twHostStart(row.host) + Math.max(0, tw.delay || 0),
+        dropKey: null,
+        keyTime: edge ? twTimes(tw, row.host)[edge === 'start' ? 's' : 'e'] : null
+      };
+      tlCv.style.cursor = hit.type === 'twBar' ? 'grabbing' : 'ew-resize';
+      return;
+    }
+    if (hit.type === 'blasterMarker') {
+      const { bone, marker } = hit;
+      tlSelect(bone, '');
+      tlDrag = { mode: 'blasterMarker', id: bone.id, key: marker.key, value: twBase(bone, marker.key),
+        keyTime: marker.frame, x: p.x, y: p.y, baseOff: m.off, moved: false };
+      tlTip.style.display = 'none';
+      tlCv.style.cursor = 'ew-resize';
+      return;
+    }
+    if (hit.type === 'bar' || hit.type === 'trimL' || hit.type === 'trimR') {
+      const b = hit.bone;
+      const selMode = (e.ctrlKey || e.metaKey) ? 'toggle' : (e.shiftKey ? 'range' : '');
+      tlSelect(b, selMode);
+      const ids = selected.has(b.id) ? [...selected].filter((id) => !isSoul(boneById(id))) : [b.id];
+      /* 拖动对象时收起它自己的缓动子轨（只删它自己的，避免其它行整体位移） */
+      if (!keepTweenSubtracks.checked) ids.forEach(id => { delete twOpenState['b' + id]; });
+      tlDrag = {
+        mode: hit.type, id: b.id, x: p.x, y: p.y, baseOff: m.off, alt: !!e.altKey, moved: false,
+        singleOnClick: !selMode && selected.size > 1,
+        t0: b.time, end0: boneEnd(b),
+        grabF: tlTimeAtF(p.x, m) - b.time, follow: null,
+        items: ids.map(function (id) {
+          const bb = boneById(id);
+          const duration = hit.type === 'bar' || bb.kind === 'audio' ? timelineBarDuration(bb) : bb.duration;
+          return { id: id, t: bb.time, end: boneEnd(bb), d: duration,
+            originalDuration: bb.duration, audioIn: bb.kind === 'audio' ? audioInFrame(bb) : null };
+        })
+      };
+      tlCv.style.cursor = hit.type === 'bar' ? 'grab' : 'ew-resize';
+      renderAll();
+      return;
+    }
+    if (hit.type === 'ruler') {
+      /* 尺子：按/拖 = 精确定位；Shift+拖 = 平移视图 */
+      if (e.shiftKey) tlDrag = { mode: 'ruler', x: p.x, off: m.off, t: hit.t, moved: false };
+      else {
+        tlDrag = { mode: 'seek', moved: false, x: p.x, y: p.y };
+        seek(hit.t);
+      }
+      return;
+    }
+    /* 空白处：拖动框选（Ctrl/Shift 追加），单击定位 */
+    twSel = null;
+    $('tw-pop').style.display = 'none';
+    tlDrag = {
+      mode: 'marquee', x: p.x, y: p.y, curX: p.x, curY: p.y,
+      add: e.ctrlKey || e.metaKey || e.shiftKey, moved: false
+    };
+    tlDrag.tweenHost = hit.row?.kind === 'tw' ? hit.row.host : null;
+    if (!tlDrag.tweenHost && !tlDrag.add && selected.size) {
+      selected.clear();
+      renderAll();
+    } else {
+      renderTweenQueue();
+      drawTimeline();
+    }
+    seek(hit.t);
+  }
+
+  function moveTimelinePointer(e, auto = false) {
+    const p = tlPoint(e), m = tlMetrics();
+    if (!tlDrag) {
+      const f = tlTimeAt(p.x, m);
+      const hb = tlHit(p, m);
+      const hid = (hb.type === 'bar' || hb.type === 'trimL' || hb.type === 'trimR') && hb.bone ? hb.bone.id : null;
+      tlCursor(p, m);
+      showTlTip(p, m);
+      if (!tlHover || tlHover.f !== f || tlHoverBoneId !== hid) {
+        tlHover = { f: f };
+        tlHoverBoneId = hid;
+        drawTimeline();
+      }
+      return;
+    }
+    const dx = p.x - tlDrag.x;
+    const dy = p.y - tlDrag.y;
+    const dcy = tlDrag.clientY !== undefined ? e.clientY - tlDrag.clientY : 0;
+    if (!tlDrag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3 && Math.abs(dcy) < 3) return;
+    const dF = dx / m.ppf + (m.off - (tlDrag.baseOff ?? m.off));
+    if (!auto && tlDrag.baseOff != null) scrollTimelineWhileDragging(tlDrag, e);
+
+    if (tlDrag.mode === 'pan' || tlDrag.mode === 'ruler') {
+      if (!tlDrag.moved) {
+        /* 尺子拖动：切换为平移 */
+        tlDrag.mode = 'pan';
+        tlDrag.x = p.x;
+        tlDrag.off = m.off;
+        tlDrag.clientY = e.clientY;
+        tlDrag.scrollTop0 = tlScroll.scrollTop;
+      }
+      tlDrag.moved = true;
+      if (tlDrag.lane0 !== undefined) {
+        const resize = e.ctrlKey || e.metaKey;
+        if (resize) TL_LANE = clamp(tlDrag.lane0 * Math.exp((tlDrag.clientY - e.clientY) / 200), 8, 40);
+        else if (tlDrag.scrollTop0 !== undefined) tlScroll.scrollTop = tlDrag.scrollTop0 - dcy;
+        tlCv.style.cursor = resize ? 'ns-resize' : 'grabbing';
+      }
+      tlOffset = tlDrag.off - (p.x - tlDrag.x) / m.ppf;
+      drawTimeline();
+      return;
+    }
+
+    if (tlDrag.mode === 'marquee') {
+      tlDrag.moved = true;
+      tlDrag.curX = p.x;
+      tlDrag.curY = p.y;
+      drawTimeline();
+      return;
+    }
+
+    tlDrag.alt = !!e.altKey;
+    if (tlDrag.mode === 'seek') {
+      tlDrag.moved = true;
+      seekNearTimelineEdge(tlDrag, p.x);
+      return;
+    }
+
+    if (tlDrag.mode === 'laneOrder') {
+      if (Math.abs(dy) < 3 && !tlDrag.moved) return;
+      if (tlDrag.row.soul || !tlDrag.row.items.length) return;
+      const rows = twRows().map((row, index) => ({ row, index })).filter(({ row }) => row.lane >= 0);
+      const nearest = rows.reduce((best, item) =>
+        Math.abs(p.y - (TL_RULER + (item.index + 0.5) * TL_LANE)) <
+        Math.abs(p.y - (TL_RULER + (best.index + 0.5) * TL_LANE)) ? item : best);
+      tlDrag.target = nearest;
+      tlDrag.followY = p.y;
+      tlDrag.moved = true;
+      drawTimeline();
+      return;
+    }
+
+    if (tlDrag.mode.startsWith('mod')) {
+      const { host, mod, mode, delay, duration } = tlDrag;
+      const end = delay + duration;
+      const original = mode === 'modR' ? end : delay;
+      const start = twHostStart(host);
+      const edges = mode === 'modBar' ? [0, duration] : [0];
+      const snapped = Math.round(tlSnap(start + original + dF, null, m, e.altKey, edges, mod) - start);
+      if (!tlDrag.moved) pushUndo();
+      tlDrag.moved = true;
+      if (mode === 'modBar') mod.delay = Math.max(0, snapped);
+      if (mode === 'modL') {
+        mod.delay = clamp(snapped, 0, end - 1);
+        mod.dur = end - mod.delay;
+      }
+      if (mode === 'modR') mod.dur = Math.max(1, snapped - delay);
+      draw();
+      drawTimeline();
+      return;
+    }
+    if (tlDrag.mode === 'blasterMarker') {
+      const b = boneById(tlDrag.id);
+      if (!b) return;
+      const target = tlSnap(tlDrag.keyTime + dF, b.id, m, tlDrag.alt);
+      const max = tlDrag.key === 'time' ? m.total : Infinity;
+      const value = clamp(tlDrag.value + Math.round(target - tlDrag.keyTime), 0, max);
+      if (value === twBase(b, tlDrag.key)) return;
+      if (!tlDrag.moved) pushUndo();
+      tlDrag.moved = true;
+      b[tlDrag.key] = value;
+      syncInputs();
+      draw();
+      drawTimeline();
+      return;
+    }
+
+    if (tlDrag.mode === 'soulBoundary') {
+      const b = boneById(tlDrag.id);
+      if (!b || tlDrag.min > tlDrag.max) return;
+      const target = clamp(tlSnap(tlDrag.keyTime + dF, b.id, m, tlDrag.alt), tlDrag.min, tlDrag.max);
+      if (target === b.time) return;
+      if (!tlDrag.moved) pushUndo();
+      tlDrag.moved = true;
+      b.time = target;
+      syncInputs();
+      draw();
+      drawTimeline();
+      return;
+    }
+
+    /* ---- 缓动块拖动 / 拉伸 ---- */
+    if (tlDrag.mode === 'twBody' || tlDrag.mode === 'twL' || tlDrag.mode === 'twR') {
+      if (!tlDrag.moved) { pushUndo(); tlDrag.moved = true; }
+      const host = twHostByKey(tlDrag.key);
+      const tw = host && twHostTws(host)[tlDrag.index];
+      if (!tw) { tlDrag = null; return; }
+      const hostT = twHostStart(host);
+      if (tlDrag.mode === 'twBody') {
+        const target = tlSnap(tlDrag.abs0 + dF, null, m, tlDrag.alt, [0, tw.dur], tw);
+        tw.delay = fitTween(host, tw, Math.round(target - hostT));
+        /* 纵向拖到别的骨头轨：标记投放目标 */
+        const rows = twRows();
+        const lane = Math.floor((p.y - TL_RULER) / TL_LANE);
+        const r = rows[lane];
+        let targetHost = null;
+        if (r && r.kind === 'bone' && r.host !== state.arena) targetHost = r.host;
+        else if (r && r.kind === 'lane') {
+          const tf2 = tlTimeAtF(p.x, m);
+          const item = r.items.find(function (it) {
+            const end2 = it.b.duration >= 0 ? it.b.time + it.b.duration : m.total;
+            return tf2 >= it.b.time && tf2 <= end2;
+          });
+          if (item) targetHost = item.b;
+        }
+        tlDrag.dropKey = targetHost && targetHost !== host && twPropAllowed(targetHost, tw.prop) &&
+          (tw.type !== 'CUSTOM' || customAllowed(targetHost, tw.prop)) ? twHostKey(targetHost) : null;
+      } else if (tlDrag.mode === 'twL') {
+        const target = tlSnap(hostT + tlDrag.delay0 + dF, null, m, tlDrag.alt, [0], tw);
+        let nd = Math.round(target - hostT);
+        const floor = Math.max(0, ...twHostTws(host).filter(other => other !== tw && other.prop === tw.prop &&
+          twSpan(other).e <= tlDrag.delay0).map(other => twSpan(other).e));
+        nd = clamp(nd, floor, tlDrag.delay0 + tlDrag.dur0 - 1);
+        tw.delay = nd;
+        tw.dur = Math.max(1, Math.round(tlDrag.dur0 - (nd - tlDrag.delay0)));
+      } else {
+        const end0 = hostT + tlDrag.delay0 + tlDrag.dur0;
+        const target = tlSnap(end0 + dF, null, m, tlDrag.alt, [0], tw);
+        const ceiling = Math.min(Infinity, ...twHostTws(host).filter(other => other !== tw && other.prop === tw.prop &&
+          twSpan(other).s >= tlDrag.delay0 + tlDrag.dur0).map(other => twSpan(other).s - tw.delay));
+        tw.dur = clamp(Math.round(target - hostT - tw.delay), 1, ceiling);
+      }
+      syncInputs();
+      renderTweenQueue();
+      draw();
+      drawTimeline();
+      tlCursor(p, m);
+      return;
+    }
+
+    const b = boneById(tlDrag.id);
+    if (!b) { tlDrag = null; return; }
+    if (!tlDrag.moved) {
+      if (tlDrag.mode !== 'bar') pushUndo();
+      tlDrag.moved = true;
+    }
+
+    if (tlDrag.mode === 'bar') {
+      const moving = new Set(tlDrag.items.map(item => item.id));
+      const edges = tlDrag.items.flatMap(item => item.d < 0 ? [item.t - tlDrag.t0] :
+        [item.t - tlDrag.t0, item.t + item.d - tlDrag.t0]);
+      let delta = tlSnap(tlDrag.t0 + dF, moving, m, tlDrag.alt, edges) - tlDrag.t0;
+      let minT = Infinity;
+      tlDrag.items.forEach(function (it) { minT = Math.min(minT, it.t); });
+      delta = Math.max(delta, -minT);
+      const pvMap = new Map();
+      tlDrag.items.forEach(function (it) {
+        pvMap.set(it.id, { t: Math.max(0, Math.round(it.t + delta)), d: it.d });
+      });
+      tlDrag.preview = pvMap;
+      const rowsNow = twRows();
+      const rowIdx = Math.floor((p.y - TL_RULER) / TL_LANE);
+      let maxLane = -1;
+      rowsNow.forEach(function (r) { if (r.kind === 'lane') maxLane = Math.max(maxLane, r.lane); });
+      let targetLane = null;
+      if (rowIdx >= 0 && rowIdx < rowsNow.length && rowsNow[rowIdx].kind === 'lane' && !rowsNow[rowIdx].soul) {
+        targetLane = rowsNow[rowIdx].lane;
+      } else if (rowIdx >= rowsNow.length) {
+        targetLane = maxLane + 1;
+      } else {
+        let best = null, bestD = Infinity;
+        rowsNow.forEach(function (r, k) {
+          if (r.kind !== 'lane' || r.soul) return;
+          const dd = Math.abs(TL_RULER + k * TL_LANE + TL_LANE / 2 - p.y);
+          if (dd < bestD) { bestD = dd; best = r; }
+        });
+        targetLane = best ? best.lane : 0;
+      }
+      if (targetLane < 0) targetLane = 0;
+      tlDrag.targetLane = targetLane;
+      tlDrag.invalid = false;
+      if (tlDrag.items.length === 1) {
+        const mv = pvMap.get(tlDrag.id);
+        const end = mv.d < 0 ? Infinity : mv.t + mv.d;
+        const laneRow = rowsNow.find(function (r) { return r.kind === 'lane' && r.lane === targetLane; });
+        if (laneRow) {
+          tlDrag.invalid = laneRow.items.some(function (o) {
+            if (o.b.id === tlDrag.id) return false;
+            return o.b.time < end && mv.t < o.end;
+          });
+        }
+        mv.track = targetLane;
+        if (tlDrag.invalid) {
+          const laneBones = laneRow ? laneRow.items.map(function (o) { return o.b; }) : [];
+          const fixed = tlFitTime(mv.t, mv.d, laneBones, new Set([tlDrag.id]));
+          if (fixed != null) { mv.t = fixed; tlDrag.invalid = false; }
+        }
+      } else {
+        // Each interval contains the whole-frame offsets that overlap a stationary clip.
+        const blocked = [];
+        const itemsById = new Map(tlDrag.items.map(item => [item.id, item]));
+        for (const row of rowsNow) {
+          if (row.kind !== 'lane' || row.soul) continue;
+          const stationary = row.items.filter(({ b }) => !moving.has(b.id));
+          for (const { b } of row.items) {
+            const item = itemsById.get(b.id);
+            if (!item) continue;
+            for (const other of stationary) {
+              const start = item.d < 0 ? -minT : Math.max(-minT, Math.floor(other.t - item.t - item.d) + 1);
+              const end = Math.ceil(other.end - item.t) - 1;
+              if (start <= end) blocked.push({ start, end });
+            }
+          }
+        }
+        blocked.sort((a, b) => a.start - b.start);
+        let start = Infinity, end = -Infinity;
+        // Merge adjacent blocked offsets before looking for the nearest free frame.
+        for (const interval of blocked) {
+          if (interval.start > end + 1) {
+            if (delta <= end) break;
+            start = interval.start;
+            end = interval.end;
+          } else {
+            end = Math.max(end, interval.end);
+          }
+        }
+        if (delta >= start && delta <= end) {
+          const left = start - 1, right = end + 1;
+          if (left >= -minT && delta - left <= right - delta) delta = left;
+          else if (Number.isFinite(right)) delta = right;
+          else tlDrag.invalid = true;
+          tlDrag.items.forEach(it => { pvMap.get(it.id).t = it.t + delta; });
+        }
+      }
+      tlDrag.follow = {
+        delta: pvMap.get(tlDrag.id).t - tlDrag.t0,
+        y: p.y,
+        lane: clamp(Math.floor((p.y - TL_RULER) / TL_LANE), 0, Math.max(0, rowsNow.length - 1))
+      };
+      tlHoverBoneId = null;
+    } else if (tlDrag.mode === 'trimL') {
+      const moving = new Set(tlDrag.items.map(item => item.id));
+      const edges = tlDrag.items.map(item => item.t - tlDrag.t0);
+      let delta = tlSnap(tlDrag.t0 + dF, moving, m, tlDrag.alt, edges) - tlDrag.t0;
+      let lo = -Infinity, hi = Infinity;
+      tlDrag.items.forEach(function (it) {
+        lo = Math.max(lo, -it.t, it.audioIn === null ? 0 : -it.audioIn);
+        if (it.d >= 0) hi = Math.min(hi, it.d - 1);
+      });
+      delta = clamp(delta, lo, isFinite(hi) ? hi : 1e9);
+      tlDrag.items.forEach(function (it) {
+        const bb = boneById(it.id);
+        if (!bb) return;
+        bb.time = Math.max(0, Math.round(it.t + delta));
+        if (it.audioIn !== null) {
+          bb.audioIn = Math.max(0, Math.round(it.audioIn + delta));
+          bb.duration = delta === 0 ? it.originalDuration : Math.max(1, Math.round(it.d - delta));
+        } else if (it.d >= 0) bb.duration = Math.max(1, Math.round(it.d - delta));
+      });
+    } else if (tlDrag.mode === 'trimR') {
+      const moving = new Set(tlDrag.items.map(item => item.id));
+      const edges = tlDrag.items.map(item => item.end - tlDrag.end0);
+      let delta = tlSnap(tlDrag.end0 + dF, moving, m, tlDrag.alt, edges) - tlDrag.end0;
+      let maxNeg = Infinity;
+      tlDrag.items.forEach(function (it) {
+        if (it.d >= 0) maxNeg = Math.min(maxNeg, it.d - 1);
+      });
+      if (isFinite(maxNeg)) delta = Math.max(delta, -maxNeg);
+      tlDrag.items.forEach(function (it) {
+        const bb = boneById(it.id);
+        if (!bb) return;
+        const base = it.d >= 0 ? it.d : (it.end - bb.time);
+        const natural = bb.kind === 'audio' ? audioAvailableFrames(bb) : null;
+        const max = bb.kind === 'audio' ? Math.min(natural ?? Infinity, m.total - bb.time) : Infinity;
+        if (max < 1) return;
+        const duration = clamp(Math.round(base + delta), 1, max);
+        bb.duration = bb.kind !== 'audio' ? duration : duration === base ? it.originalDuration :
+          duration === natural ? -1 : duration;
+      });
+    }
+    syncInputs();
+    draw();
+    drawTimeline();
+    tlCursor(p, m);
+  }
+  tlScroll.addEventListener('pointermove', moveTimelinePointer);
+
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (name) {
+    tlScroll.addEventListener(name, function (event) {
+
+      const d = tlDrag;
+      tlDrag = null;
+      tlCv.style.cursor = 'default';
+      if (!d) return;
+      if (d.scrollFrame) cancelAnimationFrame(d.scrollFrame);
+      if (d.mode === 'laneOrder') {
+        const from = d.row.lane;
+        const to = d.target?.row.lane;
+        if (d.moved && name === 'pointerup' && from !== to) {
+          pushUndo();
+          const lanes = twLanePack(state.bones);
+          const indices = lanes.map((_, index) => index);
+          indices.splice(to, 0, indices.splice(from, 1)[0]);
+          const names = { ...state.trackNames };
+          const collapsed = collapsedObjectTracks.get(state);
+          const nextCollapsed = new Set(collapsed);
+          indices.forEach((oldIndex, index) => {
+            if (state.trackNames?.[oldIndex]) names[index] = state.trackNames[oldIndex];
+            else delete names[index];
+            if (collapsed?.has(oldIndex)) nextCollapsed.add(index);
+            else nextCollapsed.delete(index);
+          });
+          state.trackNames = names;
+          collapsedObjectTracks.set(state, nextCollapsed);
+          lanes.splice(to, 0, lanes.splice(from, 1)[0]);
+          lanes.forEach((lane, track) => lane.items.forEach(({ b }) => { b.track = track; }));
+          renderAll();
+          save();
+        } else if (!d.moved && name === 'pointerup') {
+          arenaSelected = false;
+          twSel = null;
+          const bones = d.row.soul
+            ? state.bones.filter(isSoul).concat(emissionSchedule().soulCues)
+            : d.row.items.map(({ b }) => b);
+          selected = new Set(bones.map(b => b.id));
+          resetTweenSubtracksOnSelection();
+          if (selected.size === 1) tlAnchorId = [...selected][0];
+          renderAll();
+          revealRows();
+        } else drawTimeline();
+        return;
+      }
+      if (d.mode === 'pan') return;
+      if (!d.moved && d.singleOnClick && name === 'pointerup') {
+        selectSingle(d.id);
+        renderAll();
+        revealRows();
+        return;
+      }
+      if (d.mode === 'ruler' && !d.moved) { seek(d.t); return; }
+      if (d.mode === 'marquee') {
+        if (d.moved) {
+          const m = tlMetrics();
+          const ta = tlTimeAtF(Math.min(d.x, d.curX), m);
+          const tb = tlTimeAtF(Math.max(d.x, d.curX), m);
+          const ya = Math.min(d.y, d.curY), yb = Math.max(d.y, d.curY);
+          if (d.tweenHost) {
+            const indices = [];
+            for (const [i, row] of twRows().entries()) {
+              const top = TL_RULER + i * TL_LANE;
+              if (row.kind !== 'tw' || row.host !== d.tweenHost || top + TL_LANE < ya || top > yb) continue;
+              for (const { tw, index } of row.clips) {
+                const { s, e } = twTimes(tw, row.host);
+                if (e >= ta && s <= tb) indices.push(index);
+              }
+            }
+            if (indices.length) selectTw({ host: d.tweenHost, key: twHostKey(d.tweenHost), index: indices[0] }, undefined, indices);
+            else drawTimeline();
+            return;
+          }
+          const set = d.add ? new Set(selected) : new Set();
+          twRows().forEach(function (row, i) {
+            if (row.kind !== 'lane') return;
+            const yc = TL_RULER + i * TL_LANE + TL_LANE / 2;
+            if (yc < ya - 4 || yc > yb + 4) return;
+            row.items.forEach(function (it) {
+              const b = it.b;
+              const e0 = b.time;
+              const e1 = Math.min(it.end, m.total);
+              if (e1 >= ta && e0 <= tb) set.add(b.id);
+            });
+          });
+          selected = set;
+          resetTweenSubtracksOnSelection();
+          twSel = null;
+        }
+        renderList();
+        syncInputs();
+        draw();
+        drawTimeline();
+        return;
+      }
+      if (!d.moved && d.keyTime !== undefined && d.keyTime !== null) {
+        seek(d.keyTime);
+        return;
+      }
+      if (d.mode === 'bar') {
+        if (name === 'pointerup' && d.moved && d.preview && !d.invalid) {
+          pushUndo();
+          d.preview.forEach(function (v, id) {
+            const bb = boneById(id);
+            if (!bb) return;
+            bb.time = v.t;
+            if (v.track !== undefined && d.items.length === 1) bb.track = v.track;
+          });
+          renderList();
+          syncInputs();
+          draw();
+          save();
+        }
+        drawTimeline();
+        return;
+      }
+      if (d.moved && d.mode.startsWith('mod')) {
+        renderAll();
+        save();
+        return;
+      }
+      if (d.moved && (d.mode === 'twBody' || d.mode === 'twL' || d.mode === 'twR')) {
+        /* 拖到别的骨头轨上 → 把这条缓动移过去 */
+        if (d.mode === 'twBody' && d.dropKey && d.dropKey !== d.key) {
+          const from = twHostByKey(d.key);
+          const to = twHostByKey(d.dropKey);
+          if (from && to && twPropAllowed(to, twHostTws(from)[d.index] ? twHostTws(from)[d.index].prop : '')) {
+            const arr = twHostTws(from);
+            const tw = arr[d.index];
+            if (tw) {
+              const abs = twHostStart(from) + Math.max(0, tw.delay || 0);
+              arr.splice(d.index, 1);
+              if (!Array.isArray(to.tws)) to.tws = [];
+              tw.delay = fitTween(to, tw, Math.round(abs - twHostStart(to)));
+              to.tws.push(tw);
+              twSel = { key: twHostKey(to), index: to.tws.length - 1 };
+              twOpenState[twHostKey(to)] = true;
+              if (to === state.arena) { arenaSelected = true; selected.clear(); }
+              else { arenaSelected = false; selected = new Set([to.id]); }
+            }
+          }
+        }
+        renderAll();
+        save();
+        drawTimeline();
+        return;
+      }
+      if (d.moved) { renderList(); syncInputs(); draw(); drawTimeline(); save(); }
+    });
+  });
+
+  for (const event of ['mousedown', 'auxclick']) {
+    tlScroll.addEventListener(event, function (e) {
+      if (e.button === 1) e.preventDefault();
+    });
+  }
+
+  tlScroll.addEventListener('pointerleave', function () {
+    if (!tlDrag) {
+      tlTip.style.display = 'none';
+      if (tlHover || tlHoverBoneId != null) { tlHover = null; tlHoverBoneId = null; drawTimeline(); }
+    }
+  });
+
+  /* 双击：缓动块 → 就地编辑；骨头条/Arena → 展开或收起缓动子轨 */
+  tlScroll.addEventListener('dblclick', function (e) {
+
+    const p = tlPoint(e), m = tlMetrics();
+    const hit = tlHit(p, m);
+    if (hit.type === 'timelineMarker') { openTimelineMarker(hit.marker); return; }
+    if (hit.type === 'laneLabel') { renameTrack(hit.row.soul ? 'soul' : hit.row.lane); return; }
+    if (p.x < m.x0 - 4 && (hit.type === 'arenaBar' || hit.type === 'cameraBar')) {
+      renameTrack(hit.type === 'arenaBar' ? 'arena' : 'camera');
+      return;
+    }
+    if (['fixedSoul', 'soulBoundary'].includes(hit.type) && state.bones.includes(hit.bone)) {
+      renameObject(hit.bone);
+      return;
+    }
+    if (hit.type.startsWith('mod')) {
+      openModPop(hit.row);
+      return;
+    }
+    if (['twLabel', 'twBar', 'twL', 'twR'].includes(hit.type)) {
+      openTwPop(hit.row);
+      return;
+    }
+    if (hit.type === 'bar' && hit.bone) {
+      if (!selected.has(hit.bone.id)) tlSelect(hit.bone, '');
+      const key = twHostKey(hit.bone);
+      twOpenState[key] = !twIsOpen(hit.bone);
+      renderAll();
+    } else if (hit.type === 'cameraBar') {
+      const key = 'camera';
+      twOpenState[key] = !twIsOpen(state.camera);
+      if (twOpenState[key]) openInspector('tweens');
+      renderAll();
+    } else if (hit.type === 'arenaBar' && hit.row) {
+      arenaSelected = true;
+      selected = new Set();
+      twSel = null;
+      const key = hit.row.key;
+      twOpenState[key] = !twIsOpen(state.arena);
+      renderAll();
+    }
+  });
+
+  $('tl-tw-all').addEventListener('change', function () {
+    tlOpenAll = this.checked;
+    drawTimeline();
+  });
+  $('tl-only-sel').addEventListener('change', function () {
+    tlOnlySel = this.checked;
+    drawTimeline();
+  });
+
+  /* 滚轮：上下滚动；Ctrl+滚轮缩放时间比例；Shift+滚轮横移 */
+  tlScroll.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    tlTip.style.display = 'none';
+    const p = tlPoint(e);
+    const m = tlMetrics();
+    if (e.ctrlKey || e.metaKey) {
+      /* Ctrl+滚轮：横向缩放时间比例 */
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      zoomTimeline(tlZoom * factor, clamp(p.x, m.x0, m.x1), m);
+    } else if (e.shiftKey) {
+      /* Shift+滚轮：横移 */
+      const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      tlOffset += d / m.ppf;
+      drawTimeline();
+    } else {
+      /* 普通滚轮：上下滚动轨道区 */
+      const sc = $('tl-scroll');
+      sc.scrollTop += e.deltaY;
+    }
+    tlCursor(p, tlMetrics());
+  }, { passive: false });
+
+  window.addEventListener('resize', function () { applyTlHeight(false); drawTimeline(); });
+
+  $('tl-play').addEventListener('click', function () { setPlaying(!playing); });
+  $('tl-arena-mask').addEventListener('change', draw);
+  $('tl-zero').addEventListener('click', function () { setPlaying(false); seek(0); });
+
+  /* 精确跳帧：输入帧号回车 */
+  $('tl-unit').addEventListener('change', function () {
+    if (this.value === timeUnit()) return;
+    pushUndo();
+    sceneState.timeUnit = this.value;
+    renderAll();
+    save();
+  });
+  const gotoTl = $('tl-goto');
+  gotoTl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      setPlaying(false);
+      seek(readTimeValue(this.value, 0, 0));
+      this.blur();
+    }
+  });
+  gotoTl.addEventListener('change', function () {
+    setPlaying(false);
+    seek(readTimeValue(this.value, 0, 0));
+  });
+  $('tl-speed').addEventListener('change', function () { playSpeed = parseFloat(this.value) || 1; });
+  /* 总长设定：回车或失焦生效 */
+  const totalTl = $('tl-total');
+  totalTl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); applyTlTotal(this.value); this.blur(); }
+  });
+  totalTl.addEventListener('change', function () { applyTlTotal(this.value); });
+  $('tl-zoom').addEventListener('input', function () {
+    const m = tlMetrics();
+    zoomTimeline(0.5 * Math.pow(2 * m.total, Number(this.value) / 1000), (m.x0 + m.x1) / 2, m);
+  });
+  function setAbPoint(which) {
+    if (which === 'a') {
+      abA = Math.round(curTime);
+      if (abB != null && abB <= abA) abB = null;
+    } else {
+      abB = Math.round(curTime);
+      if (abA != null && abA >= abB) abA = null;
+    }
+    refreshAbUI();
+    drawTimeline();
+  }
+
+  $('tl-set-a').addEventListener('click', function () { setAbPoint('a'); });
+  $('tl-set-b').addEventListener('click', function () { setAbPoint('b'); });
+  $('tl-clear-ab').addEventListener('click', function () {
+    abA = null;
+    abB = null;
+    refreshAbUI();
+    drawTimeline();
+  });
+
+  /* ---------------- 导出 ---------------- */
+  function boneCall(b) {
+    const mode = boneMode(b);
+    const { gml, optionalGmlParameters } = mode.definition;
+    const args = gml.arguments.slice(0, gml.editorExportCount).map(function (argument) {
+      const optional = optionalGmlParameters?.[argument];
+      if (optional) {
+        const value = optional.editorExportValue ?? optional.gmlDefault ?? optional.omitValue;
+        if (value !== undefined) return value;
+      }
+      const mapping = mode.argumentFields.get(argument);
+      if (!mapping) throw new Error(mode.definition.name + ' 缺少 GML 参数 ' + argument);
+      const [key, field] = mapping;
+      const value = zeroExportSpeed(b, key) ? 0 : twBase(b, key);
+      if (field.gmlEncoding === '0/1') return value ? 1 : 0;
+      if (field.type === 'boolean') return !!value;
+      if (mode.pair?.[0] === key) return value + (b.gapCenterOffset ?? 0);
+      return value;
+    });
+    return mode.fn + '(' + args.map(function (value) {
+      return typeof value === 'number' ? gmlNumber(value) : String(value);
+    }).join(', ') + ')';
+  }
+
+  function exportBoneAnimations(b, name) {
+    const mode = boneMode(b);
+    const exclusive = exclusiveProps(b);
+    let code = '';
+    const write = function (target, prop, start, change, t) {
+      code += '\tAnim_Create(' + target + ', "' + prop + '", ANIM_TWEEN.' + t.type +
+        ', ANIM_EASE.' + t.ease + ', ' + start + ', ' + change + ', ' + gmlNumber(t.dur) + ', ' + gmlNumber(t.delay) + ');\n';
+    };
+    if (b.kind === 'circle') {
+      code += '\t' + name + '.rott = ' + gmlNumber(boneParam(b, 'phase')) + ';\n';
+      for (const prop of ['hspeed', 'vspeed']) {
+        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+      }
+    }
+    if ((b.kind === 'arrow' || b.kind === 'solid') && b.duration >= 0) {
+      code += '\t' + name + '.alarm[0] = ' + gmlNumber(Math.max(1, b.duration)) + ';\n';
+    }
+    const supported = new Set(boneTweenProps(b).map(function ([key]) { return key; }));
+    const targets = mode.pair ? [name + '[0]', name + '[1]'] : [name];
+    for (const [index, target] of targets.entries()) {
+      if ((mode.edge || mode.pair) && b.emissionAngle) {
+        code += '\t' + target + '.angle += ' + gmlNumber(b.emissionAngle) + ';\n';
+      }
+      if (mode.pair) {
+        const [axis, low, high] = mode.pair;
+        const prop = axis === 'x' ? 'hspeed' : 'vspeed';
+        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+        if (pairUsesAnchors(b)) {
+          const edge = index === 0 ? ' - battle_board.' + low : ' + battle_board.' + high;
+          code += '\t' + target + '.point = 1;\n';
+          code += '\t' + target + '.' + axis + ' = battle_board.' + axis + edge + ';\n';
+          if (b.gapLocked === false) {
+            const key = PAIR_LENGTH_KEYS[index];
+            const length = b[key] === undefined ? 'max(0, ' + target + '.length)' : gmlNumber(twBase(b, key));
+            code += '\t' + target + '.length = ' + length + ';\n';
+          }
+        }
+      }
+      for (const t of b.tws || []) {
+        if (!t || !supported.has(t.prop) || exclusive.has(t.prop) || zeroExportSpeed(b, t.prop)) continue;
+        if (b.kind === 'texture' && t.prop === 'scale') {
+          const start = twStart(b, t);
+          write(target, 'image_xscale', gmlNumber(start), gmlNumber(t.to - start), t);
+          write(target, 'image_yscale', gmlNumber(start), gmlNumber(t.to - start), t);
+          continue;
+        }
+        if (t.prop === 'gapPosition') {
+          const direction = index === 0 ? 1 : -1;
+          const start = twStart(b, t);
+          const initial = target + '.length + (' + gmlNumber(direction * start) + ')';
+          write(target, 'length', '(' + initial + ')', gmlNumber(direction * (t.to - start)), t);
+          continue;
+        }
+        if (PAIR_LENGTH_KEYS.includes(t.prop)) {
+          if (t.prop !== PAIR_LENGTH_KEYS[index]) continue;
+          const start = twStart(b, t);
+          if (typeof t.from !== 'number' && b[t.prop] === undefined) {
+            const initial = target + '.length';
+            write(target, 'length', initial, '(' + gmlNumber(t.to) + ' - ' + initial + ')', t);
+          } else {
+            write(target, 'length', gmlNumber(start), gmlNumber(t.to - start), t);
+          }
+          continue;
+        }
+        const prop = mode.definition.parameters[t.prop]?.gmlInstanceProperty || t.prop;
+        const start = twStart(b, t);
+        if (mode.pair && ['x', 'y', 'angle'].includes(t.prop)) {
+          const shift = start - twBase(b, t.prop);
+          write(target, prop, '(' + target + '.' + prop + ' + (' + gmlNumber(shift) + '))', gmlNumber(t.to - start), t);
+        } else if (mode.edge?.[0] === t.prop && typeof t.from !== 'number') {
+          const initial = target + '.' + prop;
+          write(target, prop, initial, '(' + gmlNumber(t.to) + ' - ' + initial + ')', t);
+        } else {
+          write(target, prop, gmlNumber(start), gmlNumber(t.to - start), t);
+        }
+      }
+    }
+    return code;
+  }
+
+  function emitTemplateMotion(init, frames, bone) {
+    const motion = bone.templateMotion;
+    const duration = Math.min(bone.duration >= 0 ? Math.max(1, bone.duration) : Infinity,
+      Math.max(...motion.host.tws.map(t => twSpan(t).e)));
+    const steps = Math.min(600, duration);
+    const prefix = '_motion_' + bone.id;
+    const pair = boneMode(bone).pair;
+    const targets = modulationHandles(bone);
+    const name = '_bone_' + bone.id;
+    init.push(prefix + '_path = [' + Array.from({ length: steps + 1 }, (_, i) =>
+      '[' + ['x', 'y', 'hspeed', 'vspeed'].map(prop => gmlNumber(templateMotionValue(motion, prop, i * duration / steps))).join(', ') + ']'
+    ).join(', ') + '];');
+    const age = prefix + '_age', index = prefix + '_index';
+    const exists = pair ? 'is_array(' + name + ')' :
+      (bone.kind === 'texture' ? '!is_undefined(' + targets[0] + ') && ' : '') + 'instance_exists(' + targets[0] + ')';
+    frames.push('if (time >= ' + bone.time + ' && time <= ' + (bone.time + duration) + ' && ' + exists + ') {',
+      'var ' + age + ' = time - ' + bone.time + ';',
+      'var ' + index + ' = ' + age + ' * ' + steps + ' / ' + duration + ';');
+    const sample = i => 'lerp(' + prefix + '_path[floor(' + index + ')][' + i + '], ' +
+      prefix + '_path[ceil(' + index + ')][' + i + '], frac(' + index + '))';
+    for (const [i, target] of targets.entries()) {
+      frames.push('if (instance_exists(' + target + ')) {');
+      for (const [axis, prop] of ['x', 'y'].entries()) {
+        const offset = prefix + '_' + prop + i;
+        if (pair) {
+          init.push(offset + ' = 0;');
+          frames.push('if (' + age + ' == 0) ' + offset + ' = ' + target + '.' + prop + ' - ' + gmlNumber(twBase(bone, prop)) + ';');
+        }
+        if (exclusiveProps(bone).has(prop)) continue;
+        frames.push(target + '.' + prop + ' = ' + sample(axis) + (pair ? ' + ' + offset : '') + ';');
+      }
+      ['hspeed', 'vspeed'].forEach((prop, axis) => {
+        if (zeroExportSpeed(bone, prop)) return;
+        frames.push(target + '.' + prop + ' = (' + age + ' == ' + duration + ' ? ' +
+          sample(axis + 2) + ' * global.delta_time_factor : 0);');
+      });
+      frames.push('}');
+    }
+    frames.push('}');
+  }
+
+  function exportSpecialObject(b, name, firstSoul) {
+    const { x, y, kind } = b;
+    const args = (values) => values.map((value) => typeof value === 'number' ? gmlNumber(value) : String(value)).join(', ');
+    if (kind === 'camera') {
+      const pose = cameraPoseData(b);
+      const centerOffset = (1 - 1 / pose.scale) / 2;
+      const assignments = [
+        'camera.x = ' + gmlNumber(pose.x + GAME_W * centerOffset) + ';',
+        'camera.y = ' + gmlNumber(pose.y + GAME_H * centerOffset) + ';',
+        'camera.angle = ' + gmlNumber(pose.angle) + ';'
+      ];
+      assignments.push('camera.width = 640;', 'camera.height = 480;',
+        'camera.scale_x = ' + gmlNumber(pose.scale) + ';', 'camera.scale_y = camera.scale_x;', 'camera.target = noone;');
+      return '\tif (instance_exists(camera)) {\n' + assignments.map(line => '\t\t' + line + '\n').join('') + '\t}\n';
+    }
+    if (kind === 'soulGravity') {
+      const direction = { 0: 'RIGHT', 90: 'UP', 180: 'LEFT', 270: 'DOWN' }[b.gravityDir] || 'DOWN';
+      return '\tBlueSoulControl(DIR.' + direction + ', ' + gmlNumber(b.impactSpeed ?? 10) + ');\n';
+    }
+    if (isSoul(b)) {
+      const object = kind === 'soulBlue' ? 'battle_soul_blue' : 'battle_soul_red';
+      const posTws = (b.tws || []).filter(t => t && (t.prop === 'x' || t.prop === 'y'));
+      /* 只有第一条灵魂或勾选「切换时定位」才写死坐标；否则沿用运行时位置，接上一段继续走 */
+      const pinPosition = firstSoul || Boolean(b.resetPosition);
+      const position = pinPosition ? 'x = ' + gmlNumber(x) + '; y = ' + gmlNumber(y) + '; ' : '';
+      const setup = position + (b.followBoard ? 'follow_board = true; ' : '');
+      const anims = posTws.map(function (t) {
+        const explicit = typeof t.from === 'number';
+        const start = explicit ? gmlNumber(t.from)
+          : pinPosition ? gmlNumber(twStart(b, t)) : t.prop;
+        const change = explicit ? gmlNumber(t.to - t.from)
+          : pinPosition ? gmlNumber(t.to - twStart(b, t)) : '(' + gmlNumber(t.to) + ' - ' + t.prop + ')';
+        return 'Anim_Create(id, "' + t.prop + '", ANIM_TWEEN.' + t.type + ', ANIM_EASE.' + t.ease + ', ' +
+          start + ', ' + change + ', ' + gmlNumber(t.dur) + ', ' + gmlNumber(t.delay) + ');';
+      }).join(' ');
+      if (kind === 'soulBlue') {
+        const direction = b.gravityDir ?? 270;
+        if (b.impactSpeed > 0) {
+          let code = '\tBlueSoulControl(' + args([direction, b.impactSpeed]) + ');\n';
+          if (setup) code += '\twith (battle_soul_blue) { ' + setup + '}\n';
+          if (anims) code += '\twith (battle_soul_blue) { ' + anims + ' }\n';
+          return code;
+        }
+        if (!anims) {
+          return '\tif (Battle_SetSoul(' + object + ')) { with (battle_soul_blue) { ' + setup +
+            'dir = ' + gmlNumber(direction) + '; } }\n';
+        }
+        return '\tif (Battle_SetSoul(' + object + ')) {\n' +
+          '\t\twith (battle_soul_blue) { ' + setup + 'dir = ' + gmlNumber(direction) + '; }\n' +
+          '\t\twith (battle_soul_blue) { ' + anims + ' }\n' +
+          '\t}\n';
+      }
+      if (!anims) {
+        return setup ? '\tif (Battle_SetSoul(' + object + ')) { with (battle_soul) { ' + setup + '} }\n' :
+          '\tBattle_SetSoul(' + object + ');\n';
+      }
+      return '\tif (Battle_SetSoul(' + object + ')) {\n' +
+        (setup ? '\t\twith (battle_soul) { ' + setup + '}\n' : '') +
+        '\t\twith (battle_soul) { ' + anims + ' }\n' +
+        '\t}\n';
+    }
+    if (kind === 'boneWall') {
+      const side = ['Bottom', 'Left', 'Right', 'Top'][b.side] || 'Bottom';
+      const call = 'Battle_MakeBoneWall' + side + '(' + args([b.pause, b.length, b.duration, b.type, b.followBoard]) + ')';
+      return '\t' + (b.timelineCut || hasPoseParent(b) ? name + ' = ' : '') + call + ';\n';
+    }
+    if (kind === 'blaster') {
+      const value = (key) => twBase(b, key);
+      const call = 'Battle_MakeGB(' + args([x, y, x + value('targetX'), y + value('targetY'), b.angle,
+        value('targetAngle'), value('scaleX'), value('scaleY'), b.type, value('pause'), b.duration, value('moveTime')]) + ')';
+      const stay = value('releaseStay');
+      if (!stay && !b.timelineCut && !hasPoseParent(b)) return '\t' + call + ';\n';
+      return '\t' + (b.timelineCut || hasPoseParent(b) ? '' : 'var ') + name + ' = ' + call + ';\n' +
+        (stay ? '\t' + name + '.time_release_stay = ' + gmlNumber(stay) + ';\n' : '');
+    }
+    if (kind === 'platform') {
+      return '\t' + (exclusiveProps(b).size || b.templateMotion ? '' : 'var ') + name + ' = Battle_MakePlatform(' +
+        args([x, y, b.length, b.angle, zeroExportSpeed(b, 'hspeed') ? 0 : b.hspeed,
+        zeroExportSpeed(b, 'vspeed') ? 0 : b.vspeed, b.sticky, b.bounce, b.duration, !!b.auto_destroy]) + ');\n' + exportBoneAnimations(b, name);
+    }
+    const asset = name + '_asset';
+    const handle = '__animora_media[$ "' + b.id + '"]';
+    const assetName = JSON.stringify(b.gmlAsset || b.assetName?.replace(/\.[^.]+$/, '') || '');
+    let code = '\tvar ' + asset + ' = asset_get_index(' + assetName + ');\n';
+    if (kind === 'audio') {
+      const play = handle + ' = audio_play_sound(' + asset + ', 0, false);';
+      const offset = audioInFrame(b);
+      if (!offset) return code + '\tif (audio_exists(' + asset + ')) ' + play + '\n';
+      return code + '\tif (audio_exists(' + asset + ')) { ' + play + ' audio_sound_set_track_position(' +
+        handle + ', ' + gmlNumber(offset / 60) + '); }\n';
+    }
+    code += '\tif (sprite_exists(' + asset + ')) {\n';
+    code += '\t\tvar ' + name + ' = Sprite_Create(0, ' + args([x, y, asset, b.scale, b.scale, b.angle]) + ');\n';
+    code += '\t\t' + handle + ' = ' + name + ';\n';
+    if (b.hspeed && !zeroExportSpeed(b, 'hspeed')) code += '\t\t' + name + '.hspeed = ' + gmlNumber(b.hspeed) + ' * global.delta_time_factor;\n';
+    if (b.vspeed && !zeroExportSpeed(b, 'vspeed')) code += '\t\t' + name + '.vspeed = ' + gmlNumber(b.vspeed) + ' * global.delta_time_factor;\n';
+    code += exportBoneAnimations(b, name);
+    return code + '\t}\n';
+  }
+
+  function hasPoseParent(host) {
+    return host.kind !== 'audio' && Boolean(host.parentBinding || host.parentFollower || host.outerBindingHost);
+  }
+
+  function exclusiveProps(host) {
+    const props = new Set((host.mods || []).map(mod => mod.prop));
+    if (host.loopEdgeOffset) props.add(boneMode(host).edge[0]);
+    if (hasPoseParent(host) && supportsPresetPose(host)) {
+      for (const key of ['x', 'y', host.kind === 'solid' ? 'angleZ' : 'angle']) props.add(key);
+    }
+    if (host === state.camera) {
+      if (host.tws.some(tw => tw.prop === 'scale')) props.add('scale');
+      if (props.has('scale') || ((host.scale !== 1 || host.cues?.some(cue => cue.scale !== 1)) &&
+          host.tws.some(tw => tw.prop === 'x' || tw.prop === 'y'))) {
+        props.add('x');
+        props.add('y');
+      }
+    }
+    for (const mod of host.presetModHost?.mods || []) {
+      props.add(mod.prop);
+      if (mod.prop === 'angle') { props.add('x'); props.add('y'); }
+    }
+    for (const tw of host.tws || []) {
+      if (tw.type === 'CUSTOM' && customAllowed(host, tw.prop)) props.add(tw.prop);
+    }
+    return props;
+  }
+
+  function exportSpeed(host, prop) {
+    if (host.kind === 'solid' && prop === 'angleZ') return 'rotateZ';
+    if (host === state.arena || host.kind === 'camera' || (host.kind === 'circle' && prop === 'angle')) return null;
+    return Object.hasOwn(MOD_SPEED, prop) ? MOD_SPEED[prop] : null;
+  }
+
+  function zeroExportSpeed(host, prop) {
+    return [...exclusiveProps(host)].some(key => exportSpeed(host, key) === prop);
+  }
+
+  function gmlNumber(value) {
+    return String(Number.isFinite(value) ? value : 0).replace(/e\+/, 'e');
+  }
+
+  function emitTweenBase(lines, host, prop, dt, tag, baseOnly = false) {
+    const value = tag + '_value';
+    const end = tag + '_end';
+    const active = tag + '_active';
+    const tweens = (host.tws || []).filter(t => t.prop === prop);
+    lines.push('var ' + value + ' = ' + gmlNumber(twBase(host, prop, baseOnly)) + ', ' + end + ' = 0, ' + active + ' = false;');
+    for (const tw of tweens) {
+      const span = twSpan(tw);
+      lines.push('if (' + dt + ' > ' + span.e + ' && ' + span.e + ' >= ' + end + ') { ' +
+        value + ' = ' + gmlNumber(tw.to) + '; ' + end + ' = ' + span.e + '; }');
+    }
+    for (const tw of tweens) {
+      const span = twSpan(tw);
+      const p = tag + '_p';
+      lines.push('if (' + dt + ' >= ' + span.s + ' && ' + dt + ' <= ' + span.e + ') {',
+        '  ' + active + ' = true;', '  var ' + p + ' = clamp((' + dt + ' - ' + span.s + ') / ' + tw.dur + ', 0, 1);');
+      if (tw.type === 'CUSTOM') {
+        const [x1, y1, x2, y2] = twBez(tw).map(gmlNumber);
+        const lo = tag + '_lo', hi = tag + '_hi', mid = tag + '_mid', u = tag + '_u';
+        const curve = (a, b) => '(3 * ' + u + ' * ' + u + ' * ' + mid + ' * ' + a +
+          ' + 3 * ' + u + ' * ' + mid + ' * ' + mid + ' * ' + b + ' + ' + mid + ' * ' + mid + ' * ' + mid + ')';
+        lines.push('  if (' + p + ' > 0 && ' + p + ' < 1) {',
+          '    var ' + lo + ' = 0, ' + hi + ' = 1, ' + mid + ' = 0, ' + u + ' = 0;',
+          '    repeat (24) {',
+          '      ' + mid + ' = (' + lo + ' + ' + hi + ') / 2; ' + u + ' = 1 - ' + mid + ';',
+          '      if (' + curve(x1, x2) + ' > ' + p + ') ' + hi + ' = ' + mid + '; else ' + lo + ' = ' + mid + ';',
+          '    }', '    ' + p + ' = ' + curve(y1, y2) + ';', '  }');
+      } else {
+        const type = TWQ_TYPES.includes(tw.type) ? tw.type : 'LINEAR';
+        const ease = TWQ_EASES.includes(tw.ease) ? tw.ease : 'IN';
+        lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.' + type + ', ANIM_EASE.' + ease + ', ' + p + ');');
+      }
+      const start = twStart(host, tw, baseOnly);
+      lines.push('  ' + value + ' = ' + gmlNumber(start) + ' + (' + gmlNumber(tw.to - start) + ') * ' + p + ';', '}');
+    }
+    return { value, end, active, tweens };
+  }
+
+  function emitFormulaReference(lines, host, prop, dt, tag) {
+    const base = emitTweenBase(lines, host, prop, dt, tag, true);
+    const speed = exportSpeed(host, prop);
+    if (!speed) return base.value;
+    if (!(host.tws || []).some(t => t.prop === speed)) {
+      lines.push('if (!' + base.active + ') ' + base.value + ' += (' + dt + ' - ' + base.end + ') * ' +
+        gmlNumber(twBase(host, speed)) + ';');
+      return base.value;
+    }
+    const span = tag + '_span', steps = tag + '_steps', step = tag + '_step', frame = tag + '_f', sample = tag + '_sample';
+    lines.push('if (!' + base.active + ' && ' + dt + ' > ' + base.end + ') {',
+      '  var ' + span + ' = ' + dt + ' - ' + base.end + ';',
+      '  var ' + steps + ' = min(600, ceil(' + span + ')), ' + step + ' = ' + span + ' / min(600, ceil(' + span + '));',
+      '  for (var ' + frame + ' = 0; ' + frame + ' < ' + steps + '; ' + frame + '++) {',
+      '    var ' + sample + ' = ' + base.end + ' + (' + frame + ' + 0.5) * ' + step + ';');
+    const speedValue = emitTweenBase(lines, host, speed, sample, tag + '_speed').value;
+    lines.push('    ' + base.value + ' += ' + speedValue + ' * ' + step + ';', '  }', '}');
+    return base.value;
+  }
+
+  function gmlFormula(node, variable, temporary) {
+    if (node.t === 'num') return gmlNumber(node.v);
+    if (node.t === 'var') return variable(node.name);
+    if (node.t === 'neg') return '(-' + gmlFormula(node.a, variable, temporary) + ')';
+    if (node.t === 'op') {
+      const a = gmlFormula(node.a, variable, temporary), b = gmlFormula(node.b, variable, temporary);
+      if (node.op === '^') return 'power(' + a + ', ' + b + ')';
+      if (node.op === '/' || node.op === '%') {
+        const op = node.op === '%' ? ' mod ' : ' / ';
+        const divisor = temporary(b);
+        return '(' + divisor + ' == 0 ? 0 : (' + a + op + divisor + '))';
+      }
+      return '(' + a + ' ' + node.op + ' ' + b + ')';
+    }
+    const args = node.args.map(child => gmlFormula(child, variable, temporary));
+    if (node.name === 'sqrt') return 'sqrt(max(0, ' + args[0] + '))';
+    if (node.name === 'round') return 'floor(' + args[0] + ' + 0.5)';
+    if (node.name === 'random') return 'random(' + (args[0] ?? '1') + ')';
+    return (node.name === 'pow' ? 'power' : node.name) + '(' + args.join(', ') + ')';
+  }
+
+  function modExportTag(host, mod) {
+    return '_r' + (host === state.arena ? 'ar' : 'b' + host.id) + '_' + mod.id;
+  }
+
+  function emitMods(lines, host, prop, dt, dest) {
+    for (const mod of host.mods || []) {
+      if (mod.prop !== prop) continue;
+      const duration = modDuration(mod, host);
+      const tag = modExportTag(host, mod);
+      const t = tag + '_local';
+      lines.push('var ' + t + ' = ' + dt + ' - ' + mod.delay + ';',
+        'if (' + t + ' >= 0' + (Number.isFinite(duration) ? ' && ' + t + ' <= ' + duration : '') + ') {');
+      let raw;
+      if (mod.kind === 'formula') {
+        const references = new Map();
+        let temporaryCount = 0;
+        raw = gmlFormula(parseFormula(mod.expr).ast, name => {
+          if (name === 't') return t;
+          if (name === 'time') return host === state.arena ? dt : '(' + dt + ' + ' + host.time + ')';
+          if (name === 'pi') return 'pi';
+          if (name === 'e') return gmlNumber(Math.E);
+          if (references.has(name)) return references.get(name);
+          if (Object.hasOwn(ARENA_ALIAS, name)) {
+            const value = emitTweenBase(lines, state.arena, ARENA_ALIAS[name],
+              host === state.arena ? dt : '(' + dt + ' + ' + host.time + ')', tag + '_ref' + references.size).value;
+            references.set(name, value);
+            return value;
+          }
+          const ref = BONE_REF_RE.exec(name);
+          if (!ref) return gmlNumber(finiteModNumber(host[name], 0));
+          const other = boneById(Number(ref[1]));
+          if (!other) return '0';
+          const prefix = tag + '_ref' + references.size;
+          const age = prefix + '_age', value = prefix + '_result';
+          lines.push('var ' + value + ' = 0, ' + age + ' = ' + dt + ' + ' + twHostStart(host) + ' - ' + other.time + ';');
+          const life = other.kind === 'presetInstance' ? Infinity : objectLifespan(other);
+          lines.push('if (' + age + ' >= 0' + (Number.isFinite(life) ? ' && ' + age + ' < ' + life : '') + ') {');
+          const refValue = emitFormulaReference(lines, other, ref[2], age, prefix);
+          lines.push(value + ' = ' + refValue + ';', '}');
+          references.set(name, value);
+          return value;
+        }, expression => {
+          const variable = tag + '_arg' + temporaryCount++;
+          lines.push('var ' + variable + ' = ' + expression + ';');
+          return variable;
+        });
+        if (mod.min !== null) raw = 'max(' + gmlNumber(mod.min) + ', ' + raw + ')';
+        if (mod.max !== null) raw = 'min(' + gmlNumber(mod.max) + ', ' + raw + ')';
+      } else {
+        const sample = 'random_range(-' + gmlNumber(mod.dist) + ', ' + gmlNumber(mod.dist) + ')';
+        const index = tag + '_index';
+        const interval = mod.smooth ? mod.interval : 1;
+        lines.push('var ' + index + ' = floor(' + t + ' / ' + interval + ');',
+          'if (' + index + ' != ' + tag + '_i) {',
+          '  ' + tag + '_p = ' + tag + '_i < 0 ? ' + sample + ' : ' + tag + '_t;',
+          '  ' + tag + '_t = ' + sample + ';',
+          '  ' + tag + '_i = ' + index + ';', '}');
+        raw = mod.smooth ? 'lerp(' + tag + '_p, ' + tag + '_t, min(1, (' + t + ' - ' + index + ' * ' +
+          interval + ') / ' + mod.smooth + '))' : tag + '_t';
+      }
+      const fadeIn = mod.fadein ? ' * min(1, ' + t + ' / ' + mod.fadein + ')' : '';
+      const fadeOut = mod.fadeout && Number.isFinite(duration) ?
+        ' * min(1, (' + duration + ' - ' + t + ') / ' + mod.fadeout + ')' : '';
+      lines.push(dest + ' += (' + gmlNumber(mod.weight) + ') * (' + raw + ')' + fadeIn + fadeOut + ';', '}');
+    }
+  }
+
+  function modulationHandles(host) {
+    if (host === state.arena) return ['battle_board'];
+    if (host === state.camera) return ['camera'];
+    if (host.kind === 'texture') return ['__animora_media[$ "' + host.id + '"]'];
+    const name = '_bone_' + host.id;
+    return boneMode(host).pair ? [name + '[0]', name + '[1]'] : [name];
+  }
+
+  function presetExportPose(parent, prop) {
+    return '_mod_preset_' + parent.id + '_' + prop;
+  }
+
+  function initRandomMods(init, host) {
+    for (const mod of host.mods || []) {
+      if (mod.kind !== 'random') continue;
+      const tag = modExportTag(host, mod);
+      init.push(tag + '_i = -1; ' + tag + '_p = 0; ' + tag + '_t = 0;');
+    }
+  }
+
+  function emitPresetMods(init, frames, parent) {
+    initRandomMods(init, parent);
+    const dt = '_mod_preset_dt_' + parent.id;
+    for (const prop of ['x', 'y', 'angle']) frames.push('var ' + presetExportPose(parent, prop) + ' = 0;');
+    frames.push('if (time >= ' + parent.time + ') {', 'var ' + dt + ' = time - ' + parent.time + ';');
+    for (const prop of ['x', 'y', 'angle']) emitMods(frames, parent, prop, dt, presetExportPose(parent, prop));
+    frames.push('}');
+  }
+
+  function emitPresetPoseWrites(init, frames, host, handles, dt, values) {
+    const parent = host.presetModHost;
+    const angle = parent ? presetExportPose(parent, 'angle') : '0';
+    const px = gmlNumber(parent?.x), py = gmlNumber(parent?.y);
+    const transform = hasPoseParent(host) ? '_binding_at_' + host.id : null;
+    const cos = 'dcos(' + angle + ')', sin = 'dsin(' + angle + ')';
+    for (const [index, handle] of handles.entries()) {
+      frames.push('if (instance_exists(' + handle + ')) {');
+      const result = {};
+      for (const [prop, entry] of Object.entries(values)) {
+        const { field, value } = entry;
+        if (handles.length === 2 && ['x', 'y', 'angle'].includes(prop)) {
+          const offset = '_mod_spawn_' + host.id + '_' + prop + index;
+          init.push(offset + ' = 0;');
+          frames.push('if (' + dt + ' == 0) ' + offset + ' = ' + handle + '.' + field +
+            ' - (' + gmlNumber(twBase(host, prop)) + ');');
+          result[prop] = '(' + value + ' + ' + offset + ')';
+        } else result[prop] = value;
+      }
+      if (result.angle && result.x && result.y && parent?.mods.some(mod => mod.prop === 'angle')) {
+        const x = '(' + result.x + ' - (' + px + '))', y = '(' + result.y + ' - (' + py + '))';
+        result.x = px + ' + ' + x + ' * ' + cos + ' + ' + y + ' * ' + sin;
+        result.y = py + ' - ' + x + ' * ' + sin + ' + ' + y + ' * ' + cos;
+      }
+      if (parent) for (const prop of ['x', 'y', 'angle']) {
+        if (result[prop]) result[prop] = '(' + result[prop] + ' + ' + presetExportPose(parent, prop) + ')';
+      }
+      if (transform) {
+        const { x, y } = result;
+        result.x = x + ' * ' + transform + '[0] + ' + y + ' * ' + transform + '[1] + ' + transform + '[2]';
+        result.y = y + ' * ' + transform + '[0] - ' + x + ' * ' + transform + '[1] + ' + transform + '[3]';
+        if (host.kind === 'solid') result.angleZ = result.angleZ + ' - ' + transform + '[4]';
+        else result.angle = result.angle + ' + ' + transform + '[4]';
+      }
+      for (const [prop, entry] of Object.entries(values)) {
+        frames.push(handle + '.' + entry.field + ' = ' + result[prop] + ';');
+      }
+      frames.push('}');
+    }
+  }
+
+  function exportBinding(init, frames, host, tables) {
+    const first = host.time;
+    const last = Math.max(first, Math.min(timelineTotal(), first + objectLifespan(host)));
+    const samples = [];
+    for (let frame = first; frame <= last; frame++) {
+      let pose = bindingTransform(host, frame);
+      if (host.loopWallTransform) {
+        const initial = host.loopWallTransform;
+        const combined = transformObjectPose({ x: initial.x, y: initial.y, angle: -initial.angle }, pose);
+        pose = { x: combined.x, y: combined.y, angle: -combined.angle };
+      }
+      const { x, y, angle } = pose || { x: 0, y: 0, angle: 0 };
+      const rad = angle * Math.PI / 180;
+      samples.push('[' + [Math.cos(rad), Math.sin(rad), x, y, angle].map(gmlNumber).join(', ') + ']');
+    }
+    while (samples.length > 1 && samples.at(-1) === samples.at(-2)) samples.pop();
+    const key = samples.join(', ');
+    if (!tables.has(key)) {
+      const name = '__binding_' + tables.size;
+      tables.set(key, name);
+      init.push(name + ' = [' + key + '];');
+    }
+    frames.push('var _binding_at_' + host.id + ' = ' + tables.get(key) +
+      '[min(' + (samples.length - 1) + ', time - ' + first + ')];');
+  }
+
+  function exportSpecialBinding(init, frames, host, bindings) {
+    const name = '_bone_' + host.id;
+    const transform = '_binding_at_' + host.id;
+    init.push(name + ' = noone;');
+    if (host.kind === 'blaster') {
+      const first = host.time;
+      const last = Math.max(first, Math.min(timelineTotal(), first + objectLifespan(host)));
+      const poses = [];
+      for (let time = first; time <= last; time++) {
+        const pose = worldObjectPose(host, time);
+        poses.push('[' + [pose.x, pose.y, -pose.angle].map(gmlNumber).join(', ') + ']');
+      }
+      const table = '__gb_pose_' + host.id;
+      init.push(table + ' = [' + poses.join(', ') + '];');
+      frames.push('if (time >= ' + first + ' && instance_exists(' + name + ')) {',
+        'var _gb_pose = ' + table + '[min(' + (poses.length - 1) + ', time - ' + first + ')];',
+        name + '.x = _gb_pose[0]; ' + name + '.y = _gb_pose[1]; ' + name + '.angle = _gb_pose[2];', '}');
+      return;
+    }
+    frames.push('if (time >= ' + host.time + ' && is_array(' + name + ')) {');
+    exportBinding(init, frames, host, bindings);
+    const previous = '__wall_binding_' + host.id;
+    init.push(previous + ' = [1, 0, 0, 0, 0];');
+    frames.push('for (var _wall_i = 1; _wall_i < array_length(' + name + '); _wall_i++) {',
+      'var _wall = ' + name + '[_wall_i];',
+      'if (!instance_exists(_wall)) continue;',
+      'var _wall_x = _wall.x - ' + previous + '[2], _wall_y = _wall.y - ' + previous + '[3];',
+      'var _wall_base_x = _wall_x * ' + previous + '[0] - _wall_y * ' + previous + '[1];',
+      'var _wall_base_y = _wall_x * ' + previous + '[1] + _wall_y * ' + previous + '[0];',
+      '_wall.x = _wall_base_x * ' + transform + '[0] + _wall_base_y * ' + transform + '[1] + ' + transform + '[2];',
+      '_wall.y = _wall_base_y * ' + transform + '[0] - _wall_base_x * ' + transform + '[1] + ' + transform + '[3];',
+      '_wall.angle += ' + transform + '[4] - ' + previous + '[4];',
+      '}', previous + ' = ' + transform + ';', '}');
+  }
+
+  function exportModulation(objects) {
+    const init = [], frames = [];
+    const bindings = new Map();
+    const parents = new Set(objects.map(b => b.presetModHost).filter(Boolean));
+    for (const parent of parents) emitPresetMods(init, frames, parent);
+    for (const host of [state.arena, state.camera, ...objects]) {
+      if (hasPoseParent(host) && ['boneWall', 'blaster'].includes(host.kind)) {
+        exportSpecialBinding(init, frames, host, bindings);
+        continue;
+      }
+      const props = exclusiveProps(host);
+      if (host.templateMotion) emitTemplateMotion(init, frames, host);
+      if (!props.size && !host.templateMotion) continue;
+      const isArena = host === state.arena;
+      const key = isArena ? 'ar' : 'b' + host.id;
+      const dt = '_mod_dt_' + key;
+      const handles = modulationHandles(host);
+      const pair = handles.length === 2;
+      if (!isArena && host !== state.camera && host.kind !== 'texture') init.push('_bone_' + host.id + ' = noone;');
+      if (!props.size) continue;
+      initRandomMods(init, host);
+      const poseWrites = {};
+      const exists = pair ? 'is_array(_bone_' + host.id + ')' :
+        (host.kind === 'texture' ? '!is_undefined(' + handles[0] + ') && ' : '') + 'instance_exists(' + handles[0] + ')';
+      frames.push('if (' + (isArena ? 'instance_exists(battle_board)' : 'time >= ' + host.time + ' && ' + exists) + ') {',
+        'var ' + dt + ' = time - ' + twHostStart(host) + ';');
+      if (hasPoseParent(host)) exportBinding(init, frames, host, bindings);
+      for (const prop of props) {
+        if (zeroExportSpeed(host, prop)) continue;
+        const tag = '_mod_' + key + '_' + prop;
+        const base = emitTweenBase(frames, host, prop, dt, tag);
+        const speed = exportSpeed(host, prop);
+        if (host.templateMotion && ['x', 'y'].includes(prop)) {
+          const motion = host.templateMotion;
+          const x = emitFormulaReference(frames, motion.host, 'x', dt, tag + '_local_x');
+          const y = emitFormulaReference(frames, motion.host, 'y', dt, tag + '_local_y');
+          const rad = -motion.angle * Math.PI / 180;
+          const rotated = prop === 'x'
+            ? x + ' * (' + gmlNumber(Math.cos(rad)) + ') - ' + y + ' * (' + gmlNumber(Math.sin(rad)) + ')'
+            : x + ' * (' + gmlNumber(Math.sin(rad)) + ') + ' + y + ' * (' + gmlNumber(Math.cos(rad)) + ')';
+          frames.push(base.value + ' = ' + gmlNumber(motion.origin[prop]) + ' + ' + rotated + ';');
+        } else if (speed) {
+          const acc = tag + '_acc', sample = tag + '_sample';
+          init.push(acc + ' = 0;');
+          frames.push('if (' + dt + ' > 0) {', 'var ' + sample + ' = ' + dt + ' - 1;');
+          const step = emitTweenBase(frames, host, speed, sample, tag + '_speed').value;
+          emitMods(frames, host, speed, sample, step);
+          frames.push(acc + ' += ' + step + ';', '}');
+          const ends = [...new Set(base.tweens.map(t => twSpan(t).e))];
+          const atEnd = tag + '_at_end';
+          frames.push('var ' + atEnd + ' = 0;');
+          for (const end of ends) {
+            const checkpoint = tag + '_end_' + end;
+            init.push(checkpoint + ' = 0;');
+            frames.push('if (' + dt + ' == ' + end + ') ' + checkpoint + ' = ' + acc + ';',
+              'if (' + base.end + ' == ' + end + ') ' + atEnd + ' = ' + checkpoint + ';');
+          }
+          frames.push('if (!' + base.active + ') ' + base.value + ' += ' + acc + ' - ' + atEnd + ';');
+        }
+        emitMods(frames, host, prop, dt, base.value);
+        const field = isArena ? prop : boneMode(host).definition.parameters[prop]?.gmlInstanceProperty || prop;
+        if (!isArena && boneMode(host).edge?.[0] === prop) {
+          const offset = tag + '_spawn_offset';
+          init.push(offset + ' = 0;');
+          frames.push('if (' + dt + ' == 0) ' + offset + ' = ' + handles[0] + '.' + field + ' - (' +
+            gmlNumber(twBase(host, prop) - (host.loopEdgeOffset ?? 0)) + ');', base.value + ' += ' + offset + ';');
+        }
+        const value = prop === 'length' ? 'max(1, ' + base.value + ')' :
+          ['hspeed', 'vspeed'].includes(prop) ? base.value + ' * global.delta_time_factor' : base.value;
+        if (host === state.camera || host.presetModHost || hasPoseParent(host)) poseWrites[prop] = { field, value };
+        else for (const handle of handles) {
+          frames.push((pair ? 'if (instance_exists(' + handle + ')) ' : '') + handle + '.' + field + ' = ' + value + ';');
+        }
+      }
+      if (host === state.camera) {
+        if (poseWrites.scale) frames.push('camera.scale_x = max(0.01, ' + poseWrites.scale.value + ');',
+          'camera.scale_y = camera.scale_x;');
+        for (const prop of ['x', 'y']) {
+          if (!poseWrites[prop]) continue;
+          const half = prop === 'x' ? GAME_W / 2 : GAME_H / 2;
+          frames.push('camera.' + prop + ' = ' + poseWrites[prop].value + ' + ' + half + ' * (1 - 1 / camera.scale_x);');
+        }
+        if (poseWrites.angle) frames.push('camera.angle = ' + poseWrites.angle.value + ';');
+      } else if (host.presetModHost || hasPoseParent(host)) emitPresetPoseWrites(init, frames, host, handles, dt, poseWrites);
+      frames.push('}');
+    }
+    return { init, frames };
+  }
+
+  function validateMods(objects) {
+    for (const host of [state.arena, state.camera, ...objects]) {
+      for (const mod of host.mods || []) {
+        if (mod.kind !== 'formula') continue;
+        const { err } = parseFormula(mod.expr);
+        if (err) throw new Error((host === state.arena ? 'Arena' : '骨头 #' + host.id) + ' · ' + mod.prop + '：' + err);
+      }
+    }
+  }
+
+  function buildExport() {
+    syncBoundAudioTimes();
+    emissionCache = null;
+    const schedule = emissionSchedule();
+    if (schedule.errors.size) {
+      const [id, error] = schedule.errors.entries().next().value;
+      throw new Error((OBJECT_LABELS[boneById(id)?.kind] || '对象') + ' #' + id + '：' + error);
+    }
+    const a = state.arena;
+    const embedded = new Map(schedule.soulCues.map(cue => [cue.time, cue]));
+    const objects = state.bones.filter(b =>
+      !b.repeatEffect && !isEmitter(b) && !['presetInstance', 'parent', 'loop'].includes(b.kind) && (!isSoul(b) || !embedded.has(b.time)))
+      .concat(schedule.bones.filter(b => !isSoul(b)), [...embedded.values()], state.camera.cues || []);
+    const emitterIds = new Set(schedule.shots.map(shot => shot.emissionSource));
+    validateMods(objects.concat(state.bones.filter(b => b.kind === 'presetInstance'),
+      projectEmitters().filter(emitter => emitterIds.has(emitter.id))));
+    const modulation = exportModulation(objects);
+    let out = '';
+    out += '/// ============================================================\n';
+    out += '/// 骨头布局（UTEU-Bullet Editor 导出）\n';
+    out += '/// 用法：粘贴到回合对象（turn_xxx）的 Step_0.gml 中\n';
+    out += '/// 分辨率 640×480，坐标原点在左上角\n';
+    out += '/// 缓动：Anim_Create(骨头实例, "属性", ANIM_TWEEN.xx, ANIM_EASE.xx, start, change, frames, delay)\n';
+    out += '///   start 为缓动初始值（编辑器里可单独指定），change = 目标值 - 初始值\n';
+    out += '///   速度缓动会在一段时间内改变生成速度，位移由引擎按帧累加\n';
+    out += '/// 框缓动：Anim_Create(battle_board, "x"/"y"/"up"/"down"/"left"/"right", ...)，从 0 帧起算\n';
+    out += '/// ============================================================\n\n';
+
+    out += 'if (time == 0)\n{\n';
+    if (objects.some(isMediaObject)) out += '\t__animora_media = {};\n';
+    for (const line of modulation.init) out += '\t' + line + '\n';
+    for (const b of objects) {
+      if (b.timelineCut && !exclusiveProps(b).size && !b.templateMotion) out += '\t_bone_' + b.id + ' = noone;\n';
+    }
+    out += '\t// —— Arena 初始化 ——\n';
+    out += '\t// 中心 (' + gmlNumber(a.x) + ', ' + gmlNumber(a.y) + ')，半宽 ' + gmlNumber(a.left) + '/' + gmlNumber(a.right) +
+      '，半高 ' + gmlNumber(a.up) + '/' + gmlNumber(a.down) + '\n';
+    out += '\tbattle_board.x = ' + gmlNumber(a.x) + ';\n';
+    out += '\tbattle_board.y = ' + gmlNumber(a.y) + ';\n';
+    out += '\tbattle_board.angle = ' + gmlNumber(a.angle) + ';\n';
+    out += exportSpecialObject(state.camera, '', false);
+    const cameraExclusive = exclusiveProps(state.camera);
+    for (const tw of state.camera.tws) {
+      if (cameraExclusive.has(tw.prop)) continue;
+      const from = twStart(state.camera, tw);
+      out += '\tAnim_Create(camera, "' + tw.prop + '", ANIM_TWEEN.' + tw.type + ', ANIM_EASE.' + tw.ease +
+        ', ' + gmlNumber(from) + ', ' + gmlNumber(tw.to - from) + ', ' + gmlNumber(tw.dur) + ', ' + gmlNumber(tw.delay) + ');\n';
+    }
+    out += '\tBattle_SetBoardSize(' + gmlNumber(a.up) + ', ' + gmlNumber(a.down) + ', ' + gmlNumber(a.left) + ', ' + gmlNumber(a.right) + ', 0);\n';
+    const arenaExclusive = exclusiveProps(a);
+    (a.tws || []).forEach(function (tq) {
+      if (arenaExclusive.has(tq.prop)) return;
+      const st = twStart(a, tq);
+      out += '\tAnim_Create(battle_board, "' + tq.prop + '", ANIM_TWEEN.' + tq.type + ', ANIM_EASE.' + tq.ease +
+        ', ' + gmlNumber(st) + ', ' + gmlNumber(tq.to - st) + ', ' + gmlNumber(tq.dur) + ', ' + gmlNumber(tq.delay) + ');\n';
+    });
+    out += '}\n';
+
+    const frames = new Map();
+    const endings = new Map();
+    for (const bone of objects) {
+      const audioEnd = bone.kind === 'audio' ? audioEndFrame(bone) : null;
+      if (audioEnd !== null && audioEnd <= bone.time) continue;
+      if (!frames.has(bone.time)) frames.set(bone.time, []);
+      frames.get(bone.time).push(bone);
+      if (audioEnd !== null || bone.timelineCut || (bone.kind === 'texture' && bone.duration >= 0)) {
+        const end = audioEnd ?? bone.time + Math.max(1, bone.timelineCut ?? bone.duration);
+        if (!endings.has(end)) endings.set(end, []);
+        endings.get(end).push(bone);
+      }
+    }
+    let firstSoul = true;
+    for (const t of [...new Set([...frames.keys(), ...endings.keys()])].sort((x, y) => x - y)) {
+      out += '\nif (time == ' + t + ')\n{\n';
+      for (const b of endings.get(t) || []) {
+        if (b.timelineCut && !isMediaObject(b)) {
+          const handle = '_bone_' + b.id;
+          if (b.kind === 'boneWall') {
+            out += '\tif (is_array(' + handle + ')) {\n' +
+              '\t\tfor (var _cut_i = 1; _cut_i < array_length(' + handle + '); _cut_i++) {\n' +
+              '\t\t\tif (instance_exists(' + handle + '[_cut_i])) instance_destroy(' + handle + '[_cut_i]);\n\t\t}\n\t}\n';
+          } else out += '\tif (instance_exists(' + handle + ')) instance_destroy(' + handle + ');\n';
+          continue;
+        }
+        const handle = '__animora_media[$ "' + b.id + '"]';
+        out += '\tif (!is_undefined(' + handle + ')) ';
+        out += b.kind === 'audio' ? 'audio_stop_sound(' + handle + ');\n' :
+          '{ if (instance_exists(' + handle + ')) instance_destroy(' + handle + '); }\n';
+      }
+      const groups = new Map();
+      function spawn(b) {
+        const name = '_bone_' + b.id;
+        if (specialKinds.has(b.kind)) {
+          const code = exportSpecialObject(b, name, firstSoul);
+          if (isSoul(b)) firstSoul = false;
+          return code;
+        }
+        return '\t' + (exclusiveProps(b).size || b.templateMotion || b.timelineCut ? '' : 'var ') + name + ' = ' + boneCall(b) + ';\n' +
+          exportBoneAnimations(b, name);
+      }
+      for (const b of frames.get(t) || []) {
+        if (b.loopRoot == null) out += spawn(b);
+        else {
+          if (!groups.has(b.loopRoot)) groups.set(b.loopRoot, []);
+          groups.get(b.loopRoot).push(b);
+        }
+      }
+      for (const group of groups.values()) {
+        out += '\tfor (var _loop_i = 0; _loop_i < ' + group.length + '; _loop_i++) {\n\t\tswitch (_loop_i) {\n';
+        group.forEach((bone, index) => {
+          out += '\t\tcase ' + index + ':\n' + spawn(bone).replace(/^\t/gm, '\t\t\t') + '\t\t\tbreak;\n';
+        });
+        out += '\t\t}\n\t}\n';
+      }
+      out += '}\n';
+    }
+
+    if (modulation.frames.length) {
+      out += '\n// —— 逐帧独占写入 ——\n';
+      out += '// 随机调制与随机函数在预览和实机中各自采样。\n';
+      out += modulation.frames.join('\n') + '\n';
+    }
+    return out;
+  }
+
+  function downloadGml() {
+    let text;
+    try { text = buildExport(); }
+    catch (error) { alert(error.message); return; }
+    let name = ($('export-name').value || 'bone_layout').trim().replace(/[\\/:*?"<>|]/g, '');
+    if (!name) name = 'bone_layout';
+    if (!/\.gml$/i.test(name)) name += '.gml';
+    downloadFile(new Blob([text], { type: 'text/plain;charset=utf-8' }), name);
+  }
+
+  async function downloadFile(blob, name) {
+    if (desktop.available) {
+      try {
+        if (await desktop.exportFile(name, blob)) notify('已导出 ' + name);
+      } catch (error) { notify('导出失败 · ' + error.message, true); }
+      return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  async function saveLibraryFile(folder, name, data) {
+    if (!desktop.available) {
+      await downloadFile(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), name);
+      return '已开始下载 ' + name;
+    }
+    await desktop.saveJson(folder, name, data);
+    return '已保存到 ' + folder + '/' + name;
+  }
+
+  async function loadDiskLibrary() {
+    if (!desktop.available) return;
+    let library;
+    try { library = await desktop.listLibrary(); }
+    catch (error) {
+      notify('项目库读取失败 · ' + error.message, true);
+      return;
+    }
+
+    const invalidFiles = [];
+    let projectName;
+    for (const file of library.projects) {
+      try {
+        openProjectJson(file.data, false);
+        projectName = file.name;
+        $('export-name').value = file.name.replace(/\.json$/i, '');
+        break;
+      } catch {
+        invalidFiles.push(file.name);
+      }
+    }
+    const presetKey = (preset) => preset.diskSourceKey ?? preset.id + ':' + preset.name;
+    const savedPresets = new Set(presetLibrary.map(presetKey));
+    for (const file of library.presets) {
+      try {
+        const workspaces = parsePresetFile(file.data);
+        const root = workspaces[0];
+        const key = presetKey(root);
+        if (savedPresets.has(key)) continue;
+        for (const preset of workspaces) preset.diskSourceKey = presetKey(preset);
+        addImportedPresets(workspaces);
+        for (const preset of workspaces) savedPresets.add(presetKey(preset));
+      } catch {
+        invalidFiles.push(file.name);
+      }
+    }
+    const status = projectName ? '已打开 ' + projectName : '';
+    $('project-status').textContent = [status, invalidFiles.length ? '跳过无效文件：' + invalidFiles.join('、') : '']
+      .filter(Boolean).join('。');
+    renderAll();
+    save();
+  }
+
+  /* ---------------- 本地快照 ---------------- */
+  const SNAP_KEY = 'uteu_snaps';
+  const SNAP_LIMIT = 10;
+
+  function readSnaps() {
+    try {
+      const list = JSON.parse(localStorage.getItem(SNAP_KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (error) { return []; }
+  }
+
+  function writeSnaps(list) {
+    try {
+      localStorage.setItem(SNAP_KEY, JSON.stringify(list));
+      return true;
+    } catch (error) {
+      alert('快照保存失败（本地存储空间不足）：' + error.message);
+      return false;
+    }
+  }
+
+  function snapLabel(snap) {
+    return snap.name + '（' + snap.bones + ' 骨头）';
+  }
+
+  function renderSnapList(selectId) {
+    const sel = $('snap-list');
+    const snaps = readSnaps();
+    sel.replaceChildren();
+    snaps.forEach(function (snap) {
+      const opt = document.createElement('option');
+      opt.value = String(snap.id);
+      opt.textContent = snapLabel(snap);
+      sel.appendChild(opt);
+    });
+    if (selectId != null) sel.value = String(selectId);
+    const empty = !snaps.length;
+    $('btn-snap-restore').disabled = empty;
+    $('btn-snap-del').disabled = empty;
+    if (empty) sel.title = '暂无快照';
+  }
+
+  function saveSnapshot() {
+    const list = readSnaps();
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const name = (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' '
+      + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    list.unshift({
+      id: Date.now(),
+      name,
+      bones: sceneState.bones.length,
+      data: projectObject()
+    });
+    if (list.length > SNAP_LIMIT) list.length = SNAP_LIMIT;
+    if (!writeSnaps(list)) return;
+    renderSnapList(list[0].id);
+  }
+
+  function restoreSnapshot() {
+    const id = Number($('snap-list').value);
+    const snap = readSnaps().find((s) => s.id === id);
+    if (!snap) return;
+    if (!confirm('恢复到快照「' + snap.name + '」？当前场景可以用撤销回退。')) return;
+    try {
+      openProjectJson(snap.data);
+      flashStage('undo');
+    } catch (error) {
+      alert('快照恢复失败：' + error.message);
+    }
+  }
+
+  function deleteSnapshot() {
+    const id = Number($('snap-list').value);
+    const snaps = readSnaps();
+    const snap = snaps.find((s) => s.id === id);
+    if (!snap) return;
+    if (!confirm('删除快照「' + snap.name + '」？')) return;
+    writeSnaps(snaps.filter((s) => s.id !== id));
+    renderSnapList();
+  }
+
+  /* ---------------- 项目 JSON 存取 ---------------- */
+  function projectObject() {
+    return {
+      editor: 'BoneEditor_Animora',
+      version: 1,
+      arena: sceneState.arena,
+      camera: sceneState.camera,
+      soulHidden: !!sceneState.soulHidden,
+      timeUnit: timeUnit(),
+      markers: sceneState.markers || [],
+      tempos: sceneState.tempos || [],
+      trackNames: sceneState.trackNames || {},
+      bones: sceneState.bones,
+      presets: presetLibrary,
+      nextId,
+      total: sceneState.total
+    };
+  }
+
+  const stageFlashClasses = ['save-flash', 'undo-flash'];
+
+  function flashStage(action) {
+    const stage = $('stage');
+    stage.classList.remove(...stageFlashClasses);
+    void stage.offsetWidth;
+    stage.classList.add(action + '-flash');
+  }
+
+  function playEditorSound(file) {
+    new Audio(gmAssetRoot + file).play().catch(() => {});
+  }
+
+  async function saveProjectJson() {
+    let name = ($('export-name').value || 'bone_project').trim().replace(/[\\/:*?"<>|]/g, '');
+    if (!name) name = 'bone_project';
+    if (!/\.json$/i.test(name)) name += '.json';
+    try {
+      $('project-status').textContent = await saveLibraryFile('projects', name, projectObject());
+      notify($('project-status').textContent);
+      flashStage('save');
+      playEditorSound('snd_save.wav');
+    } catch (error) {
+      $('project-status').textContent = error.message;
+      notify(error.message, true);
+    }
+  }
+
+  function openProjectJson(data, recordUndo = true) {
+    if (!data || typeof data !== 'object' || !data.arena || !Array.isArray(data.bones) ||
+      (data.presets !== undefined && !Array.isArray(data.presets)) ||
+      (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 10 || data.total > 60000))) {
+      throw new Error('不是有效的项目文件。');
+    }
+    const [scene, ...presets] = parsePresetFile({
+      format: presetFileFormat, version: 2, dependencies: [],
+      workspaces: [{ id: 0, name: '', arena: data.arena, camera: data.camera, soulHidden: data.soulHidden, bones: data.bones,
+        markers: data.markers, tempos: data.tempos, trackNames: data.trackNames, total: data.total }, ...(data.presets || [])]
+    }, true);
+    const maxId = [scene, ...presets].reduce((max, workspace) =>
+      workspace.bones.reduce((value, bone) => Math.max(value, bone.id), Math.max(max, workspace.id)), 0);
+    if (maxId >= Number.MAX_SAFE_INTEGER - 1) throw new Error('项目对象编号超出范围。');
+    if (recordUndo) pushUndo();
+    restore(JSON.stringify({
+      arena: scene.arena, camera: scene.camera, soulHidden: scene.soulHidden, bones: scene.bones, presets,
+      markers: scene.markers, tempos: scene.tempos, trackNames: scene.trackNames, timeUnit: data.timeUnit,
+      nextId: Number.isSafeInteger(data.nextId) && data.nextId < Number.MAX_SAFE_INTEGER
+        ? Math.max(data.nextId, maxId + 1) : maxId + 1,
+      total: scene.total
+    }));
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+      document.body.removeChild(ta);
+      return ok;
+    }
+  }
+
+  /* ---------------- 汇总刷新 ---------------- */
+  function renderAll() {
+    syncBoundAudioTimes();
+    emissionCache = null;
+    renderPresets();
+    curTime = clamp(curTime, 0, timelineTotal());
+    renderList();
+    syncInputs(false);
+    draw();
+    updateTimeUI();
+    refreshAbUI();
+    drawTimeline();
+  }
+
+  /* ---------------- 工具栏事件 ---------------- */
+  const batchDialog = $('batch-dialog');
+  const batchForm = $('batch-form');
+  let batchSource = [];
+  function batchPlan() {
+    const count = $('batch-count').valueAsNumber;
+    const at = Math.min(...batchSource.map(b => b.time));
+    const interval = readTimeValue($('batch-interval').value, at);
+    const offset = $('batch-offset').value === '' ? interval : readTimeValue($('batch-offset').value, at);
+    if (!Number.isSafeInteger(count) || count < 1 ||
+        !Number.isSafeInteger(interval) || interval < 1 ||
+        !Number.isSafeInteger(offset) || offset < 0) {
+      return { error: '请输入有效的整数帧数和组数。' };
+    }
+    const size = count * batchSource.length;
+    if (size > 2000) return { error: '单次最多生成 2000 个对象，以保持时间轴可操作。' };
+    const lastOffset = offset + (count - 1) * interval;
+    const start = Math.min(...batchSource.map(function (b) { return b.time; })) + offset;
+    const end = Math.max(...batchSource.map(function (b) { return b.time; })) + lastOffset;
+    if (!Number.isSafeInteger(end)) return { error: '最后生成帧超出了整数范围。' };
+    return { count, interval, offset, size, start, end };
+  }
+
+  function updateBatchPreview() {
+    const plan = batchPlan();
+    const preview = $('batch-preview');
+    preview.classList.toggle('warn', !!plan.error);
+    preview.textContent = plan.error || ('新增 ' + plan.size + ' 个对象 · 生成帧 ' +
+      timeText(plan.start) + (plan.start === plan.end ? '' : '–' + timeText(plan.end)));
+    $('batch-generate').disabled = !!plan.error;
+  }
+
+  $('btn-batch').addEventListener('click', function () {
+    batchSource = state.bones.filter(function (b) { return selected.has(b.id); });
+    if (!batchSource.length) return;
+    if (playing) setPlaying(false);
+    const at = Math.min(...batchSource.map(b => b.time));
+    configureTimeInput($('batch-interval'), 60, at, 1);
+    configureTimeInput($('batch-offset'), NaN, at);
+    updateBatchPreview();
+    batchDialog.showModal();
+  });
+  $('batch-cancel').addEventListener('click', function () { batchDialog.close(); });
+  batchForm.addEventListener('input', updateBatchPreview);
+  batchForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    const plan = batchPlan();
+    if (plan.error) { updateBatchPreview(); return; }
+    pushUndo();
+    const ids = new Set();
+    for (let i = 0; i < plan.count; i++) {
+      const shift = plan.offset + i * plan.interval;
+      const batchIds = new Map(batchSource.map(source => [source.id, nextId++]));
+      for (const source of batchSource) {
+        const bone = structuredClone(source);
+        bone.id = batchIds.get(source.id);
+        bone.time += shift;
+        const relation = bone.parentBinding;
+        if (relation && batchIds.has(relation.id)) {
+          relation.id = batchIds.get(relation.id);
+          relation.at += shift;
+          if (Number.isSafeInteger(relation.parentStart)) relation.parentStart += shift;
+        } else if (relation && bone.kind === 'audio') relation.offset += shift;
+        state.bones.push(bone);
+        ids.add(bone.id);
+      }
+    }
+    selected = ids;
+    arenaSelected = false;
+    twSel = null;
+    curTime = plan.start;
+    openInspector('properties');
+    batchDialog.close();
+    renderAll();
+    save();
+  });
+  document.addEventListener('click', function (e) {
+    for (const menu of document.querySelectorAll('.toolbar-menu[open]')) {
+      if (!menu.contains(e.target)) menu.open = false;
+    }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    const menu = e.target.closest('.toolbar-menu[open]');
+    if (!menu) return;
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  });
+  $('btn-add').addEventListener('click', function () { startPlacement('click'); });
+  $('btn-copy').addEventListener('click', copySelected);
+  $('btn-paste').addEventListener('click', pasteCopied);
+  $('btn-del').addEventListener('click', deleteSelected);
+  $('btn-undo').addEventListener('click', undo);
+  $('btn-download').addEventListener('click', downloadGml);
+  $('btn-save-json').addEventListener('click', saveProjectJson);
+  $('quick-save').onclick = saveProjectJson;
+  $('quick-export').onclick = downloadGml;
+  $('open-library').onclick = () => desktop.openLibrary().catch(error => notify(error.message, true));
+  $('open-library').hidden = !desktop.available;
+  $('quick-code').onclick = () => $('btn-code').click();
+  cv.addEventListener('pointermove', event => {
+    const point = toGame(event);
+    $('canvas-pos').textContent = 'X ' + Math.round(point.x) + '   Y ' + Math.round(point.y);
+  });
+  cv.addEventListener('pointerleave', () => { $('canvas-pos').textContent = 'X  —   Y  —'; });
+  $('stage').addEventListener('animationend', (e) => {
+    if (e.animationName === 'stage-flash' && e.target === $('stage')) e.target.classList.remove(...stageFlashClasses);
+  });
+  $('btn-snap-save').addEventListener('click', saveSnapshot);
+  $('btn-snap-restore').addEventListener('click', restoreSnapshot);
+  $('btn-snap-del').addEventListener('click', deleteSnapshot);
+  renderSnapList();
+  $('btn-open-json').addEventListener('click', function () { $('project-file').click(); });
+  $('project-file').addEventListener('change', async function () {
+    const file = this.files && this.files[0];
+    this.value = '';
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (!confirm('打开项目会替换当前场景和预设（可以用撤销恢复），继续？')) return;
+      openProjectJson(data);
+      $('export-name').value = file.name.replace(/\.json$/i, '');
+    } catch (error) {
+      alert('项目 JSON 读取失败：' + error.message);
+    }
+  });
+  $('btn-clear').addEventListener('click', function () {
+    const defaults = defaultWorkspaceArena(presetsView);
+    const camera = defaultCamera();
+    if (!state.bones.length && JSON.stringify(state.arena) === JSON.stringify(defaults) &&
+        JSON.stringify(state.camera) === JSON.stringify(camera) && !state.soulHidden) return;
+    if (!confirm('清空所有对象并恢复战斗框和摄像机的默认设置？')) return;
+    pushUndo();
+    state.bones = [];
+    state.arena = defaults;
+    state.camera = camera;
+    state.soulHidden = false;
+    selected.clear();
+    arenaSelected = false;
+    renderAll();
+    save();
+  });
+
+  $('opt-grid').addEventListener('change', function () {
+    settings.grid = this.checked;
+    draw();
+  });
+  $('opt-snap').addEventListener('change', function () {
+    settings.snap = this.checked;
+  });
+  $('opt-snapstep').addEventListener('change', function () {
+    settings.snapStep = clamp(parseFloat(this.value) || 10, 1, 200);
+    this.value = settings.snapStep;
+  });
+  $('opt-out').addEventListener('change', function () {
+    settings.showOut = this.checked;
+    renderAll();
+  });
+  $('opt-angsnap').addEventListener('change', function () {
+    settings.angleSnap = this.checked;
+  });
+  $('opt-angstep').addEventListener('change', function () {
+    settings.angleStep = parseFloat(this.value) || 15;
+  });
+  $('opt-twopoint').addEventListener('change', function () {
+    settings.twoPoint = this.checked;
+    const sub = $('opt-twopoint-angle');
+    sub.disabled = !this.checked;
+    $('lbl-twopoint-angle').style.opacity = this.checked ? '1' : '.45';
+    if (!this.checked) {
+      sub.checked = false;
+      settings.twoPointAngle = false;
+    }
+  });
+  $('opt-twopoint-angle').addEventListener('change', function () {
+    settings.twoPointAngle = this.checked;
+  });
+  $('opt-zoom').addEventListener('input', function () {
+    const nz = clamp(parseFloat(this.value) || 2, 0.5, 4);
+    if (Math.abs(nz - zoom) < 0.001) return;
+    autoFit = false;
+    zoom = nz;
+    resizeCanvas();
+    syncCanvasZoomUI();
+    draw();
+  });
+
+  const modal = $('code-modal');
+  $('btn-code').addEventListener('click', function () {
+    this.closest('details').open = false;
+    try { $('code-text').value = buildExport(); }
+    catch (error) { alert(error.message); return; }
+    modal.style.display = 'flex';
+  });
+  $('modal-close').addEventListener('click', function () { modal.style.display = 'none'; });
+  $('modal-copy').addEventListener('click', async function () {
+    const ok = await copyText($('code-text').value);
+    this.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { $('modal-copy').textContent = '复制'; }, 1200);
+  });
+  modal.addEventListener('click', function (e) { if (e.target === modal) modal.style.display = 'none'; });
+
+  function setTimelineCut(bone, duration) {
+    if (['blaster', 'boneWall', 'circle'].includes(bone.kind)) bone.timelineCut = duration;
+    else bone.duration = duration;
+  }
+
+  function moveSoulCue(cue, frame) {
+    const root = boneById(cue.emissionRoot);
+    if (!root) { cue.time = frame; return; }
+    const offsets = root.soulCueOffsets ??= {};
+    offsets[cue.emissionPath] = (offsets[cue.emissionPath] || 0) + frame - cue.time;
+  }
+
+  function timelineRangeEnd(bone) {
+    const duration = timelineBarDuration(bone);
+    return duration < 0 ? timelineTotal() : Math.min(timelineTotal(), bone.time + duration);
+  }
+
+  function trimSoulSelection(frame, fromLeft) {
+    const cues = effectiveSoulCues(emissionSchedule().soulCues);
+    const index = cues.findLastIndex(cue => cue.t <= frame);
+    const current = cues[index]?.b;
+    if (!current || !selected.has(current.id) || frame <= current.time || frame >= timelineTotal()) return false;
+    if (fromLeft) {
+      pushUndo();
+      moveSoulCue(current, frame);
+      return true;
+    }
+    const next = cues[index + 1]?.b;
+    pushUndo();
+    if (next) moveSoulCue(next, frame);
+    else {
+      const red = makeBone(state.arena.x, state.arena.y, 'soulRed', nextId++);
+      red.time = frame;
+      state.bones.push(red);
+    }
+    return true;
+  }
+
+  function trimTimelineSelection(fromLeft) {
+    const frame = Math.round(curTime);
+    const modHost = modSel && twHostByKey(modSel.key);
+    const mod = modHost && modHost === twqHost() && modHost.mods?.find(entry => entry.id === modSel.id);
+    const tween = twCurrent();
+    const clip = mod ? { host: modHost, item: mod } : tween ? { host: tween.host, item: tween.tw } : null;
+    if (clip) {
+      const { host, item } = clip;
+      const row = { host, mod: item };
+      const { s, e } = mod ? modTimes(row) : twTimes(item, host);
+      if (frame <= s || frame >= e) return false;
+      pushUndo();
+      if (fromLeft) item.delay = frame - twHostStart(host);
+      item.dur = fromLeft ? e - frame : frame - s;
+    } else {
+      const objects = state.bones.filter(bone => selected.has(bone.id) && !isSoul(bone) &&
+        bone.time < frame && frame < timelineRangeEnd(bone));
+      if (objects.length) {
+        pushUndo();
+        for (const bone of objects) {
+          const end = timelineRangeEnd(bone);
+          const removed = fromLeft ? frame - bone.time : end - frame;
+          if (fromLeft) {
+            if (bone.kind === 'audio') bone.audioIn = audioInFrame(bone) + removed;
+            bone.time = frame;
+          }
+          setTimelineCut(bone, fromLeft ? end - frame : frame - bone.time);
+        }
+      } else if (!trimSoulSelection(frame, fromLeft)) return false;
+    }
+    renderAll();
+    save();
+    return true;
+  }
+
+  function splitSelectedAudio() {
+    const frame = Math.round(curTime);
+    const clips = state.bones.filter(bone => selected.has(bone.id) && bone.kind === 'audio' &&
+      bone.time < frame && frame < audioEndFrame(bone));
+    if (!clips.length) return false;
+    pushUndo();
+    const rightClips = [];
+    const tracks = new Map(twLanePack(state.bones).flatMap((lane, index) =>
+      lane.items.map(({ b }) => [b.id, index])));
+    for (const clip of clips) {
+      const end = audioEndFrame(clip);
+      const offset = frame - clip.time;
+      clip.track = tracks.get(clip.id);
+      const right = { ...structuredClone(clip), id: nextId++, time: frame,
+        duration: end - frame, audioIn: audioInFrame(clip) + offset };
+      clip.duration = offset;
+      state.bones.push(right);
+      rightClips.push(right.id);
+    }
+    selected = new Set(rightClips);
+    renderAll();
+    save();
+    return true;
+  }
+
+  /* ---------------- 键盘 ---------------- */
+  window.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (!e.repeat) {
+        if (document.activeElement?.classList.contains('number-control') || document.activeElement === formulaInput) {
+          document.activeElement.blur();
+        }
+        saveProjectJson();
+      }
+      return;
+    }
+    if (document.querySelector('dialog[open]')) return;
+    if (e.code === 'AltLeft' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      if (!e.repeat && !drag && !tlDrag && !gripDrag && modal.style.display !== 'flex') startPlacement('alt');
+      return;
+    }
+    if (placement) {
+      if (e.key === 'Escape') { e.preventDefault(); finishPlacement(null); }
+      return;
+    }
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+
+    if (playing && soulPreview && !mod && !e.altKey && (e.key.startsWith('Arrow') || e.key === 'Shift' || key === 'x')) {
+      soulKeys.add(key === 'x' ? key : e.key);
+      if (e.key !== 'Shift') e.preventDefault();
+      return;
+    }
+
+    if (!e.repeat && !drag && !tlDrag) {
+      if (mod && key === 'b' && splitSelectedAudio()) { e.preventDefault(); return; }
+      if (!mod && !e.altKey && (key === 'q' || key === 'e') && trimTimelineSelection(key === 'q')) {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (mod && key === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+    if (e.code === 'Space' && e.target.closest?.('button')) return;
+    if (mod && key === 'c') { e.preventDefault(); copySelected(); return; }
+    if (mod && key === 'v') { e.preventDefault(); pasteCopied(); return; }
+    if (e.key === ' ' || e.code === 'Space') { e.preventDefault(); setPlaying(!playing); return; }
+    const deleting = e.key === 'Delete' || e.key === 'Backspace';
+    if (modSel) {
+      const host = twHostByKey(modSel.key);
+      if (host !== twqHost()) modSel = null;
+      else if (deleting && deleteMod(host, modSel.id)) { e.preventDefault(); return; }
+      else if (e.key === 'Escape') {
+        modSel = null;
+        e.preventDefault();
+        drawTimeline();
+        return;
+      }
+    }
+    /* 选中缓动块时：Delete/[ ]/←→ 作用于该缓动 */
+    if (deleting && twCurrent()) {
+      e.preventDefault();
+      $('tw-pop').style.display = 'none';
+      deleteTwSel();
+      drawTimeline();
+      return;
+    }
+    if (twSel && $('tw-pop').style.display !== 'block') {
+      const cur = twCurrent();
+      if (cur) {
+        const step = e.shiftKey ? 10 : 1;
+        if (e.key === 'Escape') { e.preventDefault(); twSel = null; renderTweenQueue(); drawTimeline(); return; }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          pushUndo();
+          cur.tw.delay = fitTween(cur.host, cur.tw, twSpan(cur.tw).s + (e.key === 'ArrowLeft' ? -step : step));
+          renderAll();
+          save();
+          return;
+        }
+        if (e.key === '[' || e.key === ']') {
+          e.preventDefault();
+          pushUndo();
+          cur.tw.dur = Math.max(1, cur.tw.dur + (e.key === ']' ? step : -step));
+          cur.tw.delay = fitTween(cur.host, cur.tw, twSpan(cur.tw).s);
+          renderAll();
+          save();
+          return;
+        }
+      }
+    }
+    if (deleting) { e.preventDefault(); deleteSelected(); return; }
+    if (e.key === 'Escape') { selected.clear(); renderAll(); return; }
+    if (e.key === 'Home') { e.preventDefault(); setPlaying(false); seek(0); return; }
+    if (e.key === 'End') { e.preventDefault(); setPlaying(false); seek(timelineTotal()); return; }
+    if (!mod && key === 'i') { setAbPoint('a'); return; }
+    if (!mod && key === 'o') { setAbPoint('b'); return; }
+    if (e.key.indexOf('Arrow') === 0) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      if (e.altKey) {
+        /* Alt + 方向键：微调骨头坐标（原来裸方向键的职责） */
+        if (e.key === 'ArrowLeft') nudge(-step, 0);
+        else if (e.key === 'ArrowRight') nudge(step, 0);
+        else if (e.key === 'ArrowUp') nudge(0, -step);
+        else if (e.key === 'ArrowDown') nudge(0, step);
+        return;
+      }
+      /* ←/→：逐帧；Shift：±10 帧 */
+      if (e.key === 'ArrowLeft') { setPlaying(false); seek(curTime - step); }
+      else if (e.key === 'ArrowRight') { setPlaying(false); seek(curTime + step); }
+      else if (e.key === 'ArrowUp') nudge(0, -step);
+      else if (e.key === 'ArrowDown') nudge(0, step);
+      return;
+    }
+  });
+  window.addEventListener('keyup', function (e) {
+    soulKeys.delete(e.key.toLowerCase() === 'x' ? 'x' : e.key);
+    if (e.code !== 'AltLeft' || placement?.mode !== 'alt') return;
+    e.preventDefault();
+    finishPlacement(placementPoint);
+  });
+  window.addEventListener('blur', () => soulKeys.clear());
+
+  /* ---------------- 启动 ---------------- */
+  load();
+  renderResources();
+  reloadLibrary();
+  const stage = $('stage');
+  zoom = fitZoom();
+  resizeCanvas();
+  new ResizeObserver(() => {
+    if (!presetsView && autoFit) {
+      zoom = fitZoom();
+      syncCanvasZoomUI();
+    }
+    resizeCanvas();
+    draw();
+  }).observe(stage);
+
+  syncCanvasZoomUI();
+  renderAll();
+  syncZoomUI();
+  await loadDiskLibrary();
+  document.fonts.ready.then(() => { draw(); drawTimeline(); });
+
+  /* 浏览器回归测试接口 */
+  if (!window.__TAURI_INTERNALS__) window.__tlDebug = {
+    get state() { return state; },
+    get soulPreview() { return soulPreview; },
+    get playing() { return playing; },
+    rows: twRows,
+    metrics: tlMetrics,
+    x: tlX,
+    sel: function () { return twSel; },
+    get lane() { return TL_LANE; },
+    get ruler() { return TL_RULER; },
+    select: function (key, index) { twSel = { key: key, index: index }; drawTimeline(); },
+    open: function (key) { twOpenState[key] = true; drawTimeline(); },
+    view: boneView,
+    arenaView: arenaView,
+    travel: travel,
+    speedAt: speedAt,
+    path: tweenPath,
+    zoom: function () { return zoom; },
+    export: buildExport,
+    onlySel: function (v) { tlOnlySel = !!v; $('tl-only-sel').checked = !!v; drawTimeline(); return twRows().length; },
+    pick: function (ids, arena) {
+      selected = new Set(ids || []);
+      arenaSelected = !!arena;
+      renderList(); renderTweenQueue(); draw(); drawTimeline();
+    },
+    seek: function (t) { curTime = t; draw(); drawTimeline(); }
+  };
+})();

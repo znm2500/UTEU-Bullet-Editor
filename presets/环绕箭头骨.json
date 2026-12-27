@@ -1,0 +1,162 @@
+{
+  "format": "animora-emitter-preset",
+  "version": 1,
+  "emitters": [
+    {
+      "kind": "emitter",
+      "id": 1,
+      "x": 420,
+      "y": 320,
+      "length": 0,
+      "angle": 0,
+      "type": 0,
+      "out": 0,
+      "rotate": 10,
+      "auto_destroy": false,
+      "duration": 61,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 0,
+      "tws": [
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 0,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 420
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 0,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 220,
+          "from": 320
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 9,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 220,
+          "from": 320
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 9,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 220
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 18,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 220
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 18,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 420,
+          "from": 320
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 27,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 420,
+          "from": 320
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 27,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 420
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 36,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 420
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 36,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 220,
+          "from": 320
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 45,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 220,
+          "from": 320
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 45,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 220
+        },
+        {
+          "prop": "x",
+          "dur": 9,
+          "delay": 54,
+          "type": "SINE",
+          "ease": "IN",
+          "to": 320,
+          "from": 220
+        },
+        {
+          "prop": "y",
+          "dur": 9,
+          "delay": 54,
+          "type": "SINE",
+          "ease": "OUT",
+          "to": 420,
+          "from": 320
+        }
+      ],
+      "emitCount": 7,
+      "emitInterval": 10,
+      "emitOffset": 0,
+      "emitPhase": 0,
+      "emitTarget": "arrow",
+      "emitOrientationVersion": 1,
+      "emitTemplate": true,
+      "emitAnchor": {
+        "x": 320,
+        "y": 320
+      },
+      "emitName": "环绕箭头骨"
+    }
+  ]
+}
