@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UTEU-Bullet Editor</title>
-<link rel="icon" type="image/png" href="assets/red-soul.png">
+<link rel="icon" type="image/png" href="assets/app-icon.png">
 <link rel="preload" href="assets/fzxs.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="base.css">
 <link rel="stylesheet" href="pixel.css">
@@ -163,7 +163,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   </aside>
   <aside id="object-panel" aria-label="场景对象">
     <h2><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg>对象 <span id="bone-count"></span></h2>
-    <button id="scene-arena" type="button" aria-pressed="false"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>战斗框</span></button>
+    <button id="scene-board" type="button" aria-pressed="false"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>战斗框</span></button>
     <div style="display:flex;gap:5px;margin-bottom:5px">
       <button id="scene-soul" type="button" style="flex:1;text-align:left"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-heart"/></svg><span>灵魂</span></button>
       <button id="scene-soul-vis" type="button" aria-label="显示灵魂" aria-pressed="true" title="显示或隐藏灵魂及其音效"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg></button>
@@ -176,39 +176,53 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <button type="button" data-inspector="properties" aria-controls="inspect-properties" aria-pressed="true">属性</button>
       <button type="button" data-inspector="tweens" aria-controls="inspect-tweens" aria-pressed="false">缓动</button>
       <button type="button" data-inspector="mods" aria-controls="inspect-mods" aria-pressed="false">调制</button>
-      <button type="button" id="loop-tab" data-inspector="loop" aria-controls="inspect-loop" aria-pressed="false" disabled>For 效果</button>
+      <button type="button" id="loop-tab" data-inspector="loop" aria-controls="inspect-loop" aria-pressed="false" disabled>重复</button>
     </nav>
 
     <div class="inspector-body">
 
-    <section id="inspect-arena" hidden aria-label="战斗框">
+    <section id="inspect-board" hidden aria-label="战斗框">
       <div class="grid3">
-        <label>x<input id="a-x" type="number" step="any"></label>
-        <label>y<input id="a-y" type="number" step="any"></label>
+        <label class="span2">战斗框形状<select id="a-shape"></select></label>
+        <label>边数<input id="a-sides" type="number" min="3" max="32" step="1"></label>
+        <label>圆角半径<input id="a-corner" type="number" min="1" step="any"></label>
+      </div>
+
+      <div class="grid2" id="shape-radii">
+        <label><span id="shape-radius-label">横向半径</span><input id="a-rx" type="number" min="10" step="any"></label>
+        <label>纵向半径<input id="a-ry" type="number" min="10" step="any"></label>
+      </div>
+      <div class="grid3">
+        <label>中心 X<input id="a-x" type="number" step="any"></label>
+        <label>中心 Y<input id="a-y" type="number" step="any"></label>
         <label>角度<input id="a-angle" type="number" step="any"></label>
-        <label>up<input id="a-up" type="number" min="10" step="any"></label>
-        <label>down<input id="a-down" type="number" min="10" step="any"></label>
-        <span></span>
-        <label>left<input id="a-left" type="number" min="10" step="any"></label>
-        <label>right<input id="a-right" type="number" min="10" step="any"></label>
+        <label>上边距<input id="a-up" type="number" min="10" step="any"></label>
+        <label>下边距<input id="a-down" type="number" min="10" step="any"></label>
+        <span class="rect-spacer"></span>
+        <label>左边距<input id="a-left" type="number" min="10" step="any"></label>
+        <label>右边距<input id="a-right" type="number" min="10" step="any"></label>
         <span></span>
       </div>
       <div class="hint" id="a-rect"></div>
+      <div class="hint">在当前帧修改形状即可添加切换点。</div>
+      <div class="row-btns" id="shape-keys"></div>
+      <button type="button" id="a-del-shape" hidden>删除切换点</button>
       <div class="row-btns">
-        <button id="a-tw" title="选中框并编辑它的缓动">编辑框缓动</button>
+        <button id="a-tw" title="选择战斗框并编辑缓动">编辑战斗框缓动</button>
         <button id="a-reset">恢复默认</button>
       </div>
     </section>
 
-    <section id="inspect-properties" aria-label="骨头属性">
+    <section id="inspect-properties" aria-label="对象属性">
       <div class="no-selection">
         <img src="assets/red-soul.png" alt="">
         <strong>请选择一个对象</strong>
         <span>在画布或时间轴中选择对象<br>即可编辑参数</span>
-        <div class="tips"><div>放置资源 <kbd>左 Alt</kbd></div><div>播放 / 暂停 <kbd>Space</kbd></div><div>逐帧预览 <kbd>← →</kbd></div></div>
+        <div class="tips"><div>放置资源 <kbd>左 Alt</kbd></div><div>播放 / 暂停 <kbd>空格</kbd></div><div>逐帧预览 <kbd>← →</kbd></div></div>
       </div>
       <fieldset id="props" disabled>
         <legend id="props-title">未选中</legend>
+        <label id="soul-choice" hidden>灵魂颜色<select id="soul-color"></select></label>
         <label id="parent-binding-panel" hidden>父物体<select id="parent-binding"></select></label>
         <div class="property-group">
           <h3>位置与形状</h3>
@@ -252,6 +266,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <label>自旋<input id="i-rotate" type="number" step="0.1"></label>
             <label>水平速度<input id="i-hspeed" type="number" step="0.5"></label>
             <label>垂直速度<input id="i-vspeed" type="number" step="0.5"></label>
+            <label hidden>合速度<input id="i-speed" type="number" min="0" step="any"></label>
+            <label hidden>移动方向（°）<input id="i-direction" type="number" step="any"></label>
           </div>
         </div>
         <div class="property-group collision-properties">
@@ -261,20 +277,21 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <option value="1">1 蓝（移动时伤害）</option>
             <option value="2">2 橙（静止时伤害）</option>
             <option value="3">3 绿（回血）</option>
-            <option value="4">4 黄（伤害）</option>
+            <option value="4">4 黄（可击碎）</option>
           </select></label>
           <div class="checks">
             <label><input type="checkbox" id="i-out"> 绘制在战斗框外</label>
-            <label><input type="checkbox" id="i-auto"> 碰撞后销毁</label>
+            <label><input type="checkbox" id="i-auto"> 离开房间后销毁</label>
           </div>
         </div>
+        <label id="path-binding" hidden>路径函数名（可选）<input id="path-function" type="text" spellcheck="false" placeholder="scr_path"></label>
         <label id="media-binding" hidden>GameMaker 资源名<input id="media-gml-name" type="text"></label>
         <button id="preset-edit-mods" class="mini" type="button" hidden>编辑预设对象调制</button>
         <div class="hint" id="props-hint"></div>
       </fieldset>
     </section>
 
-    <section id="inspect-loop" aria-label="For 效果" hidden>
+    <section id="inspect-loop" aria-label="重复" hidden>
       <form id="loop-form" autocomplete="off">
         <div id="loop-target" class="hint"></div>
         <label id="loop-template-source">从对象复制模板<select name="source"></select></label>
@@ -290,7 +307,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <label>相对角度<input name="angle" type="text" autocomplete="off" placeholder="例如 360*i/n"></label>
           <div id="loop-extra-formulas"></div>
           <label>添加参数公式<select id="loop-formula-param"></select></label>
-          <p class="hint">i 从 0 开始，n 是次数，base 是当前参数的原值。相对参数的 base 为 0。For 随机结果按副本固定，并随布局导出。</p>
+          <p class="hint">i 从 0 开始，n 是次数，base 是当前参数的原值。相对参数的 base 为 0。随机结果按副本固定，并随布局导出。</p>
         </div>
         <div id="loop-template-fields"></div>
         <p id="loop-error" role="alert"></p>
@@ -340,18 +357,22 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <details class="toolbar-menu">
         <summary><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg>视图设置<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"/></svg></summary>
         <div class="toolbar-popover wide">
+        <label class="inline language-row">界面语言<select id="opt-language" translate="no" aria-label="界面语言">
+          <option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option>
+        </select></label>
+      <label class="inline"><input type="checkbox" id="opt-hud" checked>战斗界面</label>
       <label class="inline"><input type="checkbox" id="opt-grid" checked>网格</label>
       <div class="snap-row">
         <label class="inline"><input type="checkbox" id="opt-snap">坐标吸附</label>
         <input id="opt-snapstep" type="number" min="1" max="200" step="1" value="10" title="吸附步长（像素）">
-        <span class="snap-unit">px</span>
+        <span class="snap-unit">像素</span>
       </div>
       <div class="snap-row">
         <label class="inline"><input type="checkbox" id="opt-angsnap">角度吸附</label>
         <select id="opt-angstep" style="width:70px"><option value="15">15°</option><option value="45">45°</option><option value="90">90°</option></select>
       </div>
       <label class="inline"><input type="checkbox" id="opt-out">越界提示</label>
-      <label class="inline"><input type="checkbox" id="opt-twopoint" title="两点式：拖端点时固定另一端，同时改变 length 与原点">两点式</label>
+      <label class="inline"><input type="checkbox" id="opt-twopoint" title="两点式：拖端点时固定另一端，同时改变 长度 与原点">两点式</label>
       <label class="inline" id="lbl-twopoint-angle" style="opacity:.45"><input type="checkbox" id="opt-twopoint-angle" disabled title="开启后端点可自由拖动，角度随之改变（受角度吸附影响）">拖拽改角度</label>
         </div>
       </details>
@@ -380,6 +401,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       </div>
       <button id="quick-save" type="button" title="保存项目 JSON · Ctrl+S"><svg class="ui-icon" aria-hidden="true"><use href="#ui-save"/></svg><span>保存</span></button>
       <button id="quick-export" type="button"><svg class="ui-icon" aria-hidden="true"><use href="#ui-file-output"/></svg><span>导出 GML</span></button>
+      <button id="quick-package" type="button" title="导出 Undertale Engine Ultra 回合脚本或本地资源包"><svg class="ui-icon" aria-hidden="true"><use href="#ui-layers"/></svg><span>导出 YYMPS</span></button>
     </div>
     <div id="stage-tools">
       <nav class="workspace-tabs" aria-label="工作区">
@@ -444,14 +466,14 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           </details>
         </div>
         <button id="tl-add-marker" aria-label="添加标签" type="button" title="在播放头位置添加标签"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-bookmark-plus"/></svg><span>标签</span></button>
-        <button id="tl-beats" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-audio-lines"/></svg><span>BPM</span></button>
+        <button id="tl-beats" type="button" title="节拍设置" aria-label="节拍设置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-audio-lines"/></svg><span>节拍</span></button>
 
-        <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel">只看选中</label>
+        <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel" aria-label="只看选中对象"><span class="wide-label">只看选中</span><span class="compact-label">选中</span></label>
         <label class="inline" title="时间轴总长（帧）：超出总长的骨头不会自动加长总长">总长
           <input id="tl-total" type="number" min="10" max="60000" step="60" value="600" style="width:72px">
         </label>
-        <details id="timeline-settings" class="toolbar-menu"><summary>轨道选项 ▴</summary><div class="toolbar-popover">
-        <label class="inline" title="开启后，关闭「绘制在战斗框外」的对象只显示框内部分"><input type="checkbox" id="tl-arena-mask">战斗框遮罩</label>
+        <details id="timeline-settings" class="toolbar-menu"><summary><span class="wide-label">轨道选项 ▴</span><span class="compact-label">轨道 ▴</span></summary><div class="toolbar-popover">
+        <label class="inline" title="开启后，关闭「绘制在战斗框外」的对象只显示框内部分"><input type="checkbox" id="tl-board-mask">战斗框遮罩</label>
         <label class="inline" title="切换选中对象时保留已经展开的缓动和调制子轨"><input type="checkbox" id="tl-keep-open" checked>保留展开</label>
         <label class="inline" title="仅显示选中对象的缓动子轨；关闭时不显示"><input type="checkbox" id="tl-tw-all" checked>缓动子轨</label>
         </div></details>
@@ -562,11 +584,29 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   </form>
 </dialog>
 
+<dialog id="package-dialog" class="timeline-dialog" aria-labelledby="package-heading">
+  <form method="dialog">
+    <div class="package-title"><h2 id="package-heading">*  导出回合</h2><span>UNDERTALE ENGINE ULTRA</span></div>
+    <label for="package-name">资源名称</label>
+    <input id="package-name" type="text" required maxlength="48" pattern="[A-Za-z0-9_]+" spellcheck="false" autocomplete="off" aria-describedby="package-hint">
+    <p id="package-hint">使用英文字母、数字或下划线。不同回合请使用不同名称。</p>
+    <label class="inline"><input type="checkbox" id="package-turn" checked>在资源包中加入回合对象</label>
+    <div id="package-files" aria-live="polite"></div>
+    <div id="package-usage"></div>
+    <div id="package-media" hidden></div>
+    <div class="dialog-actions">
+      <button type="button" id="package-cancel">取消</button>
+      <button type="submit" id="package-script" value="script">仅存脚本 .gml</button>
+      <button type="submit" id="package-save" value="package">导出 .yymps</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="code-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.8);z-index:100;align-items:center;justify-content:center;">
   <div style="background:#1c1e24;border:1px solid #3a3f4b;border-radius:8px;width:min(860px,92vw);height:min(640px,88vh);display:flex;flex-direction:column;padding:14px;gap:10px;">
     <div style="display:flex;align-items:center;gap:10px;">
-      <strong style="font-size:13px;">导出的 GML</strong>
-      <span style="color:#767c8c;font-size:11px;">粘贴到回合对象 Step_0.gml 中使用</span>
+      <strong>导出的 GML</strong>
+      <span >回合 Step 片段 · 完整脚本请选「导出 YYMPS」</span>
       <div style="flex:1"></div>
       <button id="modal-copy">复制</button>
       <button id="modal-close">关闭</button>
@@ -612,7 +652,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <div id="formula-numbers" aria-label="拖动公式数字"></div>
       <label>下限<input name="min" type="number" step="any" placeholder="不限"></label>
       <label>上限<input name="max" type="number" step="any" placeholder="不限"></label>
-      <p>t 为调制区间帧数，time 为回合帧数。b&lt;ID&gt;.x 和 ax 等引用属性的缓动值。</p>
+      <p>t 为调制区间帧数，time 为回合帧数。b&lt;ID&gt;.x 和 board.x 等引用属性的缓动值。</p>
       <p>随机函数在预览和实机中各自采样。</p>
     </div>
     <label>属性<select name="prop"></select></label>
@@ -630,7 +670,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <p id="mod-pop-err" role="alert"></p>
     <div class="mod-actions"><button id="mod-pop-close" type="button">取消</button><button type="submit">应用</button></div>
 </form>
-<script src="dock.js"></script>
+<script type="module" src="dock.js"></script>
 <script type="module" src="editor.js"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@
 const boneDefinitions = {
   "arrow": {
     "id": "arrow",
-    "name": "箭头骨头",
+    "name": "箭头骨",
     "category": "bones",
     "gml": {
       "function": "Battle_MakeBoneArrow",
@@ -29,7 +29,7 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 10,
-      "editorExportCount": 13
+      "editorExportCount": 20
     },
     "placement": {
       "x": "pointer.x",
@@ -75,7 +75,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -97,7 +97,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -130,46 +130,6 @@ const boneDefinitions = {
         "gmlDefault": 30,
         "gmlArgument": "extra_angle",
         "gmlInstanceProperty": "extra_angle"
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -209,13 +169,12 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 7,
-      "editorExportCount": 13,
-      "editorNote": "编辑器显式补齐第 13 个实参 point=0，边缘函数会直接读取该位置。"
+      "editorExportCount": 16
     },
     "placement": {
       "x": "pointer.x",
       "y": {
-        "source": "arenaEdge",
+        "source": "boardEdge",
         "side": "down",
         "inwardSign": -1,
         "inset": 5,
@@ -234,7 +193,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "editable": false,
-        "derivedFrom": "arenaEdge"
+        "derivedFrom": "boardEdge"
       },
       "length": {
         "label": "长度",
@@ -265,7 +224,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -288,7 +247,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -305,56 +264,6 @@ const boneDefinitions = {
         "type": "integer",
         "unit": "frame",
         "minimum": 0
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone",
-        "editorExportValue": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone",
-        "editorExportValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -391,8 +300,8 @@ const boneDefinitions = {
         "rott"
       ],
       "requiredCount": 9,
-      "editorExportCount": 12,
-      "editorNote": "环形自旋传给 rot，旋转相位通过实例 rott 写入。构造函数的可选 duration 和 rott 当前不由编辑器传入。"
+      "editorExportCount": 13,
+      "editorNote": "引擎构造函数的末两个参数误读 duration。改为创建后写入 duration 与 rott。"
     },
     "placement": {
       "x": "pointer.x",
@@ -440,7 +349,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -511,32 +420,6 @@ const boneDefinitions = {
         "gmlInstanceProperty": "extra_angle"
       }
     },
-    "optionalGmlParameters": {
-      "roting": {
-        "label": "骨头跟随环的朝向",
-        "type": "boolean",
-        "gmlDefault": 1,
-        "editorExportValue": 1
-      },
-      "rotate": {
-        "label": "构造函数的 rotate 参数",
-        "type": "number",
-        "unit": "deg/frame",
-        "gmlDefault": 0
-      },
-      "duration": {
-        "label": "持续帧数",
-        "type": "integer",
-        "unit": "frame",
-        "gmlDefault": -1
-      },
-      "rott": {
-        "label": "构造函数的 rott 参数",
-        "type": "number",
-        "unit": "deg",
-        "gmlDefault": 0
-      }
-    },
     "tweenable": [
       "x",
       "y",
@@ -576,12 +459,11 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 7,
-      "editorExportCount": 13,
-      "editorNote": "编辑器显式补齐第 13 个实参 point=0，边缘函数会直接读取该位置。"
+      "editorExportCount": 16
     },
     "placement": {
       "x": {
-        "source": "arenaEdge",
+        "source": "boardEdge",
         "side": "left",
         "inwardSign": 1,
         "inset": 5,
@@ -596,7 +478,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "editable": false,
-        "derivedFrom": "arenaEdge"
+        "derivedFrom": "boardEdge"
       },
       "y": {
         "label": "Y",
@@ -632,7 +514,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -655,7 +537,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -672,56 +554,6 @@ const boneDefinitions = {
         "type": "integer",
         "unit": "frame",
         "minimum": 0
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone",
-        "editorExportValue": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone",
-        "editorExportValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -762,7 +594,7 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 10,
-      "editorExportCount": 11
+      "editorExportCount": 19
     },
     "placement": {
       "x": "pointer.x",
@@ -808,7 +640,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -830,7 +662,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -847,51 +679,6 @@ const boneDefinitions = {
         "type": "integer",
         "unit": "frame",
         "minimum": 0
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -930,7 +717,7 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 8,
-      "editorExportCount": 9,
+      "editorExportCount": 17,
       "returnType": "instance[2]",
       "tweenConditions": {
         "gapPosition": {
@@ -982,7 +769,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -1005,7 +792,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -1050,7 +837,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "minimum": 0,
-        "derivedFrom": "arenaAndGap",
+        "derivedFrom": "boardAndGap",
         "editableWhen": {
           "gapLocked": false
         }
@@ -1060,55 +847,10 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "minimum": 0,
-        "derivedFrom": "arenaAndGap",
+        "derivedFrom": "boardAndGap",
         "editableWhen": {
           "gapLocked": false
         }
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -1149,7 +891,7 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 8,
-      "editorExportCount": 9,
+      "editorExportCount": 17,
       "returnType": "instance[2]",
       "tweenConditions": {
         "gapPosition": {
@@ -1201,7 +943,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -1224,7 +966,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -1269,7 +1011,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "minimum": 0,
-        "derivedFrom": "arenaAndGap",
+        "derivedFrom": "boardAndGap",
         "editableWhen": {
           "gapLocked": false
         }
@@ -1279,55 +1021,10 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "minimum": 0,
-        "derivedFrom": "arenaAndGap",
+        "derivedFrom": "boardAndGap",
         "editableWhen": {
           "gapLocked": false
         }
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -1367,12 +1064,11 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 7,
-      "editorExportCount": 13,
-      "editorNote": "编辑器显式补齐第 13 个实参 point=0，边缘函数会直接读取该位置。"
+      "editorExportCount": 16
     },
     "placement": {
       "x": {
-        "source": "arenaEdge",
+        "source": "boardEdge",
         "side": "right",
         "inwardSign": -1,
         "inset": 5,
@@ -1387,7 +1083,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "editable": false,
-        "derivedFrom": "arenaEdge"
+        "derivedFrom": "boardEdge"
       },
       "y": {
         "label": "Y",
@@ -1423,7 +1119,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -1446,7 +1142,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -1465,56 +1161,6 @@ const boneDefinitions = {
         "minimum": 0
       }
     },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone",
-        "editorExportValue": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone",
-        "editorExportValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      }
-    },
     "tweenable": [
       "x",
       "y",
@@ -1527,7 +1173,7 @@ const boneDefinitions = {
   },
   "solid": {
     "id": "solid",
-    "name": "3D 骨头",
+    "name": "三维骨头",
     "category": "bones",
     "gml": {
       "function": "Battle_MakeBone3D",
@@ -1591,7 +1237,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -1704,7 +1350,6 @@ const boneDefinitions = {
         "gmlDefault": 40
       }
     },
-    "optionalGmlParameters": {},
     "tweenable": [
       "x",
       "y",
@@ -1747,13 +1392,12 @@ const boneDefinitions = {
         "follow_y"
       ],
       "requiredCount": 7,
-      "editorExportCount": 13,
-      "editorNote": "编辑器显式补齐第 13 个实参 point=0，边缘函数会直接读取该位置。"
+      "editorExportCount": 16
     },
     "placement": {
       "x": "pointer.x",
       "y": {
-        "source": "arenaEdge",
+        "source": "boardEdge",
         "side": "up",
         "inwardSign": 1,
         "inset": 5,
@@ -1772,7 +1416,7 @@ const boneDefinitions = {
         "type": "number",
         "unit": "px",
         "editable": false,
-        "derivedFrom": "arenaEdge"
+        "derivedFrom": "boardEdge"
       },
       "length": {
         "label": "长度",
@@ -1803,7 +1447,7 @@ const boneDefinitions = {
           "1": "蓝（移动时伤害）",
           "2": "橙（静止时伤害）",
           "3": "绿（回血）",
-          "4": "黄（伤害）"
+          "4": "黄（可击碎）"
         }
       },
       "out": {
@@ -1826,7 +1470,7 @@ const boneDefinitions = {
         "default": 0
       },
       "auto_destroy": {
-        "label": "碰撞后销毁",
+        "label": "离开房间后销毁",
         "type": "boolean",
         "default": false
       },
@@ -1843,56 +1487,6 @@ const boneDefinitions = {
         "type": "integer",
         "unit": "frame",
         "minimum": 0
-      }
-    },
-    "optionalGmlParameters": {
-      "follow": {
-        "label": "启用跟随",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_board": {
-        "label": "跟随战斗框",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": false
-      },
-      "follow_target": {
-        "label": "跟随目标",
-        "type": "instance",
-        "gmlDefault": "noone",
-        "editorExportValue": "noone"
-      },
-      "follow_angle": {
-        "label": "跟随角度",
-        "type": "number",
-        "unit": "deg",
-        "omitValue": "noone",
-        "editorExportValue": "noone"
-      },
-      "point": {
-        "label": "使用单端原点",
-        "type": "boolean",
-        "gmlDefault": 0,
-        "editorExportValue": 0
-      },
-      "point_at": {
-        "label": "朝向移动方向",
-        "type": "boolean",
-        "gmlDefault": 0
-      },
-      "follow_x": {
-        "label": "跟随中心 X",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
-      },
-      "follow_y": {
-        "label": "跟随中心 Y",
-        "type": "number",
-        "unit": "px",
-        "omitValue": "noone"
       }
     },
     "tweenable": [
@@ -1917,28 +1511,48 @@ const numberField = (label, value, minimum) => ({ label, type: 'number', default
 const integerField = (label, value, minimum, options) => ({ label, type: 'integer', default: value, minimum, options });
 const switchOptions = { 0: '关', 1: '开' };
 const poseKeys = ['x', 'y', 'angle', 'hspeed', 'vspeed'];
+const soulKinds = ['soulRed', 'soulBlue', 'soulGreen', 'soulPurple', 'soulYellow', 'soulAqua', 'soulOrange'];
+const soulDefinition = (name, fields = {}) => editorObject(name, ['x', 'y'], {
+  resetPosition: integerField('切换时定位', 0, 0, { 0: '沿用当前位置', 1: '使用设置坐标' }),
+  followBoard: integerField('跟随战斗框位移', 0, 0, switchOptions),
+  ...fields
+}, ['x', 'y']);
+const gravityFields = {
+  gravityDir: integerField('重力方向', 270, 0, { 0: '右', 90: '上', 180: '左', 270: '下' }),
+  jumpSpeed: numberField('跳跃初速度', 4.8, 0), jumpGravity: numberField('上升重力', 0.15, 0),
+  fallGravity: numberField('下落重力', 0.15, 0), maxFall: numberField('最大落速', 20, 0)
+};
 Object.assign(boneDefinitions, {
-  soulRed: editorObject('红色灵魂', ['x', 'y'], {
-    resetPosition: integerField('切换时定位', 0, 0, { 0: '沿用当前位置', 1: '使用设置坐标' }),
-    followBoard: integerField('跟随战斗框位移', 0, 0, switchOptions)
-  }, ['x', 'y']),
-  soulBlue: editorObject('蓝色灵魂', ['x', 'y'], {
-    resetPosition: integerField('切换时定位', 0, 0, { 0: '沿用当前位置', 1: '使用设置坐标' }),
-    followBoard: integerField('跟随战斗框位移', 0, 0, switchOptions),
-    gravityDir: integerField('重力方向', 270, 0, { 0: '右', 90: '上', 180: '左', 270: '下' }),
-    impactSpeed: numberField('重力冲击速度', 0, 0)
-  }, ['x', 'y']),
+  soulRed: soulDefinition('红色灵魂'),
+  soulBlue: soulDefinition('蓝色灵魂', {
+    ...gravityFields, impactSpeed: numberField('重力冲击速度', 0, 0)
+  }),
+  soulGreen: soulDefinition('绿色灵魂', {
+    shieldMode: integerField('护盾转向', 1, 0, { 0: '点按切换', 1: '按住旋转' }),
+    shieldAngle: integerField('护盾初始方向', 90, -90, { 90: '上', 180: '左', 0: '右', '-90': '下' })
+  }),
+  soulPurple: soulDefinition('紫色灵魂', {
+    railMode: integerField('轨道方向', 0, 0, { 0: '横向', 1: '纵向', 2: '网格' }),
+    railPairs: { ...integerField('每侧轨道数', 1, 0), maximum: 16 },
+    railGap: numberField('轨道间距', 32, 11)
+  }),
+  soulYellow: soulDefinition('黄色灵魂', {
+    aimMode: integerField('射击方式', 0, 0, { 0: '向上射击', 1: '鼠标瞄准' })
+  }),
+  soulAqua: soulDefinition('青色灵魂', {
+    aquaMode: integerField('移动方式', 1, 0, { 0: '靠近弹幕移动', 1: '松键传送' })
+  }),
+  soulOrange: soulDefinition('橙色灵魂', { orangeDir: numberField('初始方向（°）', 0) }),
   soulGravity: editorObject('重力控制', [], {
-    gravityDir: integerField('重力方向', 270, 0, { 0: '右', 90: '上', 180: '左', 270: '下' }),
-    impactSpeed: numberField('冲击速度', 10)
+    ...gravityFields, impactSpeed: numberField('冲击速度', 10)
   }),
   boneWall: editorObject('骨头墙', ['length', 'duration', 'type'], {
     length: integerField('长度', 30, 1), duration: integerField('停留帧数', 40, -1),
     side: integerField('边缘', 0, 0, { 0: '下', 1: '左', 2: '右', 3: '上' }),
     pause: integerField('预警帧数', 30, 0), followBoard: integerField('跟随战斗框', 0, 0, switchOptions)
   }),
-  blaster: editorObject('Gaster Blaster', ['x', 'y', 'angle', 'type', 'duration'], {
-    angle: numberField('起始角度', 0), duration: integerField('退场至光束淡出的帧数', 35, 0),
+  blaster: editorObject('龙骨炮', ['x', 'y', 'angle', 'type', 'duration'], {
+    angle: numberField('起始角度', 0), duration: integerField('光束维持帧数', 35, 0),
     targetX: numberField('目标 X 偏移', 0), targetY: numberField('目标 Y 偏移', 0),
     targetAngle: numberField('目标角度', 0), scaleX: numberField('横向倍率', 2, 0.1),
     scaleY: numberField('纵向倍率', 2, 0.1), pause: integerField('移动完成后的等待帧数', 25, 0),
@@ -1963,25 +1577,66 @@ Object.assign(boneDefinitions, {
   parent: editorObject('空父物体', ['x', 'y', 'angle', 'duration', 'hspeed', 'vspeed', 'rotate'], {
     duration: integerField('持续时间（-1 为不限）', -1, -1)
   }, ['x', 'y', 'angle', 'hspeed', 'vspeed', 'rotate']),
-  loop: editorObject('for 循环', ['x', 'y', 'angle'], {}, ['x', 'y', 'angle']),
+  loop: editorObject('循环排列', ['x', 'y', 'angle'], {}, ['x', 'y', 'angle']),
   presetInstance: editorObject('预设对象', ['x', 'y', 'angle'], {
     angle: numberField('角度', 0),
     presetId: { ...integerField('预设', 0, 1), editable: false }
   })
 });
-const specialKinds = new Set(['soulRed', 'soulBlue', 'soulGravity', 'boneWall', 'blaster', 'platform', 'texture', 'audio', 'camera', 'parent', 'loop', 'presetInstance']);
-const isSoul = (b) => ['soulRed', 'soulBlue', 'soulGravity'].includes(b.kind);
+const specialKinds = new Set([...soulKinds, 'soulGravity', 'boneWall', 'blaster', 'platform', 'texture', 'audio', 'camera', 'parent', 'loop', 'presetInstance']);
+const isSoul = (b) => b.kind === 'soulGravity' || soulKinds.includes(b.kind);
 const isMediaObject = (b) => b.kind === 'texture' || b.kind === 'audio';
-/* 普通骨头统一支持透明度缓动：导出写 image_alpha，属性面板不单列（只通过缓动起点指定） */
+// The base object has no sprite in UTEU. A default sprite gives it a collision mask.
+boneDefinitions.bullet = editorObject('通用弹幕', [...poseKeys, 'rotate', 'type', 'out', 'auto_destroy', 'duration'], {
+  angle: numberField('角度', 0),
+  type: integerField('弹幕颜色', 0, 0, { 0: '白色', 1: '蓝色', 2: '橙色', 3: '绿色', 4: '黄（可击碎）' }),
+  scaleX: { ...numberField('横向倍率', 1), gmlInstanceProperty: 'image_xscale' },
+  scaleY: { ...numberField('纵向倍率', 1), gmlInstanceProperty: 'image_yscale' },
+  spriteFrame: { ...numberField('精灵帧', 0, 0), gmlInstanceProperty: 'image_index' },
+  spriteSpeed: { ...numberField('精灵播放速度', 0), gmlInstanceProperty: 'image_speed' }
+}, [...poseKeys, 'rotate', 'scaleX', 'scaleY', 'spriteFrame', 'spriteSpeed']);
+const individualKinds = ['normal', 'top', 'bottom', 'left', 'right', 'pairH', 'pairV', 'bullet'];
+const toggle = (label, value = 0) => integerField(label, value, 0, switchOptions);
+for (const kind of [...individualKinds, 'arrow']) {
+  const fields = boneDefinitions[kind].parameters;
+  // Disposing just one child would invalidate the composite object's Step event.
+  if (kind !== 'arrow') fields.disposable = toggle('碰撞后销毁');
+  if (kind !== 'bullet') fields.point = toggle('使用单端原点', kind === 'arrow' ? 1 : 0);
+  Object.assign(fields, {
+    point_at: toggle('朝向移动方向'), angle_offset: numberField('朝向偏角', 180),
+    follow: toggle('启用跟随'), follow_board: toggle('跟随战斗框'),
+    follow_target: integerField('跟随目标', 0, -1, { 0: '固定中心', '-1': '灵魂' }),
+    follow_angle: numberField('跟随角度', 0), follow_x: numberField('跟随中心 X', 0), follow_y: numberField('跟随中心 Y', 0)
+  });
+}
+Object.assign(boneDefinitions.circle.parameters, {
+  duration: integerField('持续帧数', -1, -1), roting: toggle('骨头跟随环的朝向', 1),
+  ringRotate: { ...numberField('环整体转速', 0), gmlArgument: 'rotate', gmlInstanceProperty: 'rotate' },
+  auto_destroy: boneDefinitions.normal.parameters.auto_destroy
+});
+boneDefinitions.circle.tweenable.push('ringRotate');
+boneDefinitions.solid.parameters.auto_destroy = boneDefinitions.normal.parameters.auto_destroy;
+boneDefinitions.solid.parameters.gap.minimum = 0;
+boneDefinitions.roundWall = editorObject('环形骨墙', ['type', 'rotate'], {
+  radius: numberField('安全区半径', 45, 0), pause: integerField('预警帧数', 30, 0),
+  duration: integerField('停留帧数', 40, -1)
+});
+specialKinds.add('roundWall');
+boneDefinitions.guardArrow = editorObject('格挡箭矢', ['duration'], {
+  type: integerField('箭矢类型', 0, 0, { 0: '直线', 1: '反向' }),
+  approach: numberField('来向角度', 0), distance: numberField('起始距离', 500, 0),
+  arrowSpeed: numberField('接近速度', 2, 0), range: numberField('销毁距离', 500, 0)
+});
+specialKinds.add('guardArrow');
 for (const [kind, definition] of Object.entries(boneDefinitions)) {
   if (specialKinds.has(kind) || !definition.parameters?.x || !Array.isArray(definition.tweenable)) continue;
   if (!definition.parameters.alpha) {
     definition.parameters.alpha = {
       label: '透明度', type: 'number', default: 1, minimum: 0, maximum: 1,
-      editable: false, gmlInstanceProperty: 'image_alpha'
+      gmlInstanceProperty: 'image_alpha'
     };
   }
   if (!definition.tweenable.includes('alpha')) definition.tweenable.push('alpha');
 }
 
-export { boneDefinitions, specialKinds, isSoul, isMediaObject, numberField, integerField };
+export { boneDefinitions, soulKinds, specialKinds, isSoul, isMediaObject, numberField, integerField };

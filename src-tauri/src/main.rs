@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod library;
+mod package;
 
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -57,6 +58,30 @@ async fn export_file(
 }
 
 #[tauri::command]
+async fn export_package(
+    window: tauri::WebviewWindow,
+    name: String,
+    files: std::collections::BTreeMap<String, String>,
+) -> Result<bool, String> {
+    let bytes = package::create(&name, files)?;
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_file_name(format!("{name}.yymps"))
+        .add_filter("GameMaker Local Package", &["yymps"])
+        .save_file()
+        .await
+    else {
+        return Ok(false);
+    };
+    let mut path = file.path().to_path_buf();
+    if path.extension().is_none() {
+        path.set_extension("yymps");
+    }
+    library::replace(&path, &bytes)?;
+    Ok(true)
+}
+
+#[tauri::command]
 async fn open_library(app: AppHandle) -> Result<(), String> {
     let path = root(&app)?;
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
@@ -81,6 +106,7 @@ fn main() {
             save_json,
             store_asset,
             export_file,
+            export_package,
             open_library
         ])
         .run(tauri::generate_context!())

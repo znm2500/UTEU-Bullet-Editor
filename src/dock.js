@@ -1,3 +1,4 @@
+import { msg } from './i18n.js';
 /* PR 式面板停靠：按住面板头部的 ⠿ 拖到窗口上下左右边缘即可停靠 */
 (function () {
   'use strict';
@@ -10,7 +11,7 @@
   if (document.getElementById('dock-top')) return;
 
   const KEY = 'uteu_dock_v1';
-  const PREF = { panel: 292, 'object-panel': 232, resources: 232, 'preset-panel': 292 };
+  const PREF = { panel: 292, 'object-panel': 256, resources: 256, 'preset-panel': 292 };
   const MIN = 140;
   function slot(id) { const d = document.createElement('div'); d.id = id; d.className = 'dock-slot'; return d; }
   const top = slot('dock-top'), mid = slot('dock-mid'), left = slot('dock-left'),
@@ -55,7 +56,7 @@
     try { localStorage.setItem(KEY, JSON.stringify({ zones: zones, dir: dir, width: dockW, size: size })); } catch (e) {}
   }
   function bindSplit(sp, a, b, row) {
-    sp.title = '拖动调整面板大小';
+    sp.title = msg('拖动调整面板大小');
     sp.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) return;
       e.preventDefault();
@@ -169,7 +170,7 @@
     layoutAll();
   }
   function bindEdge(el, side) {
-    el.title = '拖动调整侧栏宽度';
+    el.title = msg('拖动调整侧栏宽度');
     el.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) return;
       e.preventDefault();
@@ -216,7 +217,7 @@
     const g = document.createElement('span');
     g.className = 'dock-grip';
     g.innerHTML = '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-grip-vertical"/></svg>';
-    g.title = '按住拖到面板组上停靠（可放到上/下侧或内/外侧）';
+    g.title = msg('按住拖到面板组上停靠（可放到上/下侧或内/外侧）');
     g.addEventListener('pointerdown', function (e) { begin(e, panel); });
     header.insertBefore(g, header.firstChild);
   }
@@ -239,7 +240,7 @@
   const edgeOv = document.createElement('div');
   edgeOv.id = 'dock-edge';
   edgeOv.hidden = true;
-  [['left', '左侧'], ['right', '右侧']].forEach(function (it) {
+  [['left', msg('左侧')], ['right', msg('右侧')]].forEach(function (it) {
     const d = document.createElement('div');
     d.className = 'dock-big b-' + it[0];
     d.dataset.side = it[0];
@@ -310,19 +311,19 @@
       bi.style.top = ''; bi.style.bottom = '';
       if (side === 'right') { bo.style.left = ''; bo.style.right = '0'; bi.style.left = '0'; bi.style.right = ''; }
       else { bo.style.left = '0'; bo.style.right = ''; bi.style.left = ''; bi.style.right = '0'; }
-      bo.textContent = '外侧';
-      bi.textContent = '内侧';
-      bt.textContent = '上侧';
-      bb.textContent = '下侧';
+      bo.textContent = msg('外侧');
+      bi.textContent = msg('内侧');
+      bt.textContent = msg('上侧');
+      bb.textContent = msg('下侧');
     } else {
       bo.style.left = ''; bo.style.right = '';
       bi.style.left = ''; bi.style.right = '';
       if (side === 'top') { bo.style.top = '0'; bo.style.bottom = ''; bi.style.top = ''; bi.style.bottom = '0'; }
       else { bo.style.top = ''; bo.style.bottom = '0'; bi.style.top = '0'; bi.style.bottom = ''; }
-      bo.textContent = '外侧';
-      bi.textContent = '内侧';
-      bt.textContent = '左';
-      bb.textContent = '右';
+      bo.textContent = msg('外侧');
+      bi.textContent = msg('内侧');
+      bt.textContent = msg('左');
+      bb.textContent = msg('右');
     }
     ov.hidden = false;
   }

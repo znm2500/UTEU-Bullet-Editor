@@ -1,12 +1,13 @@
+import { msg } from './i18n.js';
 const invoke = window.__TAURI__?.core?.invoke;
 
 async function call(command, args) {
   try { return await invoke(command, args); }
-  catch (error) { throw new Error(String(error)); }
+  catch (error) { throw new Error(msg(String(error))); }
 }
 
 function encode(blob) {
-  if (blob.size > 32 * 1024 * 1024) throw new Error('单个文件不能超过 32 MiB');
+  if (blob.size > 32 * 1024 * 1024) throw new Error(msg('单个文件不能超过 32 MiB'));
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -23,6 +24,7 @@ export const desktop = {
   async storeAsset(project, name, file) {
     return call('store_asset', { project, name, base64: await encode(file) });
   },
+  exportPackage: (name, files) => call('export_package', { name, files }),
   async exportFile(name, blob) {
     return call('export_file', { name, base64: await encode(blob) });
   }

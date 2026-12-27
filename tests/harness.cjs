@@ -46,6 +46,7 @@ async function connectLibrary(page, root) {
   });
   await page.addInitScript(() => {
     window.__TAURI__ = { core: { invoke(cmd, args) {
+      if (cmd === 'export_package') { window.lastPackage = args; return Promise.resolve(true); }
       if (cmd === 'export_file') { window.lastExport = args; return Promise.resolve(true); }
       return window.testCommand(cmd, args);
     } } };

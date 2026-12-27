@@ -16,12 +16,11 @@
   --active: #000;
   --button-frame: 5px; --selected: #ff0;
   --blue: #fff;
-  /* 以 1:1 显示该字体的 14 像素汉字和 7 像素数字。 */
-  --ui-size: 13.333333px;
+  --ui-size: 16px;
   --pixel: FZXS, 'Microsoft YaHei', sans-serif;
   --digits: FZXS, 'Cascadia Mono', Consolas, monospace;
 }
-body { font: var(--ui-size)/1.5 var(--pixel); font-synthesis: none; }
+body { font: var(--ui-size)/1.3 var(--pixel); font-synthesis: none; }
 body * { border-radius: 0 !important; scrollbar-color: #494949 #101010 !important; scrollbar-width: thin; }
 ::selection { background: white; color: black; }
 img, #cv { image-rendering: pixelated; }
@@ -82,12 +81,12 @@ body dialog[open], #code-modal > div {
 #app .dock-grip { color: #878787; }
 #app .dock-grip:hover { color: #fff; }
 #app #bone-count { color: #aaa; }
-#app :is(#scene-arena, #scene-soul, #scene-soul-vis) { padding: 6px 9px; border: 1px solid #353535; background: #111; }
-#app :is(#scene-arena, #scene-soul):hover { background: #232323; }
-#app #scene-arena[aria-pressed="true"], #app #scene-soul[aria-pressed="true"], #app #bone-list .row.selected {
+#app :is(#scene-board, #scene-soul, #scene-soul-vis) { padding: 6px 9px; border: 1px solid #353535; background: #111; }
+#app :is(#scene-board, #scene-soul):hover { background: #232323; }
+#app #scene-board[aria-pressed="true"], #app #scene-soul[aria-pressed="true"], #app #bone-list .row.selected {
   color: white; background: #292929; border-color: #fff;
 }
-#scene-arena .ui-icon { color: white; }
+#scene-board .ui-icon { color: white; }
 #app #bone-list .row { background: #101010; border-color: #404040; }
 #app #bone-list .row.selected .main, #app #bone-list .object-track > summary { color: white; }
 #app #bone-list .row:hover, #app #bone-list .object-track > summary:hover, #app .resource-tree summary:hover,
@@ -147,7 +146,7 @@ kbd { font: var(--ui-size)/18px var(--pixel); height: 20px; min-width: 47px; col
 #app #tl-head :is(input[type="checkbox"], input[type="range"]) { padding: 0; }
 #app #tl-head #tl-play { padding: 2px 12px; }
 #app #tl-head #tl-play[aria-pressed="true"] { background: #222; border-color: white; color: white; }
-#app #tl-time { background: #101010; border-color: #454545; padding: 4px 6px; color: #fff; font: var(--ui-size) var(--digits); width: 15ch; text-align: center; }
+#app #tl-time { background: #101010; border-color: #454545; padding: 4px 6px; color: #fff; font: var(--ui-size) var(--digits); width: 12ch; text-align: center; }
 #app #tl-head #tl-unit { width: 54px; }
 #app #tl-head #tl-total { width: 66px !important; }
 #app #tl-head #tl-goto { width: 50px !important; }
@@ -196,7 +195,7 @@ kbd { font: var(--ui-size)/18px var(--pixel); height: 20px; min-width: 47px; col
 }
 @media (max-width: 1170px) {
   #app #tl-head #tl-zoom { width: 38px !important; }
-  #app #tl-head #tl-time { width: 13ch; }
+  #app #tl-head #tl-time { width: 11ch; }
   #app #tl-head #tl-zero span, #app #tl-head #tl-add-marker span { display: none; }
   #app #tl-head #tl-zero .ui-icon, #app #tl-head #tl-add-marker .ui-icon { margin: 0; }
   #app #tl-head #tl-play { padding-inline: 5px; }
@@ -248,7 +247,7 @@ kbd { font: var(--ui-size)/18px var(--pixel); height: 20px; min-width: 47px; col
 #app .tips { border-color: #777; }
 #app kbd, #app #tl-time { background: black; color: white; border: 1px solid #aaa; }
 #app #scene-soul .ui-icon { fill: currentColor; color: inherit; }
-#app #scene-arena .ui-icon { color: inherit; }
+#app #scene-board .ui-icon { color: inherit; }
 #app #bone-list .row { background: #000; gap: 3px; border-color: black; padding-inline: 0; }
 #app #bone-list .row :is(.tag,.del), #app #bone-list summary button { padding: 0; width: 26px; min-width: 26px; height: 26px; }
 #app #bone-list .object-track > summary { min-height: 36px; line-height: 26px; }
@@ -298,19 +297,19 @@ body :is(button:enabled:hover, button:enabled:focus-visible, button:enabled:acti
 body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #tw-pop, #preset-context-menu) {
   background: black !important; border: 5px solid white !important;
 }
-@media (max-width: 1430px) { #tl-head .unit-label { display: none; } }
-@media (max-width: 1250px) {
+@media (max-width: 1580px) { #tl-head .unit-label { display: none; } }
+@media (max-width: 1350px) {
   #app #tl-head #tl-zero span, #app #tl-head #tl-add-marker span { display: none; }
   #app #tl-head #tl-zero .ui-icon, #app #tl-head #tl-add-marker .ui-icon { margin: 0; }
   #app #tl-head #tl-zoom-v { display: none !important; }
   #app #toolbar > button, #app #toolbar .toolbar-menu > summary { padding-inline: 6px; }
   #app #toolbar .sep { display: none; }
 }
-@media (max-width: 1120px) {
+@media (max-width: 1220px) {
   #app #tl-head { column-gap: 3px; }
   #app #tl-head #tl-play span, #app #tl-head #tl-beats .ui-icon { display: none; }
   #app #tl-head #tl-play .ui-icon { margin-right: 0; }
-  #app #tl-head #tl-time { width: 12ch; }
+  #app #tl-head #tl-time { width: 10ch; }
   #app #tl-head .snap-label { display: none; }
   #app #tl-head :is(#range-menu, #timeline-settings) > summary { padding-inline: 3px; }
   #app #tl-head #tl-zoom { width: 32px !important; }
@@ -319,3 +318,88 @@ body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #tw-
   #app #tl-head #tl-goto { width: 44px !important; }
   #app #toolbar { gap: 4px; }
 }
+/* 较窄的窗口优先保留数值与图标，按钮提示保留操作名称。 */
+#app #tl-head #tl-speed { width: 76px !important; }
+#app #tl-head #tl-unit { width: 64px; }
+#app #tl-head { column-gap: clamp(4px, calc(1.6vw - 17px), 11px); }
+#app #tl-head > label.inline, #app #toolbar .toolbar-popover label, #app #bone-list .main,
+#app #bone-list .object-track > summary, #app #preset-panel .tween-heading button,
+#app #resources .resource-actions button, #app #resources .resource-entry,
+#app :is(.property-group, .preset-fields) label, #app .inspector-tabs button { font-size: var(--ui-size); }
+#app #tl-head #tl-time { font-size: 15px; width: 15ch; padding-inline: 2px; }
+#app #preset-panel .tween-heading button { padding-inline: 0; white-space: nowrap; }
+#app #panel .inspector-tabs button { white-space: nowrap; }
+#app #tl-head #tl-goto { padding-inline: 3px; }
+#app #bone-list .row .main { min-width: 0; }
+#app #canvas-pos { min-width: 112px; }
+#app .workspace-tabs button { white-space: nowrap; }
+#app #stage-tools { gap: 8px; }
+#app .toolbar-popover.wide { min-width: 245px; }
+#package-dialog { width: min(624px, 94vw); padding: 22px; }
+#package-dialog form { gap: 12px; }
+#package-dialog .package-title, #package-dialog .dialog-actions { display: flex; align-items: center; gap: 10px; }
+#package-dialog .package-title { justify-content: space-between; padding-bottom: 12px; border-bottom: 2px solid white; }
+#package-dialog h2 { color: #fff; margin: 0; font-size: 20px; }
+#package-dialog label { color: #fff; font-size: var(--ui-size); }
+#package-dialog label.inline { display: flex; flex-direction: row; align-items: center; }
+#package-dialog #package-name { padding: 7px 10px; border: 2px solid #fff; }
+#package-dialog #package-name:focus { border-color: #ff0; }
+#package-dialog #package-hint { color: #bbb; font-size: 15px; }
+#package-dialog #package-files { color: #ff0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+#package-dialog #package-usage, #package-dialog #package-media { color: white; padding: 12px; border: 2px solid #666; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+#package-dialog #package-media { max-height: 116px; overflow: auto; }
+#package-dialog .dialog-actions { margin-top: 4px; }
+#package-dialog .dialog-actions button { padding: 7px 12px; }
+#package-dialog #package-turn { accent-color: #ff0; }
+#package-dialog #package-usage { user-select: text; }
+#package-dialog #package-name::selection { color: #000; background: #ff0; }
+#package-cancel { margin-right: auto; }
+#package-dialog::backdrop { background: rgba(0,0,0,.8); }
+@media (max-width: 1400px) {
+  #app #tl-head #tl-speed { width: 65px !important; padding-inline: 2px; }
+  #app #tl-head #tl-unit { width: 53px; padding-inline: 1px; }
+  #app #tl-head { column-gap: 4px; }
+}
+@media (max-width: 1120px) {
+  #app #toolbar #btn-batch span { display: none; }
+  #app #toolbar #btn-batch .ui-icon { margin: 0; }
+  #app #toolbar #btn-batch { width: 38px; padding: 0; }
+  #app #stage-tools .workspace-tabs button { padding: 0 6px; }
+  #app #tl-head { column-gap: 3px; }
+  #app #tl-head #tl-unit { width: 45px; }
+  #app #tl-head #tl-speed { width: 60px !important; }
+  #app #tl-head #tl-time { font-size: 14px; width: 14ch; }
+}
+#app .language-row { justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #777; }
+#app #opt-language { width: 120px; color: var(--selected); background: #000; }
+#app #tl-head .compact-label { display: none; }
+:lang(en) #app #tl-head #tl-unit { padding-inline: 2px; min-width: 60px; }
+:lang(en) #app #tl-head .snap-label { display: none; }
+:lang(en) #app #tl-head { column-gap: 5px; }
+:lang(en) #app #panel .inspector-tabs button { padding-inline: 0; }
+:lang(en) #app #panel .grid3 label { overflow-wrap: anywhere; }
+@media (max-width: 1490px) {
+  :lang(en) #app #tl-head #tl-zoom-v { display: none !important; }
+  :lang(en) #app #tl-head #tl-add-marker span { display: none; }
+}
+@media (max-width: 1220px) {
+  #app #tl-head .compact-label { display: inline; }
+  #app #tl-head .wide-label, #app #tl-head #tl-beats span { display: none; }
+  #app #tl-head #tl-beats .ui-icon { display: inline-block; margin: 0; }
+  #app #tl-head :is(#tl-beats, #tl-zero, #tl-play, #tl-add-marker) { padding-inline: 3px; }
+  #app #tl-head, :lang(en) #app #tl-head { column-gap: 3px; }
+  #app #tl-head #tl-total { width: 56px !important; }
+}
+
+#app #panel #bone-extra { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+#app #panel #bone-extra:not(:empty) { margin-top: 6px; }
+#app #panel #bone-extra label:has([data-key="follow_target"]) { grid-column: 1 / -1; }
+#app #panel #bone-extra select { text-overflow: ellipsis; }
+
+#app #inspect-board [hidden], #app #props.soul-properties .property-group:has(#i-rotate),
+#app #props.soul-properties .collision-properties { display: none; }
+#app #panel #soul-choice select { width: 100%; margin-bottom: 8px; }
+#app #panel #shape-keys { gap: 5px; margin: 6px 0 10px; }
+#app #panel #shape-keys button { font-size: var(--ui-size); padding: 2px 6px; }
+#app #panel #shape-keys button[aria-pressed="true"] { background: #ff0; border-color: #ff0; color: #000; }
+#app #panel #a-del-shape, #app #panel #shape-radii { margin-bottom: 8px; }

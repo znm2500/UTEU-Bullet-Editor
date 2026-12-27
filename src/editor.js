@@ -1,10 +1,14 @@
-import { boneDefinitions, specialKinds, isSoul, isMediaObject, numberField, integerField } from './definitions.js';
+import { msg, initLanguage } from './i18n.js';
+import { suggestName, resourceNames, createPackage } from './uteu.js';
+import { soulColors, soulHints, railsFor, stepRails, stepShield, arrowBlocked, setupSoul, aimedShot } from './souls.js';
+import { boneDefinitions, soulKinds, specialKinds, isSoul, isMediaObject, numberField, integerField } from './definitions.js';
+import { shapes, shapeAt, shapeView, readShapes, boardPathLocal, limitLocal, polygonForSoul, boardGml, hasShapes, restoreBoard } from './board.js';
 import { desktop, notify } from './desktop.js';
 
 /* =========================================================================
    UTEU-Bullet Editor · 桌面弹幕编辑器
    - 房间坐标：640×480，原点左上
-   - Arena：中心 (x,y) + 半宽 left/right + 半高 up/down（与 battle_board 一致）
+   - 战斗框：中心 (x,y) + 半宽 left/right + 半高 up/down（与 battle_board 一致）
    - 骨头：对齐 Battle_MakeBone 参数；两端贴图头部 + 6px 白色中段，length 为生成函数参数
    - 导出：带 if (time == N) 的回合 Step_0.gml 片段
    ========================================================================= */
@@ -52,7 +56,8 @@ import { desktop, notify } from './desktop.js';
 
   const gmAssetRoot = 'assets/gm/';
   const gmSprites = {
-    spr_gb: [36, 21, 4], spr_gb_beam: [0, 8, 1], spr_battle_soul: [8, 8, 2],
+    spr_soul_block: [-17, 30, 2], spr_battle_soul_yellow_target: [15, 15, 1], spr_battle_soul_yellow_bullet: [4, 6, 1],
+    spr_arrow: [0, 11, 3], spr_gb: [36, 21, 4], spr_gb_beam: [0, 8, 1], spr_battle_soul: [8, 8, 2],
     spr_battle_platform_green: [2, 4, 1], spr_battle_platform_purple: [2, 4, 1],
     spr_soul_light: [301, 325, 1], spr_soul_guangbiao: [12, 4, 2], spr_bone_1: [0, 5, 1]
   };
@@ -119,7 +124,7 @@ import { desktop, notify } from './desktop.js';
   uiRefImg.onload = function () { uiRefReady = true; draw(); };
   uiRefImg.src = UI_REF_SRC;
 
-  const DEFAULT_ARENA = { x: 320, y: 320, angle: 0, up: 65, down: 65, left: 65, right: 65, tws: [] };
+  const DEFAULT_BOARD = { x: 320, y: 320, angle: 0, up: 65, down: 65, left: 65, right: 65, tws: [] };
 
   const cv = document.getElementById('cv');
   const ctx = cv.getContext('2d');
@@ -158,7 +163,7 @@ import { desktop, notify } from './desktop.js';
     workspace.camera = camera;
   }
 
-  const sceneState = { total: DEFAULT_TIMELINE_TOTAL, arena: Object.assign({}, DEFAULT_ARENA, { tws: [] }),
+  const sceneState = { total: DEFAULT_TIMELINE_TOTAL, board: Object.assign({}, DEFAULT_BOARD, { tws: [] }),
     camera: defaultCamera(), bones: [] };
   let state = sceneState;
   const fallbackSoul = { id: -1, kind: 'soulRed', time: 0, duration: -1, angle: 0, type: 0, tws: [] };
@@ -191,7 +196,7 @@ import { desktop, notify } from './desktop.js';
   }
   let dpr = 1;
   let selected = new Set();
-  let arenaSelected = false;
+  let boardSelected = false;
   let nextId = 1;
   let undoStack = [];
   let drag = null;
@@ -200,6 +205,7 @@ import { desktop, notify } from './desktop.js';
   let copiedTweens = [];
   let curTime = 0;
   let playing = false;
+  const previewRemoved = new Set();
   let playLast = 0;
   let playSpeed = 1;
   let tlZoom = 1;
@@ -221,10 +227,10 @@ import { desktop, notify } from './desktop.js';
   let canvasSnap = false;
   const coordinateSnap = () => settings.snap || canvasSnap;
   const snapAbs = (v) => coordinateSnap() ? Math.round(v / settings.snapStep) * settings.snapStep : Math.round(v);
-  /* 吸附以 Arena 左上角为基准 */
+  /* 吸附以 战斗框 左上角为基准 */
   const snapV = (v, axis) => {
     if (!coordinateSnap()) return Math.round(v);
-    const r = arenaRect();
+    const r = boardRect();
     const base = axis === 'y' ? r.y : r.x;
     return Math.round((v - base) / settings.snapStep) * settings.snapStep + base;
   };
@@ -299,6 +305,8 @@ import { desktop, notify } from './desktop.js';
     t = clamp(t, 0, 1);
     if (ease === 'IN') return easeIn(type, t, 1);
     if (ease === 'OUT') return easeOut(type, t, 1);
+    // UTEU's BOUNCE.IN_OUT uses the outgoing curve for both halves.
+    if (type === 'BOUNCE' && t < 0.5) return easeOutBounce(t * 2) / 2;
     if (t < 0.5) return easeIn(type, t * 2, 1.525) / 2;
     return 0.5 + easeOut(type, t * 2 - 1, 1.525) / 2;
   }
@@ -342,9 +350,9 @@ import { desktop, notify } from './desktop.js';
   function customAllowed(host, prop) {
     return host.kind !== 'presetInstance' && !isEmitter(host) && modHostProps(host).includes(prop);
   }
-  function normalizeCustom(host, tw, arena = false) {
+  function normalizeCustom(host, tw, board = false) {
     if (tw.type !== 'CUSTOM') return tw;
-    if (!(arena ? ARENA_PROPS : modHostProps(host)).includes(tw.prop)) {
+    if (!(board ? BOARD_PROPS : modHostProps(host)).includes(tw.prop)) {
       tw.type = 'CIRC';
       return tw;
     }
@@ -360,24 +368,31 @@ import { desktop, notify } from './desktop.js';
     return clamp((dt - (tw.delay || 0)) / d, 0, 1);
   }
 
-  /* 灵魂位置缓动的默认起点：接着上一条红/蓝灵魂的位置走，避免切换瞬间瞬移 */
-  let soulBaseGuard = new Set();
+  // Resolve one axis at a time, from the last explicit placement forward.
+  // This also covers seek and parent binding without replaying player inputs.
   function soulContinuityBase(host, prop) {
-    if ((prop !== 'x' && prop !== 'y') || host.resetPosition || soulBaseGuard.has(host.id)) return null;
-    const cues = state.bones.filter(function (b) { return b.kind === 'soulRed' || b.kind === 'soulBlue'; })
-      .sort(function (a, b) { return (a.time || 0) - (b.time || 0) || a.id - b.id; });
-    const index = cues.findIndex(function (b) { return b.id === host.id; });
-    if (index <= 0) return null;
-    const prev = cues[index - 1];
-    soulBaseGuard.add(host.id);
-    const pose = localObjectPose(prev, Math.max(0, (host.time || 0) - (prev.time || 0)));
-    soulBaseGuard.delete(host.id);
-    return pose[prop];
+    if ((prop !== 'x' && prop !== 'y') || host.resetPosition || !host.id) return null;
+    const cues = state.bones.filter(isSoul).sort((a, b) => a.time - b.time || a.id - b.id);
+    const index = cues.findIndex(b => b.id === host.id);
+    if (index < 0 || !index && !host.time) return null;
+    let first = index;
+    while (first && !cues[first].resetPosition) first--;
+    let value = state.board[prop];
+    for (let i = first; i < index; i++) {
+      const prev = cues[i];
+      if (prev.kind === 'soulGravity') continue;
+      if (prev.resetPosition || !i && !prev.time) value = prev[prop];
+      const elapsed = cues[i + 1].time - prev.time;
+      const source = { ...prev, resetPosition: 1, [prop]: value };
+      value = tweenValue(source, prop, elapsed);
+      if (prev.followBoard) value += boardView(cues[i + 1].time)[prop] - boardView(prev.time)[prop];
+    }
+    return value;
   }
 
   /* 缓动的初始值：显式 from 优先，否则取宿主生成时的属性值 */
   function twBase(host, prop, baseOnly = false) {
-    if (host !== state.arena) {
+    if (host !== state.board) {
       const mode = boneMode(host);
       if (isSoul(host)) {
         const base = soulContinuityBase(host, prop);
@@ -387,9 +402,9 @@ import { desktop, notify } from './desktop.js';
         const [axis, side, sign, angle] = mode.edge;
         if (prop === 'angle') return angle + (host.emissionAngle ?? 0);
         if (prop === axis) {
-          const a = arenaView(host.time, !baseOnly);
+          const a = boardView(host.time, !baseOnly);
           const edge = mode.definition.placement[axis];
-          return a[axis] + sign * (a[side] - (edge.addHalfLength ? host.length / 2 : 0) - (edge.inset ?? 0)) +
+          return a[axis] + sign * (a[side] - (host.point ? 0 : (edge.addHalfLength ? host.length / 2 : 0) + (edge.inset ?? 0))) +
           (host.loopEdgeOffset ?? 0);
         }
         if (prop === (axis === 'x' ? 'hspeed' : 'vspeed')) return 0;
@@ -463,10 +478,10 @@ import { desktop, notify } from './desktop.js';
   }
 
   /* 战斗框位置、角度和四边宽度 */
-  const ARENA_PROPS = ['x', 'y', 'angle', 'up', 'down', 'left', 'right'];
-  function normArenaTw(a, t) {
+  const BOARD_PROPS = ['x', 'y', 'angle', 'up', 'down', 'left', 'right'];
+  function normBoardTw(a, t) {
     const o = Object.assign({ prop: 'x', dur: 60, delay: 0, type: 'CIRC', ease: 'OUT' }, t || {});
-    if (ARENA_PROPS.indexOf(o.prop) < 0) o.prop = 'x';
+    if (BOARD_PROPS.indexOf(o.prop) < 0) o.prop = 'x';
     if (typeof o.to !== 'number') o.to = a[o.prop];
     if (typeof o.from === 'number' && isFinite(o.from)) o.from = o.from;
     else delete o.from;
@@ -477,22 +492,26 @@ import { desktop, notify } from './desktop.js';
     return normalizeCustom(a, o, true);
   }
   const formulaArity = new Map(Object.entries({ sin: 1, cos: 1, tan: 1, abs: 1, min: 2, max: 2, clamp: 3, floor: 1, ceil: 1, round: 1, sqrt: 1, pow: 2, lerp: 3, sign: 1, random: 1, random_range: 2, irandom: 1, irandom_range: 2, choose: 1 }));
-  const ARENA_ALIAS = { ax: 'x', ay: 'y', aangle: 'angle', aup: 'up', adown: 'down', aleft: 'left', aright: 'right' };
-  const BONE_REF_RE = /^b(\d+)\.(x|y|angle|length|hspeed|vspeed|rotate)$/;
+  // Preserve the short formula names in older projects.
+  const BOARD_ALIAS = Object.fromEntries(BOARD_PROPS.flatMap(key => [['board.' + key, key], ['a' + key, key]]));
 
   const MOD_LABELS = { formula: '公式', random: '随机' };
   const MOD_SPEED = { x: 'hspeed', y: 'vspeed', angle: 'rotate' };
-  const MOD_BONE_PROPS = ['x', 'y', 'angle', 'length', 'hspeed', 'vspeed', 'rotate'];
+  const MOD_BONE_PROPS = ['x', 'y', 'angle', 'length', 'hspeed', 'vspeed', 'rotate', 'alpha',
+    'angleX', 'angleY', 'angleZ', 'rotateX', 'rotateY', 'rotateZ', 'scaleX', 'scaleY', 'scaleZ', 'gap',
+    'radiusX', 'radiusY', 'ringRotate', 'phase', 'extraAngle', 'scale'];
+
+  const BONE_REF_RE = new RegExp('^b(\\d+)\\.(' + MOD_BONE_PROPS.join('|') + ')$');
 
   function modHostProps(host) {
     if (!host) return [];
-    if (host === state.arena) return ARENA_PROPS;
+    if (host === state.board) return BOARD_PROPS;
     if (host.kind === 'camera') return ['x', 'y', 'angle', 'scale'];
     if (['parent', 'loop', 'presetInstance'].includes(host.kind) || isEmitter(host)) return ['x', 'y', 'angle'];
     if (host.templateMotion ||
         (specialKinds.has(host.kind) && !['platform', 'texture'].includes(host.kind))) return [];
     const supported = boneTweenProps(host).map(([prop]) => prop);
-    const allowed = boneMode(host).pair ? ['hspeed', 'vspeed', 'rotate'] : MOD_BONE_PROPS;
+    const allowed = boneMode(host).pair ? ['hspeed', 'vspeed', 'rotate', 'alpha'] : MOD_BONE_PROPS;
     return allowed.filter(prop => supported.includes(prop));
   }
 
@@ -529,7 +548,7 @@ import { desktop, notify } from './desktop.js';
 
   function modDuration(mod, host) {
     if (mod.dur) return mod.dur;
-    return host === state.arena || host === state.camera ? Math.max(0, timelineTotal() - mod.delay) :
+    return host === state.board || host === state.camera ? Math.max(0, timelineTotal() - mod.delay) :
       Number.isFinite(objectLifespan(host)) ? Math.max(0, objectLifespan(host) - mod.delay) : Infinity;
   }
 
@@ -547,7 +566,7 @@ import { desktop, notify } from './desktop.js';
       if (/[0-9.]/.test(c)) {
         const match = /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i.exec(src.slice(i));
         const n = match ? Number(match[0]) : NaN;
-        if (!Number.isFinite(n)) throw new Error('数字格式错误');
+        if (!Number.isFinite(n)) throw new Error(msg('数字格式错误'));
         out.push({ t: 'num', v: n });
         i += match[0].length;
         continue;
@@ -560,7 +579,7 @@ import { desktop, notify } from './desktop.js';
         continue;
       }
       if ('+-*/%^(),'.indexOf(c) >= 0) { out.push({ t: c }); i++; continue; }
-      throw new Error('非法字符 ' + c);
+      throw new Error(msg('非法字符 ') + c);
     }
     return out;
   }
@@ -571,7 +590,7 @@ import { desktop, notify } from './desktop.js';
     const next = function () { return ts[i++]; };
     const expect = function (t) {
       const x = next();
-      if (!x || x.t !== t) throw new Error('缺少 ' + t);
+      if (!x || x.t !== t) throw new Error(msg('缺少 ') + t);
       return x;
     };
     function parseExpr() {
@@ -602,7 +621,7 @@ import { desktop, notify } from './desktop.js';
     }
     function parsePrimary() {
       const x = next();
-      if (!x) throw new Error('公式不完整');
+      if (!x) throw new Error(msg('公式不完整'));
       if (x.t === 'num') return { t: 'num', v: x.v };
       if (x.t === '(') { const a = parseExpr(); expect(')'); return a; }
       if (x.t === 'id') {
@@ -618,10 +637,10 @@ import { desktop, notify } from './desktop.js';
         }
         return { t: 'var', name: x.v };
       }
-      throw new Error('意外的符号');
+      throw new Error(msg('意外的符号'));
     }
     const ast = parseExpr();
-    if (i < ts.length) throw new Error('公式有多余内容');
+    if (i < ts.length) throw new Error(msg('公式有多余内容'));
     return ast;
   }
   const formulaCache = new Map();
@@ -630,7 +649,7 @@ import { desktop, notify } from './desktop.js';
     if (formulaCache.has(key)) return formulaCache.get(key);
     let res;
     try {
-      if (key.length > 512) throw new Error('公式最多 512 个字符');
+      if (key.length > 512) throw new Error(msg('公式最多 512 个字符'));
       const ast = parseFormulaSrc(key);
       validateFormulaAst(ast);
       res = { ast, err: null };
@@ -695,17 +714,17 @@ import { desktop, notify } from './desktop.js';
   }
 
   function validateFormulaAst(node, extra = []) {
-    if (node.t === 'var' && !['t', 'time', 'pi', 'e', 'scale', ...extra, ...MOD_BONE_PROPS, ...ARENA_PROPS].includes(node.name) &&
-        !Object.hasOwn(ARENA_ALIAS, node.name) && !BONE_REF_RE.test(node.name)) {
-      throw new Error('未知变量 ' + node.name);
+    if (node.t === 'var' && !['t', 'time', 'pi', 'e', 'scale', ...extra, ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(node.name) &&
+        !Object.hasOwn(BOARD_ALIAS, node.name) && !BONE_REF_RE.test(node.name)) {
+      throw new Error(msg('未知变量 ') + node.name);
     }
     if (node.t === 'call') {
       const arity = formulaArity.get(node.name);
       const actual = node.args.length;
-      if (arity === undefined) throw new Error('未知函数 ' + node.name);
+      if (arity === undefined) throw new Error(msg('未知函数 ') + node.name);
       if (node.name === 'random' ? actual > 1 :
           ['min', 'max', 'choose'].includes(node.name) ? actual < arity : actual !== arity) {
-        throw new Error(node.name + ' 的参数数量不正确');
+        throw new Error(node.name + msg(' 的参数数量不正确'));
       }
       node.args.forEach(arg => validateFormulaAst(arg, extra));
     }
@@ -727,7 +746,7 @@ import { desktop, notify } from './desktop.js';
         if (name === 'time') return time;
         if (name === 'pi') return Math.PI;
         if (name === 'e') return Math.E;
-        if (Object.hasOwn(ARENA_ALIAS, name)) return tweenValue(state.arena, ARENA_ALIAS[name], time);
+        if (Object.hasOwn(BOARD_ALIAS, name)) return tweenValue(state.board, BOARD_ALIAS[name], time);
         const ref = BONE_REF_RE.exec(name);
         if (!ref) return finiteModNumber(host[name], 0);
         const other = boneById(Number(ref[1]));
@@ -760,11 +779,11 @@ import { desktop, notify } from './desktop.js';
   }
 
   /* 预览时刻的框参数（未缓动的属性取基准值） */
-  function arenaView(time = curTime, includeMods = true) {
-    const a = state.arena;
-    return Object.fromEntries(ARENA_PROPS.map(function (key) {
+  function boardView(time = curTime, includeMods = true) {
+    const a = state.board;
+    return shapeView(a, Object.fromEntries(BOARD_PROPS.map(function (key) {
       return [key, tweenValue(a, key, time) + (includeMods ? modOffset(a, key, time) : 0)];
-    }));
+    })), time);
   }
 
   /* ---------------- 时间轴 / 预览视图 ---------------- */
@@ -783,7 +802,13 @@ import { desktop, notify } from './desktop.js';
       return children.reduce((duration, child) =>
         Math.max(duration, child.time - b.time + (isSoul(child) ? 1 : objectLifespan(child))), 1);
     }
+    if (b.kind === 'guardArrow' && b.distance - b.arrowSpeed > b.range) return 1;
+    if (b.kind === 'guardArrow' && b.arrowSpeed > 0) {
+      const flight = Math.floor((b.distance + b.range) / b.arrowSpeed) + 1;
+      return b.duration < 0 ? flight : Math.min(flight, b.duration);
+    }
     if (b.duration < 0) return Infinity;
+    if (b.kind === 'roundWall') return b.pause + 32 + b.duration;
     if (b.kind === 'boneWall') return b.duration + 2 * b.pause + 24;
     if (b.kind === 'blaster') return blasterLifespan(b);
     return b.duration;
@@ -841,7 +866,8 @@ import { desktop, notify } from './desktop.js';
   function timeText(frames, start = 0) {
     if (!Number.isFinite(frames)) return '∞';
     const value = Number(timeInputValue(frames, start));
-    return fmt(value) + (timeUnit() === 'frames' ? 'f' : timeUnit() === 'seconds' ? 's' : '拍');
+    const suffix = document.documentElement.lang === 'en' ? { frames: 'f', seconds: 's', beats: 'b' }[timeUnit()] : timeUnitLabel();
+    return fmt(value) + suffix;
   }
 
   function configureTimeInput(input, value, start = 0, min = 0, max = Infinity) {
@@ -909,10 +935,8 @@ import { desktop, notify } from './desktop.js';
       const start = twStart(b, active, !includeSpeedMods);
       return start + (active.to - start) * twEaseValue(active, tweenProgress(active, dt));
     }
-    /* 灵魂位置缓动只在区间内接管；区间结束后交还控制权，坐标重新生效 */
-    const value = finished
-      ? (isSoul(b) && (prop === 'x' || prop === 'y') ? (b[prop] ?? twBase(b, prop, !includeSpeedMods)) : finished.to)
-      : twBase(b, prop, !includeSpeedMods);
+    // After a position tween, manual control resumes at its final coordinate.
+    const value = finished ? finished.to : twBase(b, prop, !includeSpeedMods);
     return value + (speedProp ? integrateSpeed(b, speedProp, end, dt, includeSpeedMods) : 0);
   }
   const presetPoseCache = new Map();
@@ -931,10 +955,33 @@ import { desktop, notify } from './desktop.js';
   }
 
   function localObjectPose(bone, dt) {
+    if (isSoul(bone) && bone.followBoard) {
+      const from = boardView(bone.time), to = boardView(bone.time + dt);
+      return { x: tweenValue(bone, 'x', dt) + to.x - from.x,
+        y: tweenValue(bone, 'y', dt) + to.y - from.y, angle: soulAngle(bone) };
+    }
     const x = tweenValue(bone, 'x', dt, 'hspeed') + modOffset(bone, 'x', dt);
     const y = tweenValue(bone, 'y', dt, 'vspeed') + modOffset(bone, 'y', dt);
-    const angle = bone.kind === 'solid' ? -tweenValue(bone, 'angleZ', dt, 'rotateZ') - modOffset(bone, 'angleZ', dt) :
-      tweenValue(bone, 'angle', dt, bone.kind === 'circle' ? null : 'rotate') + modOffset(bone, 'angle', dt);
+    let angle = bone.kind === 'solid' ? -tweenValue(bone, 'angleZ', dt, 'rotateZ') - modOffset(bone, 'angleZ', dt) :
+      tweenValue(bone, 'angle', dt, bone.kind === 'circle' ? 'ringRotate' : 'rotate') + modOffset(bone, 'angle', dt);
+    if (bone.point_at && !bone.follow && dt > 0) {
+      const prev = Math.max(0, dt - 1);
+      const dx = x - tweenValue(bone, 'x', prev, 'hspeed') - modOffset(bone, 'x', prev);
+      const dy = y - tweenValue(bone, 'y', prev, 'vspeed') - modOffset(bone, 'y', prev);
+      if (dx || dy) angle = -Math.atan2(dy, dx) * 180 / Math.PI + (bone.angle_offset ?? 180) + speedAt(bone, 'rotate', prev);
+    }
+    if (bone.kind === 'roundWall') {
+      const board = boardView(bone.time);
+      return { x: board.x, y: board.y, angle: 0 };
+    }
+    if (bone.kind === 'guardArrow') {
+      const soul = sceneParentPose('soul', bone.time + dt, true);
+      const distance = bone.distance - bone.arrowSpeed * dt;
+      const turn = bone.type && bone.arrowSpeed ? clamp((dt - Math.max(0, Math.ceil((bone.distance - 220) / bone.arrowSpeed))) / 30, 0, 1) : 0;
+      const direction = bone.approach + 180 * easeValue('SINE', 'IN_OUT', turn);
+      const offset = rotatePoint(distance, 0, direction);
+      return { x: soul.x + offset.x, y: soul.y + offset.y, angle: -direction };
+    }
     if (bone.kind === 'blaster') return blasterPose({ src: bone, dt });
     if (bone.kind === 'boneWall') {
       const pose = wallGeometry(bone, bone.time + dt);
@@ -962,25 +1009,32 @@ import { desktop, notify } from './desktop.js';
   }
 
   function canBindObject(b) {
-    return Boolean(b && b.kind !== 'camera' && !isSoul(b));
+    return Boolean(b && !['camera', 'roundWall', 'guardArrow'].includes(b.kind) && !isSoul(b));
   }
 
   function isSceneParent(id) {
-    return id === 'arena' || id === 'soul';
+    return id === 'board' || id === 'soul';
+  }
+
+  function soulAngle(actor) {
+    if (actor?.kind === 'soulYellow') return -180;
+    return actor?.kind === 'soulBlue' || actor?.kind === 'soulGravity'
+      ? -({ 0: 90, 90: 180, 180: -90, 270: 0 }[actor.gravityDir] || 0) : 0;
   }
 
   function sceneParentPose(id, time, live = false) {
-    const arena = arenaView(time);
-    if (id === 'arena') return { x: arena.x, y: arena.y, angle: -arena.angle };
+    const board = boardView(time);
+    if (id === 'board') return { x: board.x, y: board.y, angle: -board.angle };
     if (live && playing && time === curTime && soulPreview) {
-      return { x: soulPreview.x, y: soulPreview.y, angle: 0 };
+      const actor = soulAtTime(time);
+      return { x: soulPreview.x, y: soulPreview.y, angle: soulPreview.angle ?? soulAngle(actor) };
     }
     const soul = emissionBuilding
       ? effectiveSoulCues([]).findLast(cue => cue.t <= time)?.b
       : soulAtTime(time);
-    if (!soul || soul === fallbackSoul || soul.kind === 'soulGravity') return { x: arena.x, y: arena.y, angle: 0 };
+    if (!soul || soul === fallbackSoul) return { x: board.x, y: board.y, angle: 0 };
     const pose = localObjectPose(soul, Math.max(0, time - soul.time));
-    return { x: pose.x, y: pose.y, angle: 0 };
+    return { x: pose.x, y: pose.y, angle: soulAngle(soul) };
   }
 
   function relativeParentPose(reference, current) {
@@ -1021,12 +1075,27 @@ import { desktop, notify } from './desktop.js';
     return { x: rotated.x + transform.x, y: rotated.y + transform.y, angle: pose.angle - transform.angle };
   }
 
+  function followTransform(b, time, visiting = new Set(), live = false) {
+    if (!b.follow) return null;
+    const target = followInstance(b);
+    const scene = b.follow_board ? 'board' : b.follow_target === -1 ? 'soul' : null;
+    const center = frame => {
+      if (scene) return sceneParentPose(scene, frame, live && frame !== b.time);
+      if (target && !visiting.has(target)) return worldObjectPose(target,
+        Math.min(frame, target.time + Math.max(0, objectLifespan(target) - 1)), visiting, live);
+      return { x: b.follow_x ?? 0, y: b.follow_y ?? 0, angle: -(b.follow_angle ?? 0) };
+    };
+    const start = center(b.time);
+    return relativeParentPose({ ...start, angle: 0 }, center(time));
+  }
+
   function worldObjectPose(bone, time, visiting = new Set(), live = false) {
     const dt = Math.max(0, Math.min(time - bone.time, objectLifespan(bone)));
     const pose = localObjectPose(bone, dt);
     if (visiting.has(bone)) return pose;
     visiting.add(bone);
-    const result = transformObjectPose(pose, bindingTransform(bone, time, visiting, live));
+    const bound = transformObjectPose(pose, bindingTransform(bone, time, visiting, live));
+    const result = transformObjectPose(bound, followTransform(bone, time, visiting, live));
     visiting.delete(bone);
     return result;
   }
@@ -1061,13 +1130,14 @@ import { desktop, notify } from './desktop.js';
     return {
       id: b.id,
       ...worldObjectPose(b, b.time + dt, undefined, true),
+      anchored: !!b.point && !boneMode(b).pair,
       length: Math.max(exclusiveProps(b).has('length') ? 1 : 0,
         tweenValue(b, 'length', dt) + modOffset(b, 'length', dt)),
       alpha: boneAlpha(b, dt),
       type: b.type,
       out: b.out,
       dt: dt,
-      active: curTime >= b.time && curTime - b.time < objectLifespan(b),
+      active: curTime >= b.time && curTime - b.time < objectLifespan(b) && !previewRemoved.has(b.id),
       src: b
     };
   }
@@ -1093,9 +1163,36 @@ import { desktop, notify } from './desktop.js';
     const byFrame = (a, b) => a.frame - b.frame;
     return { markers: [...cleanMarkers.values()].sort(byFrame), tempos: [...cleanTempos.values()].sort(byFrame) };
   }
+  // Only convert schema fields. A user may legitimately name a track or
+  // resource "Arena", so never run text replacements over serialized JSON.
+  function readBoardSchema(data) {
+    if (!data || typeof data !== 'object') return data;
+    const legacy = ['arena', 'arean'];
+    const migrate = obj => {
+      if (!obj || typeof obj !== 'object') return;
+      for (const key of legacy) {
+        if (!Object.hasOwn(obj, key)) continue;
+        obj.board ??= obj[key];
+        delete obj[key];
+      }
+    };
+    const binding = bone => {
+      if (legacy.includes(bone?.parentBinding?.id)) bone.parentBinding.id = 'board';
+      if (bone?.loopTemplate) binding(bone.loopTemplate);
+    };
+    const workspace = item => {
+      migrate(item);
+      migrate(item?.trackNames);
+      if (Array.isArray(item?.bones)) item.bones.forEach(binding);
+    };
+    workspace(data);
+    for (const list of [data.presets, data.workspaces]) if (Array.isArray(list)) list.forEach(workspace);
+    return data;
+  }
+
   function readTrackNames(names) {
     return Object.fromEntries(Object.entries(names || {}).filter(([key, name]) =>
-      /^(arena|camera|soul|0|[1-9]\d{0,5})$/.test(key) && typeof name === 'string' && name.trim()
+      /^(board|camera|soul|0|[1-9]\d{0,5})$/.test(key) && typeof name === 'string' && name.trim()
     ).map(([key, name]) => [key, name.trim().slice(0, 64)]));
   }
   function pushUndo() {
@@ -1103,8 +1200,8 @@ import { desktop, notify } from './desktop.js';
     if (undoStack.length > 120) undoStack.shift();
   }
   function restore(json) {
-    const s = JSON.parse(json);
-    sceneState.arena = s.arena;
+    const s = readBoardSchema(JSON.parse(json));
+    sceneState.board = s.board;
     sceneState.bones = s.bones;
     sceneState.total = s.total ?? DEFAULT_TIMELINE_TOTAL;
     sceneState.timeUnit = s.timeUnit;
@@ -1135,17 +1232,22 @@ import { desktop, notify } from './desktop.js';
     playEditorSound('snd_hurt.wav');
   }
   let saveTimer = null;
+  function flushScene() {
+    if (saveTimer === null) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    try { localStorage.setItem(STORAGE_KEY, snapshot()); } catch (e) { /* Disk save remains available. */ }
+  }
   function save() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      try { localStorage.setItem(STORAGE_KEY, snapshot()); } catch (e) { /* 忽略 */ }
-    }, 250);
+    saveTimer = setTimeout(flushScene, 250);
   }
+  window.addEventListener('pagehide', flushScene);
   /* 没有灵魂时默认补一条红色灵魂：灵魂位置缓动永远有地方可挂 */
   function ensureDefaultSoul() {
     if (presetsView) return false;
-    if (state.bones.some(function (b) { return b.kind === 'soulRed' || b.kind === 'soulBlue'; })) return false;
-    const soul = makeBone(state.arena?.x ?? DEFAULT_ARENA.x, state.arena?.y ?? DEFAULT_ARENA.y, 'soulRed', nextId++);
+    if (state.bones.some(function (b) { return soulKinds.includes(b.kind); })) return false;
+    const soul = makeBone(state.board?.x ?? DEFAULT_BOARD.x, state.board?.y ?? DEFAULT_BOARD.y, 'soulRed', nextId++);
     soul.time = 0;
     soul.resetPosition = 1;
     soul.hidden = false;
@@ -1156,19 +1258,24 @@ import { desktop, notify } from './desktop.js';
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
-      const s = JSON.parse(raw);
-      if (s && s.arena && Array.isArray(s.bones)) {
+      const s = readBoardSchema(JSON.parse(raw));
+      if (s && s.board && Array.isArray(s.bones)) {
         if (Number.isSafeInteger(s.total)) sceneState.total = clamp(s.total, 10, 60000);
         sceneState.timeUnit = s.timeUnit;
         Object.assign(sceneState, timelineAnnotations(s));
         sceneState.trackNames = readTrackNames(s.trackNames);
-        state.arena = Object.assign({}, DEFAULT_ARENA, s.arena);
-        state.arena.tws = (Array.isArray(s.arena.tws) ? s.arena.tws : []).map(function (t) {
-          return normArenaTw(state.arena, t);
+        state.board = Object.assign({}, DEFAULT_BOARD, s.board);
+        state.board.tws = (Array.isArray(s.board.tws) ? s.board.tws : []).map(function (t) {
+          return normBoardTw(state.board, t);
         });
-        if (state.arena.mods) state.arena.mods = normalizedMods(state.arena);
+        if (state.board.mods) state.board.mods = normalizedMods(state.board);
         state.bones = s.bones.map(function (b) {
-          const c = Object.assign({}, b);
+          const c = { ...b };
+          if (!isEmitter(c)) {
+            for (const [key, field] of Object.entries(boneMode(c).definition.parameters)) {
+              if (field.default !== undefined) c[key] ??= field.default;
+            }
+          }
           if (isEmitter(c) && !c.emitOrientationVersion) {
             // 旧发射器未使用角度，早期版本的骨头默认角度曾写入此处。
             Object.assign(c, { angle: 0, rotate: 0, emitOrientationVersion: 1 });
@@ -1207,19 +1314,19 @@ import { desktop, notify } from './desktop.js';
           presetLibrary = s.presets;
           for (const preset of presetLibrary) {
             initializeCamera(preset);
-            if (preset.arena?.mods) preset.arena.mods = normalizedMods(preset.arena, ARENA_PROPS);
+            if (preset.board?.mods) preset.board.mods = normalizedMods(preset.board, BOARD_PROPS);
             for (const bone of preset.bones || []) {
               if (bone.mods) bone.mods = normalizedMods(bone);
               for (const tw of bone.tws || []) normalizeCustom(bone, tw);
             }
-            for (const tw of preset.arena?.tws || []) normalizeCustom(preset.arena, tw, true);
+            for (const tw of preset.board?.tws || []) normalizeCustom(preset.board, tw, true);
           }
         } else {
           for (const emitter of sceneState.bones.filter((b) => isEmitter(b) && b.emitTemplate)) {
-            const preset = newPresetData(emitter.emitName || '模板 #' + emitter.id);
+            const preset = newPresetData(emitter.emitName || msg('模板 #') + emitter.id);
             preset.bones.push(emitter);
             emitter.emitTemplate = false;
-            translateWorkspaceBone(emitter, -DEFAULT_ARENA.x, -DEFAULT_ARENA.y);
+            translateWorkspaceBone(emitter, -DEFAULT_BOARD.x, -DEFAULT_BOARD.y);
           }
           const moved = new Set(presetLibrary.flatMap((preset) => preset.bones));
           sceneState.bones = sceneState.bones.filter((b) => !moved.has(b));
@@ -1293,51 +1400,52 @@ import { desktop, notify } from './desktop.js';
   }
 
   /* ---------------- 绘制 ---------------- */
-  function arenaRect() {
-    const a = arenaView();
+  function boardRect() {
+    const a = boardView();
     return { x: a.x - a.left, y: a.y - a.up, w: a.left + a.right, h: a.up + a.down };
   }
 
-  function arenaWorld(a, x, y) {
+  function boardWorld(a, x, y) {
     const point = rotatePoint(x, y, a.angle);
     return { x: a.x + point.x, y: a.y + point.y };
   }
 
-  function arenaLocal(a, x, y) {
+  function boardLocal(a, x, y) {
     return rotatePoint(x - a.x, y - a.y, -a.angle);
   }
 
-  function rotateArenaCanvas(a) {
+  function rotateBoardCanvas(a) {
     ctx.translate(a.x, a.y);
     ctx.rotate(-a.angle * Math.PI / 180);
     ctx.translate(-a.x, -a.y);
   }
 
-  function clipToArena(a) {
-    const corners = [
-      arenaWorld(a, -a.left, -a.up), arenaWorld(a, a.right, -a.up),
-      arenaWorld(a, a.right, a.down), arenaWorld(a, -a.left, a.down)
-    ];
-    ctx.beginPath();
-    ctx.moveTo(corners[0].x, corners[0].y);
-    for (const point of corners.slice(1)) ctx.lineTo(point.x, point.y);
-    ctx.closePath();
+  function clipToBoard(a) {
+    ctx.save();
+    rotateBoardCanvas(a);
+    boardPathLocal(ctx, a);
+    ctx.restore();
     ctx.clip();
   }
 
+  function boneCenter(v) {
+    if (!v.anchored) return v;
+    const delta = rotatePoint(halfVisible(v), 0, -v.angle);
+    return { ...v, x: v.x + delta.x, y: v.y + delta.y, anchored: false };
+  }
   function boneCorners(b) {
+    b = boneCenter(b);
     const h = halfVisible(b), hw = HEAD_H / 2;
     const rad = b.angle * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
     return [[-h, -hw], [h, -hw], [h, hw], [-h, hw]].map(function (p) {
       return [b.x + p[0] * c - p[1] * s, b.y + p[0] * s + p[1] * c];
     });
   }
-  function boneOutOfArena(b) {
-    const a = arenaView();
+  function boneOutOfBoard(b) {
+    const a = boardView();
     return boneCorners(b).some(function (p) {
-      const point = arenaLocal(a, p[0], p[1]);
-      return point.x < -a.left - 0.001 || point.x > a.right + 0.001 ||
-        point.y < -a.up - 0.001 || point.y > a.down + 0.001;
+      const point = boardLocal(a, p[0], p[1]);
+      return !!limitLocal(a, point.x, point.y);
     });
   }
 
@@ -1396,8 +1504,8 @@ import { desktop, notify } from './desktop.js';
       ctx.translate(-shake.x, -shake.y);
     }
 
-    /* 网格：以 Arena 左上角为基准对齐 */
-    const gr = arenaRect();
+    /* 网格：以 战斗框 左上角为基准对齐 */
+    const gr = boardRect();
     const gox = ((gr.x % GRID) + GRID) % GRID;
     const goy = ((gr.y % GRID) + GRID) % GRID;
     if (presetsView) {
@@ -1417,7 +1525,7 @@ import { desktop, notify } from './desktop.js';
       ctx.moveTo(0, top); ctx.lineTo(0, bottom);
       ctx.stroke();
       ctx.fillStyle = '#a9b8ca';
-      ctx.font = S(11) + 'px FZXS, Consolas, monospace';
+      ctx.font = S(13) + 'px FZXS, Consolas, monospace';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       for (let x = Math.ceil(left / 100) * 100; x <= right; x += 100) {
@@ -1440,7 +1548,7 @@ import { desktop, notify } from './desktop.js';
       }
       /* 标尺数字（相对框每 100px 标一次实际坐标） */
       ctx.fillStyle = 'rgba(255,255,255,0.35)';
-      ctx.font = S(10) + 'px FZXS, Consolas, monospace';
+      ctx.font = S(12) + 'px FZXS, Consolas, monospace';
       ctx.textBaseline = 'top';
       for (let x = gox; x <= GAME_W; x += GRID) {
         if (Math.round((x - gr.x) / GRID) % 10 === 0) ctx.fillText(String(Math.round(x)), x + S(2), S(2));
@@ -1450,26 +1558,38 @@ import { desktop, notify } from './desktop.js';
       }
     }
 
-    /* 背景参考：战斗界面底部两行 UI，降低透明度 */
-    if (!presetsView && uiRefReady) {
-      ctx.globalAlpha = 0.55;
+    /* 游戏预览保留原素材的颜色，编辑器的黑白主题仅用于控件。 */
+    if (!presetsView && uiRefReady && $('opt-hud').checked) {
       ctx.drawImage(uiRefImg, 0, UI_REF_Y, GAME_W, uiRefImg.height);
-      ctx.globalAlpha = 1;
     }
 
-    /* Arena */
-    const r = arenaRect();
-    const a = arenaView();
+    /* 战斗框 */
+    const r = boardRect();
+    const a = boardView();
     ctx.save();
-    rotateArenaCanvas(a);
+    rotateBoardCanvas(a);
+    boardPathLocal(ctx, a);
+    ctx.save();
     ctx.fillStyle = 'rgba(255,255,255,0.045)';
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-    /* Arena 外描边：5px，画在战斗框外侧 */
+    ctx.fill();
     ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 5;
-    ctx.strokeRect(r.x - 2.5, r.y - 2.5, r.w + 5, r.h + 5);
+    if (a.shape === 'rect') {
+      ctx.lineWidth = 5;
+      ctx.strokeRect(r.x - 2.5, r.y - 2.5, r.w + 5, r.h + 5);
+    } else {
+      // Exclude the interior so all five pixels of the outline are outside.
+      ctx.rect(-100000, -100000, 200000, 200000);
+      ctx.clip('evenodd');
+      boardPathLocal(ctx, a);
+      ctx.lineWidth = 10;
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.save();
+    boardPathLocal(ctx, a);
+    ctx.clip();
 
-    /* Arena 中心线 */
+    /* 战斗框 中心线 */
     ctx.strokeStyle = 'rgba(255,255,255,0.18)';
     ctx.lineWidth = S(1);
     ctx.setLineDash([S(4), S(4)]);
@@ -1477,12 +1597,13 @@ import { desktop, notify } from './desktop.js';
     ctx.beginPath(); ctx.moveTo(r.x, a.y); ctx.lineTo(r.x + r.w, a.y); ctx.stroke();
     ctx.setLineDash([]);
 
-    /* Arena 坐标标注 */
+    ctx.restore();
+    /* 战斗框 坐标标注 */
     ctx.fillStyle = 'rgba(255,255,255,0.5)';
-    ctx.font = S(10) + 'px FZXS, Consolas, monospace';
+    ctx.font = S(12) + 'px FZXS, Consolas, monospace';
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.fillText('(' + fmt(r.x) + ', ' + fmt(r.y) + ')', r.x + S(2), r.y - S(3));
+    if (!boardSelected) ctx.fillText('(' + fmt(r.x) + ', ' + fmt(r.y) + ')', r.x + S(2), r.y - S(3));
     ctx.textAlign = 'right';
     ctx.textBaseline = 'top';
     ctx.fillText('(' + fmt(r.x + r.w) + ', ' + fmt(r.y + r.h) + ')', r.x + r.w - S(2), r.y + r.h + S(3));
@@ -1492,7 +1613,7 @@ import { desktop, notify } from './desktop.js';
     /* 隐藏的对象不画；有对象处于独奏时只画独奏对象 */
     visibleBones.forEach(function (b) {
       const v = boneView(b);
-      if (!v.active && (!playing || b.kind !== 'blaster')) drawBoneGroup(v, 0.16 * v.alpha);
+      if (!v.active && !playing) drawBoneGroup(v, 0.16 * v.alpha);
     });
     visibleBones.forEach(function (b) {
       const v = boneView(b);
@@ -1506,10 +1627,14 @@ import { desktop, notify } from './desktop.js';
       }
     }
     if (!playing && selected.has('camera')) drawBoneGroup(boneView(state.camera), 1);
+    if (playing && !state.soulHidden) for (const shot of soulShots) {
+      ctx.save(); ctx.translate(shot.x, shot.y); ctx.rotate(shot.angle);
+      drawGmSprite('spr_battle_soul_yellow_bullet'); ctx.restore();
+    }
     const soul = soulAtTime(curTime);
     if (!state.soulHidden && soulIsVisible(soul, previewOn)) {
       /* 播放时灵魂跟着玩家模拟位置走；缓动区间内由缓动覆盖，区间结束自动交还 */
-      const host = soul === fallbackSoul || (!playing && soul.kind === 'soulGravity') ? { ...soul, x: a.x, y: a.y }
+      const host = soul === fallbackSoul ? { ...soul, x: a.x, y: a.y }
         : (playing && soulPreview && soulPreview.id === soul.id) ? { ...soul, x: soulPreview.x, y: soulPreview.y }
         : soul;
       const sv = boneView(host);
@@ -1538,25 +1663,29 @@ import { desktop, notify } from './desktop.js';
       if (sb) drawTweenGuide(sb);
     }
 
-    /* Arena 手柄 */
-    if (arenaSelected && !playing) drawArenaHandles();
+    /* 战斗框 手柄 */
+    if (boardSelected && !playing) drawBoardHandles();
 
     /* 框被选中：高亮 + 框的缓动轨迹 */
-    if (arenaSelected) {
+    if (boardSelected) {
       ctx.save();
-      rotateArenaCanvas(a);
+      rotateBoardCanvas(a);
       ctx.strokeStyle = '#ffff00';
       ctx.lineWidth = S(1);
       ctx.setLineDash([S(6), S(3)]);
-      ctx.strokeRect(r.x - S(3), r.y - S(3), r.w + S(6), r.h + S(6));
+      boardPathLocal(ctx, a);
+      ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#ffff00';
-      ctx.font = S(11) + 'px FZXS, Consolas, monospace';
+      ctx.font = S(15) + 'px FZXS, Consolas, monospace';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
-      ctx.fillText('Arena', r.x, r.y - S(6));
+      ctx.lineWidth = S(3);
+      ctx.strokeStyle = '#000';
+      ctx.strokeText(msg('战斗框'), r.x, r.y - S(6));
+      ctx.fillText(msg('战斗框'), r.x, r.y - S(6));
       ctx.restore();
-      drawPath(arenaPath());
+      drawPath(boardPath());
     }
 
     /* 框选 */
@@ -1672,14 +1801,18 @@ import { desktop, notify } from './desktop.js';
     }
   ];
 
+  function animatedField(b, prop, dt, speed) {
+    return tweenValue(b, prop, dt, speed) + modOffset(b, prop, dt);
+  }
+
   function drawSolid(v, alpha) {
     const b = v.src;
     const mesh = SOLID_MESHES[boneParam(b, 'shape')] || SOLID_MESHES[0];
     const rotations = ['X', 'Y', 'Z'].map(function (axis) {
-      const angle = (axis === 'Z' ? v.angle : tweenValue(b, 'angle' + axis, v.dt, 'rotate' + axis)) * Math.PI / 180;
+      const angle = (axis === 'Z' ? v.angle : animatedField(b, 'angle' + axis, v.dt, 'rotate' + axis)) * Math.PI / 180;
       return [Math.cos(angle), Math.sin(angle)];
     });
-    const scales = ['X', 'Y', 'Z'].map(function (axis) { return tweenValue(b, 'scale' + axis, v.dt); });
+    const scales = ['X', 'Y', 'Z'].map(function (axis) { return animatedField(b, 'scale' + axis, v.dt); });
     const [[cx, sx], [cy, sy], [cz, sz]] = rotations;
     const verts = mesh.vertices.map(function (point) {
       let [x, y, z] = point.map(function (value, axis) { return value * scales[axis]; });
@@ -1687,7 +1820,7 @@ import { desktop, notify } from './desktop.js';
       [z, x] = [z * cy - x * sy, z * sy + x * cy];
       return [x * cz - y * sz, x * sz + y * cz, z];
     });
-    const gap = tweenValue(b, 'gap', v.dt);
+    const gap = animatedField(b, 'gap', v.dt);
     const edges = mesh.edges.map(function ([i, j]) { return [verts[i], verts[j]]; });
     edges.sort(function ([a, b1], [c, d]) { return c[2] + d[2] - a[2] - b1[2]; });
     for (const [start, end] of edges) {
@@ -1703,14 +1836,15 @@ import { desktop, notify } from './desktop.js';
   }
 
   function drawBoneGroup(v, alpha) {
+    if (playing && previewRemoved.has(v.id)) return;
     const b = v.src;
     const inside = b.kind === 'platform' || (!isEmitter(b) && boneMode(b).definition.parameters.out && !boneParam(b, 'out'));
-    if (!$('tl-arena-mask').checked || !inside) {
+    if (!$('tl-board-mask').checked || !inside) {
       drawBoneContents(v, alpha);
       return;
     }
     ctx.save();
-    clipToArena(arenaView());
+    clipToBoard(boardView());
     drawBoneContents(v, alpha);
     ctx.restore();
   }
@@ -1740,17 +1874,33 @@ import { desktop, notify } from './desktop.js';
     const mode = boneMode(b);
     if (mode.pair) {
       pairViews(v).forEach(function (part) {
+        if (playing && previewRemoved.has(part.id + ':' + part.key)) return;
         drawBone(part, alpha);
       });
+      return;
+    }
+    if (b.kind === 'bullet') {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      ctx.scale(animatedField(b, 'scaleX', v.dt), animatedField(b, 'scaleY', v.dt));
+      const image = b.gmlAsset && textureImage({ assetName: b.gmlAsset + '.png' });
+      if (image?.naturalWidth) ctx.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
+      else {
+        ctx.fillStyle = TYPE_COLORS[b.type] || '#fff';
+        ctx.fillRect(-5, -5, 10, 10);
+      }
+      ctx.restore();
       return;
     }
     if (b.kind === 'circle') {
       const turn = v.angle * Math.PI / 180;
       const count = boneParam(b, 'count');
-      const spin = tweenValue(b, 'phase', v.dt, 'rotate');
-      const radiusX = tweenValue(b, 'radiusX', v.dt);
-      const radiusY = tweenValue(b, 'radiusY', v.dt);
-      const tilt = tweenValue(b, 'extraAngle', v.dt);
+      const spin = animatedField(b, 'phase', v.dt, 'rotate');
+      const radiusX = animatedField(b, 'radiusX', v.dt);
+      const radiusY = animatedField(b, 'radiusY', v.dt);
+      const tilt = animatedField(b, 'extraAngle', v.dt);
       for (let i = 0; i < count; i++) {
         const phase = i * 360 / count;
         const t = -(phase + spin) * Math.PI / 180;
@@ -1758,7 +1908,10 @@ import { desktop, notify } from './desktop.js';
         const dy = radiusY * Math.sin(t);
         const x = dx * Math.cos(turn) - dy * Math.sin(turn);
         const y = dx * Math.sin(turn) + dy * Math.cos(turn);
-        const angle = Math.atan2(y, x) * 180 / Math.PI - tilt;
+        const initial = -phase * Math.PI / 180;
+        const bearing = b.roting === 0 || b.roting === false
+          ? Math.atan2(radiusY * Math.sin(initial), radiusX * Math.cos(initial)) : Math.atan2(y, x);
+        const angle = bearing * 180 / Math.PI - tilt;
         drawBone(Object.assign({}, v, { x: v.x + x, y: v.y + y, angle }), alpha);
       }
       return;
@@ -1768,24 +1921,24 @@ import { desktop, notify } from './desktop.js';
       return;
     }
     if (b.kind === 'arrow') {
-      const length = v.length * tweenValue(b, 'scale', v.dt);
-      const tilt = tweenValue(b, 'extraAngle', v.dt);
-      drawBone(v, alpha, true);
-      drawBone(Object.assign({}, v, { length, angle: v.angle + tilt }), alpha, true);
-      drawBone(Object.assign({}, v, { length, angle: v.angle - tilt }), alpha, true);
+      const length = v.length * animatedField(b, 'scale', v.dt);
+      const tilt = animatedField(b, 'extraAngle', v.dt);
+      drawBone(v, alpha, v.anchored);
+      drawBone(Object.assign({}, v, { length, angle: v.angle + tilt }), alpha, v.anchored);
+      drawBone(Object.assign({}, v, { length, angle: v.angle - tilt }), alpha, v.anchored);
       return;
     }
-    drawBone(v, alpha);
+    drawBone(v, alpha, v.anchored);
   }
 
   function wallGeometry(b, time = curTime) {
-    const a = arenaView(b.followBoard ? time : b.time);
+    const a = boardView(b.followBoard ? time : b.time);
     const w = a.left + a.right;
     const h = a.up + a.down;
     const cx = (a.right - a.left) / 2;
     const cy = (a.down - a.up) / 2;
     if (!b.followBoard) a.angle = 0;
-    const edge = (x, y, span, angle) => ({ ...arenaWorld(a, x, y), span, angle: angle - a.angle });
+    const edge = (x, y, span, angle) => ({ ...boardWorld(a, x, y), span, angle: angle - a.angle });
     switch (b.side) {
       case 1: return edge(-a.left, cy, h, 90);
       case 2: return edge(a.right, cy, h, -90);
@@ -1794,45 +1947,67 @@ import { desktop, notify } from './desktop.js';
     }
   }
 
-  // battle_bullet_gb 的 Alarm_0–7，按工程的 60 FPS 步进。
+  // UTEU battle_bullet_gb, 60 Hz. Alarm 0 starts compression, then fires
+  // eight ticks later. Blast and exit timers advance independently.
   function blasterAlarms(b) {
-    const charge = 1;
-    const squeeze = charge + twBase(b, 'moveTime') + twBase(b, 'pause') + 1;
-    const fire = squeeze + 7;
-    const retreat = fire + twBase(b, 'releaseStay') + 2;
-    return { charge, squeeze, fire, retreat, fade: retreat + b.duration };
+    const squeeze = Math.max(1, twBase(b, 'moveTime')) + Math.max(1, twBase(b, 'pause'));
+    const fire = squeeze + 8;
+    const retreat = fire + Math.max(1, twBase(b, 'releaseStay'));
+    return { charge: 1, squeeze, fire, retreat, fade: fire + 9 + b.duration };
+  }
+
+  // Closed form of the Step approach. Very short entries can overshoot, so
+  // reproduce the sign change directly for those few ticks.
+  function blasterEntry(start, target, frame, duration) {
+    if (frame <= 0) return start;
+    if (frame >= duration) return target;
+    if (duration < 5) {
+      for (let i = 0; i < frame; i++) {
+        start += (target - start) * 5 / duration;
+        start += Math.sign(target - start) / 2;
+        if (Math.abs(target - start) < 1.5) return target;
+      }
+      return start;
+    }
+    const factor = (1 - 5 / duration) ** frame;
+    const distance = Math.abs(target - start) * factor - duration * (1 - factor) / 10;
+    return distance < 1.5 ? target : target - Math.sign(target - start) * distance;
   }
 
   function blasterPose({ src: b, dt }) {
-    const { charge, retreat } = blasterAlarms(b);
     const frame = Math.floor(dt);
-    const p = easeOut('EXPO', clamp((frame - charge + 1) / Math.max(1, twBase(b, 'moveTime')), 0, 1));
-    const direction = frame < charge ? 0 : b.angle + (twBase(b, 'targetAngle') - b.angle) * p;
-    const steps = Math.max(0, frame - retreat + 1);
-    const delta = rotatePoint(-steps * (steps + 1) / 2, 0, direction);
-    return { x: b.x + twBase(b, 'targetX') * p + delta.x, y: b.y + twBase(b, 'targetY') * p + delta.y, angle: -direction };
+    const entry = (from, to) => blasterEntry(from, to, frame, twBase(b, 'moveTime'));
+    const direction = entry(b.angle, twBase(b, 'targetAngle'));
+    const age = frame - blasterAlarms(b).fire;
+    const stay = twBase(b, 'releaseStay');
+    const first = Math.max(1, stay);
+    const slow = Math.max(0, Math.min(age, stay + 9) - first + 1);
+    const fast = Math.max(0, age - stay - 10);
+    const distance = 0.5 * slow * (age - first + 1 - (slow - 1) / 2) + fast * (fast + 1);
+    const delta = rotatePoint(-distance, 0, direction);
+    return { x: entry(b.x, b.x + twBase(b, 'targetX')) + delta.x,
+      y: entry(b.y, b.y + twBase(b, 'targetY')) + delta.y, angle: -direction };
   }
 
   function blasterLifespan(b) {
-    // Step_0 读取上一帧 Draw 设置的缩放，且只在光束透明后销毁。
     const { retreat, fade } = blasterAlarms(b);
-    const frame = fade + 15;
-    const width = 60 * twBase(b, 'scaleX');
-    const { x, y } = blasterPose({ src: b, dt: frame });
-    if (x < -width || x > GAME_W + width || y < -width || y > GAME_H + width) return frame;
-    const { x: dx, y: dy } = rotatePoint(-1, 0, twBase(b, 'targetAngle') % 360);
-    const remaining = Math.min(
-      dx === 0 ? Infinity : ((dx < 0 ? -width : GAME_W + width) - x) / dx,
-      dy === 0 ? Infinity : ((dy < 0 ? -width : GAME_H + width) - y) / dy
-    );
-    const steps = frame - retreat + 1;
-    const distance = steps * (steps + 1) / 2 + remaining;
-    return retreat + Math.floor((Math.sqrt(1 + 8 * distance) - 1) / 2);
-  }
-
-  function blasterBeamScale(elapsed) {
-    if (elapsed < 8) return 1.8 * clamp((elapsed + 1) / 8, 0, 1);
-    return 1.8 + Math.sin((elapsed - 8) * 0.25) / Math.PI;
+    const sx = twBase(b, 'scaleX'), sy = twBase(b, 'scaleY');
+    const shrink = Math.ceil(2 * Math.log(0.05 / (1.8 * sy)) / Math.log(0.8));
+    const start = Math.max(retreat - 1, fade + Math.max(1, shrink) - 1);
+    // The head must also leave the viewport. Find the exit without simulating
+    // every preceding frame, even for long holds and delayed emitters.
+    const outside = frame => {
+      const { x, y } = blasterPose({ src: b, dt: frame });
+      return x < -sx || y < 0 || x > GAME_W + 57 * sx || y > GAME_H + 41 * sy;
+    };
+    if (outside(start)) return start;
+    let low = start, high = start + 1;
+    while (high - start < 65536 && !outside(high)) high = start + 2 * (high - start);
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2);
+      if (outside(mid)) high = mid; else low = mid;
+    }
+    return high;
   }
 
   const blasterShakes = new WeakMap();
@@ -1842,7 +2017,7 @@ import { desktop, notify } from './desktop.js';
     let age = 10;
     for (const objects of [visible, emitted]) {
       for (const b of objects) {
-        if (b.kind !== 'blaster') continue;
+        if (b.kind !== 'blaster' || twBase(b, 'scaleY') < 2) continue;
         const elapsed = Math.floor(curTime - b.time - blasterAlarms(b).fire);
         if (elapsed < 0 || elapsed >= 10 || elapsed > age) continue;
         latest = b;
@@ -1873,6 +2048,39 @@ import { desktop, notify } from './desktop.js';
     }
   }
 
+  function drawSoulExtras(p, b, color) {
+    ctx.save();
+    if (b.kind === 'soulPurple') {
+      const { xs, ys } = p.rails || railsFor(b, p);
+      clipToBoard(boardView());
+      ctx.strokeStyle = '#400040'; ctx.lineWidth = 2; ctx.beginPath();
+      for (const x of xs) { ctx.moveTo(x - 1, -1000); ctx.lineTo(x - 1, 1480); }
+      for (const y of ys) { ctx.moveTo(-1000, y - 1); ctx.lineTo(1640, y - 1); }
+      ctx.stroke();
+    } else if (b.kind === 'soulGreen' || b.kind === 'soulAqua' && b.aquaMode === 0) {
+      clipToBoard(boardView());
+      ctx.translate(p.x, p.y); ctx.strokeStyle = color; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(0, 0, 30, 0, 2 * Math.PI); ctx.stroke();
+      if (b.kind === 'soulGreen') {
+        ctx.rotate(-(p.shield ?? b.shieldAngle ?? 90) * Math.PI / 180);
+        drawGmSprite('spr_soul_block', p.flash > 0 ? 1 : 0);
+      }
+    } else if (b.kind === 'soulAqua' && p.cursor && (p.x !== p.cursor.x || p.y !== p.cursor.y)) {
+      ctx.translate(p.cursor.x, p.cursor.y); ctx.globalAlpha *= 0.5;
+      drawGmSprite('spr_battle_soul', 0, 1, 1, color);
+    } else if (b.kind === 'soulOrange' && p.trail) {
+      for (const t of p.trail) {
+        ctx.save(); ctx.translate(t.x, t.y); ctx.globalAlpha *= t.life / 20;
+        drawGmSprite('spr_battle_soul', 0, t.life / 20, t.life / 20, '#ffa000'); ctx.restore();
+      }
+    } else if (b.kind === 'soulYellow' && b.aimMode) {
+      const target = aimTarget || { x: p.x, y: p.y - 50 };
+      ctx.translate(target.x, target.y); ctx.rotate(-curTime * 5 * Math.PI / 180);
+      drawGmSprite('spr_battle_soul_yellow_target');
+    }
+    ctx.restore();
+  }
+
   function drawSpecialObject(v, alpha) {
     const b = v.src;
     ctx.save();
@@ -1896,8 +2104,8 @@ import { desktop, notify } from './desktop.js';
       if (!playing) {
         diamond(ctx, v.x, v.y, S(8), b.kind === 'loop' ? '#493969' : '#26475b', '#c1cce6');
         ctx.fillStyle = '#dbe3f7';
-        ctx.font = S(10) + 'px FZXS, sans-serif';
-        ctx.fillText(b.kind === 'loop' ? 'for' : '父', v.x + S(12), v.y);
+        ctx.font = S(12) + 'px FZXS, sans-serif';
+        ctx.fillText(b.kind === 'loop' ? msg('循环') : msg('父'), v.x + S(12), v.y);
       }
     } else if (b.kind === 'presetInstance') {
       if (playing) { ctx.restore(); return; }
@@ -1910,9 +2118,31 @@ import { desktop, notify } from './desktop.js';
       ctx.moveTo(S(10), 0);
       ctx.lineTo(S(18), 0);
       ctx.stroke();
+    } else if (b.kind === 'guardArrow') {
+      ctx.translate(v.x, v.y);
+      ctx.rotate(v.angle * Math.PI / 180);
+      drawGmSprite('spr_arrow', b.type ? 2 : playing && soulPreview?.frontArrow === b.id ? 1 : 0);
+    } else if (b.kind === 'roundWall') {
+      const a = boardView(b.time);
+      const radius = (a.left + a.right + a.up + a.down) / 2;
+      const count = Math.max(1, Math.round(radius / 11));
+      clipToBoard(boardView());
+      if (v.dt < b.pause) {
+        ctx.strokeStyle = Math.floor(v.dt / 5) % 2 ? '#ffff00' : '#ff0000';
+        ctx.beginPath(); ctx.arc(v.x, v.y, b.radius, 0, Math.PI * 2); ctx.stroke();
+      } else {
+        const age = v.dt - b.pause;
+        const factor = clamp(age / 16, 0, 1) - (b.duration < 0 ? 0 : clamp((age - 16 - b.duration) / 16, 0, 1));
+        const length = Math.max(0, 2 * (radius - b.radius - 5) * factor);
+        for (let i = 0; i < count; i++) {
+          const angle = i * 360 / count + b.rotate * v.dt;
+          const point = rotatePoint(radius, 0, angle);
+          drawBone({ ...v, x: v.x + point.x, y: v.y + point.y, angle: -angle, length }, alpha);
+        }
+      }
     } else if (b.kind === 'boneWall') {
       const { span } = wallGeometry(b);
-      clipToArena(arenaView());
+      clipToBoard(boardView());
       ctx.translate(v.x, v.y);
       ctx.rotate(v.angle * Math.PI / 180);
       if (v.dt < b.pause) {
@@ -1944,26 +2174,28 @@ import { desktop, notify } from './desktop.js';
       const frame = Math.floor(v.dt);
       const elapsed = frame - fire;
       const sx = twBase(b, 'scaleX');
-      const sy = twBase(b, 'scaleY') * (1 - 0.2 * clamp((frame - squeeze + 1) / 6, 0, 1));
+      const sy = twBase(b, 'scaleY');
       const tint = b.type ? TYPE_COLORS[b.type] : null;
-      const head = elapsed < 6 ? clamp((elapsed + 1) / 2, 0, 3) : 2 + Math.floor((elapsed - 6) / 2) % 2;
-      drawGmSprite('spr_gb', head, sx, sy, tint);
-      if (elapsed >= 0 && frame < fade + 14) {
-        const fading = frame >= fade;
-        const strength = fading ? (1 + Math.cos(Math.PI * (frame - fade + 1) / 15)) / 2 : 1;
-        const fadeStart = fade - fire;
-        // Alarm_4 在 Alarm_6 之前于同一帧更新脉冲。
-        const beamScale = blasterBeamScale(fading ? fadeStart - (fadeStart < 8 ? 1 : 0) : elapsed);
+      const fading = Math.max(0, frame - fade + 1);
+      if (elapsed >= 0 && fading < 20) {
+        const timer = elapsed + 1;
+        const height = sy * Math.min(timer, 9) / 5 * Math.pow(0.8, fading / 2);
         ctx.save();
-        ctx.translate(20 * sy, 0);
-        ctx.globalAlpha *= strength;
-        drawGmSprite('spr_gb_beam', 0, 999 * sx, sy * beamScale * strength, tint);
+        ctx.translate(30 * sx, 0);
+        ctx.globalAlpha *= 1 - 0.05 * fading;
+        drawGmSprite('spr_gb_beam', 0, 800, height * (1 + Math.sin(timer / Math.PI) / 4), tint);
         ctx.restore();
       }
+      ctx.save();
+      if (elapsed >= 0 && (elapsed + 1) % 4 >= 2) ctx.scale(1, -1);
+      const compression = elapsed < 0 ? Math.pow(0.975, Math.max(0, frame - squeeze)) : 1;
+      drawGmSprite('spr_gb', elapsed < 0 ? 0 : 3, sx, sy * compression, tint);
+      ctx.restore();
     } else if (isSoul(b)) {
       const point = soulPreview?.id === b.id && playing ? soulPreview : v;
-      const color = b.kind === 'soulRed' ? '#ff0000' : '#0000ff';
-      const rotation = b.kind === 'soulRed' ? 0 : -((b.gravityDir ?? 270) + 90) * Math.PI / 180;
+      const color = soulColors[b.kind];
+      const rotation = (point.angle != null && point === soulPreview ? point.angle : soulAngle(b)) * Math.PI / 180;
+      drawSoulExtras(point, b, color);
       ctx.translate(point.x, point.y);
       ctx.save();
       ctx.rotate(rotation);
@@ -1995,7 +2227,7 @@ import { desktop, notify } from './desktop.js';
 
   function pairParts(b) {
     const [axis, low, high, lowAngle, highAngle] = boneMode(b).pair;
-    const a = arenaView(b.time);
+    const a = boardView(b.time);
     const gap = boneParam(b, 'gap');
     const splitOffset = b.gapCenterOffset ?? 0;
     const lowDistance = b[axis] - (a[axis] - a[low]);
@@ -2019,11 +2251,11 @@ import { desktop, notify } from './desktop.js';
       const length = unlocked ? Math.max(0, tweenValue(b, key, v.dt)) :
         part.length + (index === 0 ? gapShift : -gapShift);
       if (length < 0) return [];
-      const angle = -part.angle + v.angle;
+      const angle = b.point_at && !b.follow && v.dt > 0 && (speedAt(b, 'hspeed', v.dt) || speedAt(b, 'vspeed', v.dt)) ? v.angle : -part.angle + v.angle;
       const rad = angle * Math.PI / 180;
       const dx = Math.cos(rad), dy = Math.sin(rad);
       const shift = anchored ? part.anchor : part.offset;
-      const turn = bindingTransform(b, b.time + v.dt)?.angle ?? 0;
+      const turn = (bindingTransform(b, b.time + v.dt)?.angle ?? 0) + (followTransform(b, b.time + v.dt, undefined, true)?.angle ?? 0);
       const offset = rotatePoint(axis === 'x' ? shift : 0, axis === 'y' ? shift : 0, turn);
       const pivot = { x: v.x + offset.x, y: v.y + offset.y };
       const h = anchored ? halfVisible({ length }) : 0;
@@ -2035,7 +2267,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function pairUsesAnchors(b) {
-    return b.gapLocked === false || b.gapCenterOffset !== undefined ||
+    return !!b.point || b.gapLocked === false || b.gapCenterOffset !== undefined ||
       (b.tws || []).some(function (t) { return t.prop === 'gapPosition'; });
   }
 
@@ -2049,7 +2281,7 @@ import { desktop, notify } from './desktop.js';
     drawGmBone(b.length, b.type, anchored);
 
     /* 越界警告 */
-    if (settings.showOut && boneOutOfArena(b)) {
+    if (settings.showOut && boneOutOfBoard(b)) {
       ctx.restore();
       ctx.save();
       ctx.globalAlpha = a;
@@ -2058,7 +2290,7 @@ import { desktop, notify } from './desktop.js';
       ctx.strokeStyle = '#ff5c5c';
       ctx.lineWidth = S(1.5);
       ctx.setLineDash([S(4), S(3)]);
-      ctx.strokeRect(-h - S(2), -HEAD_H / 2 - S(2), h * 2 + S(4), HEAD_H + S(4));
+      ctx.strokeRect((anchored ? 0 : -h) - S(2), -HEAD_H / 2 - S(2), h * 2 + S(4), HEAD_H + S(4));
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
@@ -2135,7 +2367,7 @@ import { desktop, notify } from './desktop.js';
     }
     return pts;
   }
-  function arenaPath() { return tweenPath(state.arena); }
+  function boardPath() { return tweenPath(state.board); }
 
   function drawPath(pts) {
     if (!pts || pts.length < 2) return;
@@ -2206,12 +2438,19 @@ import { desktop, notify } from './desktop.js';
       });
       return;
     }
-    drawOutline(b, color);
+    if (b.src.kind === 'bullet') {
+      ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.angle * Math.PI / 180);
+      ctx.strokeStyle = color; ctx.lineWidth = S(1);
+      const w = 5 * Math.abs(animatedField(b.src, 'scaleX', b.dt)) + S(2);
+      const h = 5 * Math.abs(animatedField(b.src, 'scaleY', b.dt)) + S(2);
+      ctx.strokeRect(-w, -h, w * 2, h * 2); ctx.restore(); return;
+    }
+    drawOutline(boneCenter(b), color);
     if (b.src.kind === 'circle' || b.src.kind === 'solid') return;
     const unused = unusedBoneFields(b.src);
     const rad = b.angle * Math.PI / 180;
     const c = Math.cos(rad), s = Math.sin(rad);
-    const h = halfVisible(b);
+    const h = halfVisible(b) * (b.anchored ? 2 : 1);
 
     /* 旋转手柄 */
     if (!unused.includes('angle')) {
@@ -2237,7 +2476,7 @@ import { desktop, notify } from './desktop.js';
     /* 两端拉伸手柄 */
     if (!unused.includes('length')) {
       drawLengthHandle(b.x + c * h, b.y + s * h);
-      drawLengthHandle(b.x - c * h, b.y - s * h);
+      if (!b.anchored) drawLengthHandle(b.x - c * h, b.y - s * h);
     }
   }
 
@@ -2250,10 +2489,10 @@ import { desktop, notify } from './desktop.js';
     ctx.strokeRect(x - h, y - h, h * 2, h * 2);
   }
 
-  function arenaHandles() {
-    const a = arenaView();
+  function boardHandles() {
+    const a = boardView();
     const at = (x, y) => {
-      const point = arenaWorld(a, x, y);
+      const point = boardWorld(a, x, y);
       return [point.x, point.y];
     };
     return {
@@ -2266,8 +2505,8 @@ import { desktop, notify } from './desktop.js';
     };
   }
 
-  function drawArenaHandles() {
-    const hs = arenaHandles();
+  function drawBoardHandles() {
+    const hs = boardHandles();
     ctx.fillStyle = '#ffff00';
     ctx.strokeStyle = '#0b0b0f';
     ctx.lineWidth = S(1);
@@ -2281,7 +2520,7 @@ import { desktop, notify } from './desktop.js';
     const m = hs.move, s = S(4);
     ctx.fillRect(m[0] - s, m[1] - s, s * 2, s * 2);
     ctx.strokeRect(m[0] - s, m[1] - s, s * 2, s * 2);
-    if (arenaSelected) {
+    if (boardSelected) {
       ctx.beginPath();
       ctx.moveTo(...hs.up);
       ctx.lineTo(...hs.rotate);
@@ -2305,6 +2544,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function hitBoneTest(b, px, py) {
+    b = boneCenter(b);
     if (b.src.kind === 'soulGravity') return false;
     if (isEmitter(b.src) || ['presetInstance', 'parent', 'loop'].includes(b.src.kind)) return Math.hypot(px - b.x, py - b.y) <= S(12);
     if (b.src.kind === 'boneWall') {
@@ -2320,6 +2560,10 @@ import { desktop, notify } from './desktop.js';
     const dx = px - b.x, dy = py - b.y;
     const lx = dx * c + dy * s;
     const ly = -dx * s + dy * c;
+    if (b.src.kind === 'bullet') return Math.abs(lx) <= 5 * Math.abs(animatedField(b.src, 'scaleX', b.dt)) + S(3) &&
+      Math.abs(ly) <= 5 * Math.abs(animatedField(b.src, 'scaleY', b.dt)) + S(3);
+    if (b.src.kind === 'guardArrow') return lx >= -S(3) && lx <= 25 + S(3) && Math.abs(ly) <= 7 + S(3);
+    if (b.src.kind === 'roundWall') return Math.hypot(lx, ly) <= S(14);
     if (b.src.kind === 'texture') {
       const image = textureImage(b.src);
       const scale = tweenValue(b.src, 'scale', b.dt);
@@ -2331,18 +2575,18 @@ import { desktop, notify } from './desktop.js';
   }
 
   function hitHandle(b, px, py) {
-    if (isEmitter(b.src) || b.src.kind === 'circle' || b.src.kind === 'solid') return null;
+    if (isEmitter(b.src) || b.src.kind === 'bullet' || b.src.kind === 'circle' || b.src.kind === 'solid') return null;
     if (specialKinds.has(b.src.kind) && b.src.kind !== 'platform') return null;
     const unused = unusedBoneFields(b.src);
     const rad = b.angle * Math.PI / 180;
     const c = Math.cos(rad), s = Math.sin(rad);
-    const h = halfVisible(b);
+    const h = halfVisible(b) * (b.anchored ? 2 : 1);
     const rd = h + S(20);
     const rx = b.x + c * rd, ry = b.y + s * rd;
     if (!unused.includes('angle') && Math.hypot(px - rx, py - ry) <= S(8)) return 'rotate';
     if (unused.includes('length')) return null;
     const ends = [[b.x + c * h, b.y + s * h], [b.x - c * h, b.y - s * h]];
-    for (let i = 0; i < ends.length; i++) {
+    for (let i = 0; i < (b.anchored ? 1 : ends.length); i++) {
       const e = ends[i];
       if (Math.abs(px - e[0]) <= S(7) && Math.abs(py - e[1]) <= S(7)) return i === 0 ? 'end+' : 'end-';
     }
@@ -2388,9 +2632,9 @@ import { desktop, notify } from './desktop.js';
       }
     }
     if (templateHit) return templateHit;
-    const hs = arenaHandles();
-    for (const k of arenaSelected ? ['rotate', 'move', 'up', 'down', 'left', 'right'] : ['move', 'up', 'down', 'left', 'right']) {
-      if (Math.hypot(px - hs[k][0], py - hs[k][1]) <= S(7)) return { kind: 'arena', part: k };
+    const hs = boardHandles();
+    for (const k of boardSelected ? ['rotate', 'move', 'up', 'down', 'left', 'right'] : ['move', 'up', 'down', 'left', 'right']) {
+      if (Math.hypot(px - hs[k][0], py - hs[k][1]) <= S(7)) return { kind: 'board', part: k };
     }
     return null;
   }
@@ -2403,13 +2647,16 @@ import { desktop, notify } from './desktop.js';
       if (placement.mode === 'click') finishPlacement(toGame(e));
       return;
     }
+    if (playing && soulAtTime(curTime).kind === 'soulYellow' && soulAtTime(curTime).aimMode) {
+      aimTarget = toGame(e); soulPressed.add('fire'); e.preventDefault(); return;
+    }
     if (playing) setPlaying(false);
     cv.setPointerCapture(e.pointerId);
     const p = toGame(e);
     const hit = hitTest(p.x, p.y);
 
     if (hit && hit.kind === 'handle') {
-      arenaSelected = false;
+      boardSelected = false;
       if (hit.handle === 'pair-length') {
         const b = hit.bone;
         const key = hit.part.key;
@@ -2439,8 +2686,8 @@ import { desktop, notify } from './desktop.js';
 
     if (hit && hit.kind === 'bone') {
       const b = hit.bone;
-      arenaSelected = false;
-      if (inspectorView === 'arena') openInspector('properties');
+      boardSelected = false;
+      if (inspectorView === 'board') openInspector('properties');
       if (e.shiftKey || e.metaKey) {
         if (selected.has(b.id)) selected.delete(b.id);
         else selected.add(b.id);
@@ -2454,8 +2701,10 @@ import { desktop, notify } from './desktop.js';
           const bb = boneById(id);
           const v = boneView(bb);
           const xt = xTw(bb), yt = yTw(bb);
-          const transform = bindingTransform(bb, curTime);
-          const followsSelection = transform && selected.has(bb.parentBinding?.id);
+          const bound = bindingTransform(bb, curTime);
+          const follow = followTransform(bb, curTime);
+          const transform = bound && follow ? { angle: bound.angle + follow.angle } : bound || follow;
+          const followsSelection = transform && (selected.has(bb.parentBinding?.id) || selected.has(followInstance(bb)?.id));
           return {
             ...(transform && { transform, followsSelection, tracks: bb.tws.filter(track => ['x', 'y'].includes(track.prop))
               .map(track => ({ track, from: track.from, to: track.to })) }),
@@ -2470,14 +2719,14 @@ import { desktop, notify } from './desktop.js';
       return;
     }
 
-    if (hit && hit.kind === 'arena') {
-      arenaSelected = true;
+    if (hit && hit.kind === 'board') {
+      boardSelected = true;
       selected.clear();
-      if (inspectorView !== 'tweens') openInspector('arena');
+      if (inspectorView !== 'tweens') openInspector('board');
       drag = {
-        mode: 'arena-' + hit.part,
-        arena: Object.assign({}, state.arena),
-        view: arenaView(),
+        mode: 'board-' + hit.part,
+        board: Object.assign({}, state.board),
+        view: boardView(),
         sx: p.x, sy: p.y,
         pushed: false
       };
@@ -2486,7 +2735,7 @@ import { desktop, notify } from './desktop.js';
     }
 
     drag = { mode: 'marquee', sx: p.x, sy: p.y, cx: p.x, cy: p.y, add: !!(e.shiftKey || e.metaKey) };
-    if (!drag.add) { selected.clear(); arenaSelected = false; }
+    if (!drag.add) { selected.clear(); boardSelected = false; }
     renderAll();
   });
 
@@ -2494,6 +2743,7 @@ import { desktop, notify } from './desktop.js';
     canvasSnap = e.ctrlKey;
     const p = toGame(e);
     placementPoint = p;
+    if (playing) aimTarget = p;
     if (placement) { draw(); return; }
 
     if (!drag) {
@@ -2501,7 +2751,7 @@ import { desktop, notify } from './desktop.js';
       if (hit?.handle === 'pair-length') cv.style.cursor = Math.abs(hit.part.dx) >= Math.abs(hit.part.dy) ? 'ew-resize' : 'ns-resize';
       else if (hit && hit.kind === 'handle') cv.style.cursor = 'crosshair';
       else if (hit && hit.kind === 'bone') cv.style.cursor = 'move';
-      else if (hit && hit.kind === 'arena') cv.style.cursor = 'pointer';
+      else if (hit && hit.kind === 'board') cv.style.cursor = 'pointer';
       else cv.style.cursor = 'default';
       return;
     }
@@ -2571,7 +2821,7 @@ import { desktop, notify } from './desktop.js';
       const v = boneView(b);
       const rad = v.angle * Math.PI / 180;
       const proj = Math.abs((p.x - v.x) * Math.cos(rad) + (p.y - v.y) * Math.sin(rad));
-      const raw = Math.max(0, proj * 2 - 10);
+      const raw = Math.max(0, proj * (v.anchored ? 1 : 2) - 10);
       const wantLen = snapAbs(raw);
       /* 当前帧在长度缓动内时，改的是整条缓动曲线（生成值与目标一起平移），不直接覆盖 length */
       const dl = wantLen - v.length;
@@ -2588,7 +2838,7 @@ import { desktop, notify } from './desktop.js';
       /* 记录固定不动的另一端（以拖拽开始时的状态为准） */
       if (drag.ox === undefined) {
         const v0 = boneView(b);
-        const rad0 = v0.angle * Math.PI / 180, h0 = halfVisible(v0);
+        const rad0 = v0.angle * Math.PI / 180, h0 = v0.anchored ? 0 : halfVisible(v0);
         drag.ox = v0.x - Math.cos(rad0) * h0 * drag.side;
         drag.oy = v0.y - Math.sin(rad0) * h0 * drag.side;
         drag.rad = (v0.angle + (drag.side > 0 ? 0 : 180)) * Math.PI / 180;
@@ -2621,7 +2871,7 @@ import { desktop, notify } from './desktop.js';
       const dl = wantLen - v.length;
       b.length += dl;
       shiftTw(b, 'length', dl);
-      dist = wantLen + 10;
+      dist = v.anchored ? 0 : wantLen + 10;
       /* 原点：按显示位置的差值平移（无缓动时直接落在 b.x/b.y；有缓动时连曲线一起平移） */
       const wantX = drag.ox + ux * dist / 2;
       const wantY = drag.oy + uy * dist / 2;
@@ -2668,37 +2918,39 @@ import { desktop, notify } from './desktop.js';
       return;
     }
 
-    if (drag.mode.indexOf('arena-') === 0) {
+    if (drag.mode.indexOf('board-') === 0) {
       if (!drag.pushed) { pushUndo(); drag.pushed = true; }
-      const o = drag.arena;
+      const o = drag.board;
       const dx = p.x - drag.sx, dy = p.y - drag.sy;
-      if (drag.mode === 'arena-move') {
+      if (drag.mode === 'board-move') {
         const nx = snapAbs(o.x + dx), ny = snapAbs(o.y + dy);
         const mx = nx - o.x, my = ny - o.y;
-        state.arena.x = nx;
-        state.arena.y = ny;
-        (state.arena.tws || []).forEach(function (t) {
+        state.board.x = nx;
+        state.board.y = ny;
+        (state.board.tws || []).forEach(function (t) {
           if (!t) return;
           if (t.prop === 'x') t.to += mx;
           if (t.prop === 'y') t.to += my;
         });
-      } else if (drag.mode === 'arena-rotate') {
+      } else if (drag.mode === 'board-rotate') {
         const a = drag.view;
         const start = pointDir(a.x, a.y, drag.sx, drag.sy);
         const current = pointDir(a.x, a.y, p.x, p.y);
         const wanted = a.angle - angleDelta(start, current);
         const angle = settings.angleSnap ? snapAngle(wanted) : Math.round(wanted);
-        const change = angleDelta(arenaView().angle, angle);
-        state.arena.angle += change;
-        shiftTw(state.arena, 'angle', change);
+        const change = angleDelta(boardView().angle, angle);
+        state.board.angle += change;
+        shiftTw(state.board, 'angle', change);
       } else {
         const local = rotatePoint(dx, dy, -drag.view.angle);
         const side = drag.mode.slice(6);
         const changes = { up: -local.y, down: local.y, left: -local.x, right: local.x };
         const viewSize = Math.max(10, snapAbs(drag.view[side] + changes[side]));
-        const change = viewSize - arenaView()[side];
-        state.arena[side] += change;
-        shiftTw(state.arena, side, change);
+        const change = viewSize - boardView()[side];
+        for (const key of shapeSideKeys(drag.view.shape, side)) {
+          state.board[key] = Math.max(10, state.board[key] + change);
+          shiftTw(state.board, key, change);
+        }
       }
       renderAll();
     }
@@ -2792,7 +3044,7 @@ import { desktop, notify } from './desktop.js';
   const pairGeometry = { pairH: ['x', 'left', 'right', 0, 180], pairV: ['y', 'up', 'down', 270, 90] };
   const BONE_MODES = Object.fromEntries(Object.entries(boneDefinitions).map(function ([id, definition]) {
     const parameters = Object.entries(definition.parameters);
-    const edge = Object.entries(definition.placement).find(([, value]) => value?.source === 'arenaEdge');
+    const edge = Object.entries(definition.placement).find(([, value]) => value?.source === 'boardEdge');
     const pair = pairGeometry[id];
     return [id, {
       definition,
@@ -2973,6 +3225,11 @@ import { desktop, notify } from './desktop.js';
     if (mode.edge || mode.pair) bone.emissionAngle = angle + (source.emissionAngle ?? 0);
     else if (bone.kind === 'solid') bone.angleZ -= angle;
     else bone.angle += angle;
+    if (source.follow && !source.follow_board && !source.follow_target) {
+      const center = rotatePoint(source.follow_x ?? 0, source.follow_y ?? 0, angle);
+      bone.follow_x = origin.x + center.x;
+      bone.follow_y = origin.y + center.y;
+    }
     if (source.kind === 'blaster') {
       const target = rotatePoint(twBase(source, 'targetX'), twBase(source, 'targetY'), angle);
       bone.targetX = target.x;
@@ -3020,13 +3277,13 @@ import { desktop, notify } from './desktop.js';
 
   function loopPatternData(pattern) {
     const mode = pattern?.mode ?? 'formula';
-    if (!Object.hasOwn(LOOP_PATTERN_FIELDS, mode)) throw new Error('未知的循环排列。');
+    if (!Object.hasOwn(LOOP_PATTERN_FIELDS, mode)) throw new Error(msg('未知的循环排列。'));
     const result = { mode };
     for (const [key, label, fallback] of LOOP_PATTERN_FIELDS[mode]) {
       const value = pattern?.[key] ?? fallback;
       const valid = typeof fallback === 'boolean' ? typeof value === 'boolean' : Number.isFinite(value);
       if (!valid || (key === 'columns' && (!Number.isInteger(value) || value < 1 || value > EMISSION_LIMIT)) ||
-          (key === 'radius' && value < 0)) throw new Error(label + '无效。');
+          (key === 'radius' && value < 0)) throw new Error(label + msg('无效。'));
       result[key] = value;
     }
     return result;
@@ -3063,12 +3320,12 @@ import { desktop, notify } from './desktop.js';
       const field = fields[key];
       const values = { i, n, pi: Math.PI, e: Math.E, base: Number(source[key] ?? field.default ?? 0) };
       let value = evalFormulaAst(ast, { var: name => values[name], random: loopFormulaRandom(id, i, key) });
-      if (!Number.isFinite(value)) throw new Error('第 ' + (i + 1) + ' 份的 ' + field.label + ' 结果无效。');
+      if (!Number.isFinite(value)) throw new Error(msg('第 ') + (i + 1) + msg(' 份的 ') + field.label + msg(' 结果无效。'));
       if (field.type === 'boolean') value = value !== 0;
       else {
         if (field.type === 'integer' || field.options) value = Math.round(value);
         value = clamp(value, field.minimum ?? -Infinity, field.maximum ?? Infinity);
-        if (field.options && !Object.hasOwn(field.options, value)) throw new Error(field.label + '的公式结果超出可选值。');
+        if (field.options && !Object.hasOwn(field.options, value)) throw new Error(field.label + msg('的公式结果超出可选值。'));
       }
       if (result === source) result = { ...source };
       result[key] = value;
@@ -3091,9 +3348,9 @@ import { desktop, notify } from './desktop.js';
     if (!host) return {};
     const fields = isEmitter(host) ? Object.fromEntries(emitterOverrideKeys.map(key => [key,
       boneDefinitions.normal.parameters[key] || integerField({
-        emitCount: '发射次数', emitInterval: '发射间隔', emitOffset: '发射偏移', emitPhase: '发射余数'
+        emitCount: msg('发射次数'), emitInterval: msg('发射间隔'), emitOffset: msg('发射偏移'), emitPhase: msg('发射余数')
       }[key] || key, 0, ['emitCount', 'emitInterval'].includes(key) ? 1 : 0)])) : boneMode(host).definition.parameters;
-    return { ...fields, time: integerField('相对生成帧', 0), ...Object.fromEntries(
+    return { ...fields, time: integerField(msg('相对生成帧'), 0), ...Object.fromEntries(
       ['x', 'y', 'angle'].map(key => [key, numberField(fields[key]?.label || key, 0)])) };
   }
 
@@ -3105,19 +3362,19 @@ import { desktop, notify } from './desktop.js';
 
   function validateLoop(loop) {
     if (!Number.isSafeInteger(loop.loopCount) || loop.loopCount < 1 || loop.loopCount > EMISSION_LIMIT) {
-      throw new Error('循环次数必须在 1 到 ' + EMISSION_LIMIT + ' 之间。');
+      throw new Error(msg('循环次数必须在 1 到 ') + EMISSION_LIMIT + msg(' 之间。'));
     }
-    if (!canBindObject(loop.loopTemplate)) throw new Error('请选择有效的模板对象。');
+    if (!canBindObject(loop.loopTemplate)) throw new Error(msg('请选择有效的模板对象。'));
     if (loopPatternData(loop.loopPattern).mode !== 'formula') return null;
     const check = node => {
-      if (node.t === 'var' && !['i', 'n', 'pi', 'e', 'base'].includes(node.name)) throw new Error('未知循环变量 ' + node.name);
+      if (node.t === 'var' && !['i', 'n', 'pi', 'e', 'base'].includes(node.name)) throw new Error(msg('未知循环变量 ') + node.name);
       node.args?.forEach(check);
       if (node.a) check(node.a);
       if (node.b) check(node.b);
     };
     const fields = loopFormulaParameters(loop.loopTemplate);
     return Object.fromEntries(Object.entries(readLoopExpressions(loop.loopExpr)).map(([key, source]) => {
-      if (!Object.hasOwn(fields, key) || fields[key].editable === false) throw new Error('此对象不支持参数 ' + key);
+      if (!Object.hasOwn(fields, key) || fields[key].editable === false) throw new Error(msg('此对象不支持参数 ') + key);
       const ast = parseFormulaSrc(source);
       validateFormulaAst(ast, ['i', 'n', 'base']);
       check(ast);
@@ -3163,16 +3420,16 @@ import { desktop, notify } from './desktop.js';
           for (let i = 0; i < loop.loopCount; i++) {
             if (++steps > EMISSION_LIMIT) {
               overflow = true;
-              throw new Error('循环和发射事件合计超过 ' + EMISSION_LIMIT + ' 个。');
+              throw new Error(msg('循环和发射事件合计超过 ') + EMISSION_LIMIT + msg(' 个。'));
             }
             const placement = loopPlacement(pattern, formulas, i, loop.loopCount, loop.id);
             if (![placement.x, placement.y, placement.angle].every(Number.isFinite)) {
-              throw new Error('第 ' + (i + 1) + ' 份的排列结果无效。');
+              throw new Error(msg('第 ') + (i + 1) + msg(' 份的排列结果无效。'));
             }
             const local = rotatePoint(placement.x, placement.y, loop.angle);
             const source = loopFormulaSource(loop.loopTemplate, formulas, fields, i, loop.loopCount, loop.id);
             const time = Math.max(0, loop.time + (formulas?.time ? source.time : 0));
-            if (!Number.isSafeInteger(time)) throw new Error('公式生成帧超出整数范围。');
+            if (!Number.isSafeInteger(time)) throw new Error(msg('公式生成帧超出整数范围。'));
             const child = instantiatePresetBone(source, { x: loop.x + local.x, y: loop.y + local.y },
               (loop.effectHost ? 0 : loop.angle) + placement.angle, time, 'lp_' + loop.id + '_' + i, reuseLoopInstance());
             Object.assign(child, { track: loop.track, loopRoot });
@@ -3204,7 +3461,7 @@ import { desktop, notify } from './desktop.js';
       const presetRoot = root.kind === 'presetInstance';
       const target = presetRoot ? 'preset:' + root.presetId : root.emitTarget;
       if (wouldCycle(root, target, emitters)) {
-        errors.set(root.id, '发射器存在循环引用。');
+        errors.set(root.id, msg('发射器存在循环引用。'));
         continue;
       }
       const seed = { emitter: root, time: root.time, x: root.x, y: root.y, angle: 0, path: '', index: 0,
@@ -3257,19 +3514,19 @@ import { desktop, notify } from './desktop.js';
         if (index >= count) continue;
         if (++steps > EMISSION_LIMIT) {
           overflow = true;
-          errors.set(root.id, '发射事件超过 ' + EMISSION_LIMIT + ' 个，请减少次数或嵌套。');
+          errors.set(root.id, msg('发射事件超过 ') + EMISSION_LIMIT + msg(' 个，请减少次数或嵌套。'));
           break;
         }
         const targetId = emitterTargetId(emitter.emitTarget);
         const child = targetId === null ? null : emitters.get(targetId);
         if (targetId !== null && !child) {
-          errors.set(root.id, '目标发射器已删除。');
+          errors.set(root.id, msg('目标发射器已删除。'));
           break;
         }
         const dt = first + index * emitter.emitInterval;
         const time = job.time + dt;
         if (!Number.isSafeInteger(time)) {
-          errors.set(root.id, '生成帧超出整数范围。');
+          errors.set(root.id, msg('生成帧超出整数范围。'));
           break;
         }
         const host = emitter.time === job.time ? emitter : { ...emitter, time: job.time };
@@ -3284,7 +3541,7 @@ import { desktop, notify } from './desktop.js';
         const preset = presetById(presetTargetId(emitter.emitTarget));
         if (emitter.emitTarget?.startsWith('preset:')) {
           if (!preset) {
-            errors.set(root.id, '发射预设已删除。');
+            errors.set(root.id, msg('发射预设已删除。'));
             break;
           }
           // 先建立整份预设的实例映射，再解析预设内部的父子关系。
@@ -3294,7 +3551,7 @@ import { desktop, notify } from './desktop.js';
             if (isEmitter(source) && source.emitTemplate) continue;
             if (++steps > EMISSION_LIMIT || !Number.isSafeInteger(time + source.time)) {
               overflow = true;
-              errors.set(root.id, '预设发射事件过多或生成帧超出范围。');
+              errors.set(root.id, msg('预设发射事件过多或生成帧超出范围。'));
               break;
             }
             const childPath = path + '.' + i;
@@ -3307,6 +3564,9 @@ import { desktop, notify } from './desktop.js';
             }
           }
           for (const instance of instances.values()) {
+            if (instance.follow_target > 0 && instances.has(instance.follow_target)) {
+              instance.followInstance = instances.get(instance.follow_target);
+            }
             const relation = instance.parentBinding;
             if (!relation) continue;
             if (isSceneParent(relation.id)) {
@@ -3494,7 +3754,7 @@ import { desktop, notify } from './desktop.js';
     if (typeof time === 'number') b.time = clamp(Math.round(time), 0, timelineTotal());
     state.bones.push(b);
     selected = new Set([b.id]);
-    arenaSelected = false;
+    boardSelected = false;
     twSel = null;
     openInspector('properties');
     renderAll();
@@ -3505,7 +3765,7 @@ import { desktop, notify } from './desktop.js';
     if (playing) setPlaying(false);
     placement = { mode, kind: resourceKind };
     cv.classList.add('placing');
-    $('resource-message').textContent = mode === 'alt' ? '松开左 Alt 放置，Esc 取消。' : '在画布点击放置，Esc 取消。';
+    $('resource-message').textContent = mode === 'alt' ? msg('松开左 Alt 放置，Esc 取消。') : msg('在画布点击放置，Esc 取消。');
     draw();
   }
 
@@ -3545,13 +3805,13 @@ import { desktop, notify } from './desktop.js';
     { path: 'imports', name: '外部资源' }
   ];
   const RESOURCE_TYPES = [
-    ['objects/bones/basic', ['normal']],
+    ['objects/bones/basic', ['normal', 'bullet']],
     ['objects/bones/edges', ['top', 'bottom', 'left', 'right']],
     ['objects/bones/groups', ['pairH', 'pairV']],
     ['objects/bones/special', ['circle', 'solid', 'arrow']],
     ['objects/emitter', ['emitter']],
-    ['objects/souls', ['soulRed', 'soulBlue', 'soulGravity']],
-    ['objects/patterns', ['boneWall', 'blaster', 'platform']],
+    ['objects/souls', [...soulKinds, 'soulGravity']],
+    ['objects/patterns', ['boneWall', 'roundWall', 'guardArrow', 'blaster', 'platform']],
     ['objects/groups', ['parent']]
   ];
   const openResourceFolders = new Set(['objects', 'objects/bones', 'objects/bones/basic', 'objects/emitter', 'objects/groups']);
@@ -3588,7 +3848,7 @@ import { desktop, notify } from './desktop.js';
       renderResources();
       if (state.bones.some(isMediaObject)) draw();
     } catch {
-      $('resource-message').textContent = '无法访问本地资源库。';
+      $('resource-message').textContent = msg('无法访问本地资源库。');
     }
   }
 
@@ -3724,7 +3984,7 @@ import { desktop, notify } from './desktop.js';
     const message = $('resource-preview-message');
     message.hidden = true;
     media.addEventListener('error', () => {
-      message.textContent = '无法预览此文件，可以下载原文件。';
+      message.textContent = msg('无法预览此文件，可以下载原文件。');
       message.hidden = false;
     });
     $('resource-preview-title').textContent = asset.name;
@@ -3787,7 +4047,7 @@ import { desktop, notify } from './desktop.js';
       entry.textContent = asset.name;
       const type = resourcePreviewMime(asset.name, asset.blob.type);
       entry.draggable = !!type;
-      entry.title = type ? '点击预览，拖到画布或时间轴创建对象' : '下载已导入的资源';
+      entry.title = type ? msg('点击预览，拖到画布或时间轴创建对象') : msg('下载已导入的资源');
       (elements.get(asset.folder) || elements.get('imports')).append(entry);
     }
   }
@@ -3811,7 +4071,7 @@ import { desktop, notify } from './desktop.js';
       for (const summary of this.querySelectorAll('[data-folder]')) {
         summary.classList.toggle('is-current', summary.dataset.folder === activeResourceFolder);
       }
-      $('resource-message').textContent = '待放置：' + OBJECT_LABELS[resourceKind];
+      $('resource-message').textContent = msg('待放置：') + OBJECT_LABELS[resourceKind];
       return;
     }
     const asset = resourceEntries.find((entry) => entry.id === item.dataset.asset);
@@ -3877,7 +4137,7 @@ import { desktop, notify } from './desktop.js';
     if (playing) setPlaying(false);
     const rect = $('tl-cv').getBoundingClientRect();
     const time = tlTimeAt(e.clientX - rect.left, tlMetrics());
-    placeObject({ x: state.arena.x, y: state.arena.y }, kind, time, asset);
+    placeObject({ x: state.board.x, y: state.board.y }, kind, time, asset);
   }, true);
   $('resource-folder').addEventListener('click', function () {
     $('folder-parent').textContent = activeResourceFolder;
@@ -3891,13 +4151,13 @@ import { desktop, notify } from './desktop.js';
     const name = $('folder-name').value.trim();
     if (!name) return;
     if (/[\\/]/.test(name) || name === '.' || name === '..') {
-      $('folder-error').textContent = '请输入有效的文件夹名称。';
+      $('folder-error').textContent = msg('请输入有效的文件夹名称。');
       return;
     }
     const parent = activeResourceFolder;
     const path = parent + '/' + name;
     if (RESOURCE_FOLDERS.concat(resourceEntries).some((entry) => entry.path === path)) {
-      $('folder-error').textContent = '该文件夹已存在。';
+      $('folder-error').textContent = msg('该文件夹已存在。');
       return;
     }
     try {
@@ -3908,7 +4168,7 @@ import { desktop, notify } from './desktop.js';
       await reloadLibrary();
       $('resource-folder-dialog').close();
     } catch {
-      $('folder-error').textContent = '无法保存文件夹。';
+      $('folder-error').textContent = msg('无法保存文件夹。');
     }
   });
   $('resource-import').addEventListener('click', function () { $('resource-files').click(); });
@@ -3949,12 +4209,12 @@ import { desktop, notify } from './desktop.js';
         openResourceFolders.add(folder);
         await reloadLibrary();
       }
-      const location = useDisk ? 'asset/' + project + '/' : '浏览器资源库';
+      const location = useDisk ? 'asset/' + project + '/' : msg('浏览器资源库');
 
-      $('resource-message').textContent = '已导入 ' + entries.length + ' 个文件到 ' + location +
-        (failures ? '，' + failures + ' 个文件写入失败。' : '。');
+      $('resource-message').textContent = msg('已导入 ') + entries.length + msg(' 个文件到 ') + location +
+        (failures ? '，' + failures + msg(' 个文件写入失败。') : '。');
     } catch {
-      $('resource-message').textContent = '无法更新本地资源列表。';
+      $('resource-message').textContent = msg('无法更新本地资源列表。');
     }
   }
 
@@ -4063,6 +4323,7 @@ import { desktop, notify } from './desktop.js';
       translateWorkspaceBone(b, snapV(c.x + GRID, 'x') - c.x, snapV(c.y + GRID, 'y') - c.y);
       const child = copiedIds.get(emitterTargetId(c.emitTarget));
       if (child !== undefined) b.emitTarget = 'emitter:' + child;
+      if (copiedIds.has(b.follow_target)) b.follow_target = copiedIds.get(b.follow_target);
       if (b.parentBinding) {
         const parent = copiedIds.get(b.parentBinding.id);
         if (parent !== undefined) {
@@ -4117,20 +4378,20 @@ import { desktop, notify } from './desktop.js';
 
   function openInspector(view) {
     if (view !== 'mods' && inspectorView === 'mods') closeFormulaInspector();
-    if (view === 'loop' && !selectedLoopHost()) view = arenaSelected ? 'arena' : 'properties';
+    if (view === 'loop' && !selectedLoopHost()) view = boardSelected ? 'board' : 'properties';
     if (inspectorView !== view) document.querySelector('.inspector-body').scrollTop = 0;
     if (view === 'loop' && selectedLoopHost() !== editedLoop) loadLoopInspector();
     inspectorView = view;
     for (const tab of inspectorTabs) {
       const active = tab.dataset.inspector === view;
-      tab.setAttribute('aria-pressed', String(active || (view === 'arena' && tab.dataset.inspector === 'properties')));
+      tab.setAttribute('aria-pressed', String(active || (view === 'board' && tab.dataset.inspector === 'properties')));
       $(tab.getAttribute('aria-controls')).hidden = !active;
     }
-    $('inspect-arena').hidden = view !== 'arena';
+    $('inspect-board').hidden = view !== 'board';
 
   }
-  function selectArenaInspector(view) {
-    arenaSelected = true;
+  function selectBoardInspector(view) {
+    boardSelected = true;
     selected.clear();
     twSel = null;
     resetTweenSubtracksOnSelection();
@@ -4139,51 +4400,62 @@ import { desktop, notify } from './desktop.js';
   }
   for (const tab of inspectorTabs) {
     tab.addEventListener('click', function () {
-      openInspector(arenaSelected && tab.dataset.inspector === 'properties' ? 'arena' : tab.dataset.inspector);
+      openInspector(boardSelected && tab.dataset.inspector === 'properties' ? 'board' : tab.dataset.inspector);
     });
   }
-  $('scene-arena').addEventListener('click', function () { selectArenaInspector('arena'); });
+  $('scene-board').addEventListener('click', function () { selectBoardInspector('board'); });
   /* 灵魂按钮：选中当前灵魂（位置缓动在灵魂轨下方的缓动子轨里编辑），没有灵魂时用默认红色灵魂 */
   $('scene-soul').addEventListener('click', function () {
-    const seeded = ensureDefaultSoul();
+    const seeded = soulAtTime(curTime) === fallbackSoul && ensureDefaultSoul();
     let b = soulAtTime(curTime);
-    if (b === fallbackSoul || b.kind === 'soulGravity') {
-      const souls = state.bones.filter(function (x) { return x.kind === 'soulRed' || x.kind === 'soulBlue'; })
+    if (b === fallbackSoul) {
+      const souls = state.bones.filter(function (x) { return soulKinds.includes(x.kind); })
         .sort(function (x, z) { return x.time - z.time; });
       b = souls.find(function (x) { return x.time >= curTime; }) || souls[souls.length - 1];
       if (!b) return;
       if (curTime < b.time || soulAtTime(curTime) !== b) seek(b.time);
     }
     selected = new Set(b === fallbackSoul ? [] : [b.emissionRoot ?? b.id]);
-    arenaSelected = false;
+    boardSelected = false;
     twSel = null;
     openInspector('properties');
     renderAll();
     if (seeded) save();
   });
+  $('soul-color').onchange = event => {
+    const b = primaryBone(), kind = event.target.value;
+    if (!b || !soulKinds.includes(b.kind) || !soulKinds.includes(kind) || b.kind === kind) return;
+    pushUndo();
+    if (playing) setPlaying(false);
+    b.kind = kind;
+    for (const [key, field] of Object.entries(boneMode(b).definition.parameters)) {
+      if (field.default !== undefined) b[key] ??= field.default;
+    }
+    renderAll(); save();
+  };
   $('scene-soul-vis').addEventListener('click', function () {
     pushUndo();
     state.soulHidden = !state.soulHidden;
-    if (state.soulHidden) stopGameEffect('snd_dong');
+    if (state.soulHidden) for (const name of ['snd_dong', 'snd_shoot', 'snd_ding']) stopGameEffect(name);
     renderAll();
     save();
   });
 
   function emitterLabel(emitter) {
-    const fallback = (emitter.emitTemplate ? '模板 #' : '发射器 #') + emitter.id;
+    const fallback = (emitter.emitTemplate ? msg('模板 #') : msg('发射器 #')) + emitter.id;
     const name = emitter.name?.trim() || emitter.emitName?.trim();
     return name ? name + '（#' + emitter.id + '）' : fallback;
   }
 
-  function defaultWorkspaceArena(forPreset) {
-    const arena = structuredClone(DEFAULT_ARENA);
-    if (forPreset) arena.x = arena.y = 0;
-    return arena;
+  function defaultWorkspaceBoard(forPreset) {
+    const board = structuredClone(DEFAULT_BOARD);
+    if (forPreset) board.x = board.y = 0;
+    return board;
   }
 
-  function newPresetData(name = '预设 ' + (presetLibrary.length + 1)) {
-    const arena = defaultWorkspaceArena(true);
-    const preset = { id: nextId++, name, arena, camera: defaultCamera(), bones: [], total: DEFAULT_TIMELINE_TOTAL };
+  function newPresetData(name = msg('预设 ') + (presetLibrary.length + 1)) {
+    const board = defaultWorkspaceBoard(true);
+    const preset = { id: nextId++, name, board, camera: defaultCamera(), bones: [], total: DEFAULT_TIMELINE_TOTAL };
     presetLibrary.push(preset);
     return preset;
   }
@@ -4193,7 +4465,7 @@ import { desktop, notify } from './desktop.js';
     presetId = state.id;
     if (!state.camera) initializeCamera(state);
     selected = new Set();
-    arenaSelected = false;
+    boardSelected = false;
     twSel = null;
     openInspector('properties');
   }
@@ -4223,7 +4495,7 @@ import { desktop, notify } from './desktop.js';
     $('tab-presets').setAttribute('aria-pressed', String(showPresets));
     closePresetContextMenu();
     if (showPresets) {
-      sceneSelection = { ids: [...selected], arena: arenaSelected, view: inspectorView, time: curTime,
+      sceneSelection = { ids: [...selected], board: boardSelected, view: inspectorView, time: curTime,
         offset: tlOffset, a: abA, b: abB };
       selectPreset(presetId);
       curTime = 0;
@@ -4232,7 +4504,7 @@ import { desktop, notify } from './desktop.js';
     } else {
       state = sceneState;
       selected = new Set(sceneSelection.ids.filter((id) => boneById(id)));
-      arenaSelected = sceneSelection.arena;
+      boardSelected = sceneSelection.board;
       curTime = sceneSelection.time;
       tlOffset = sceneSelection.offset;
       abA = sceneSelection.a;
@@ -4257,14 +4529,14 @@ import { desktop, notify } from './desktop.js';
         button.type = 'button';
         button.dataset.presetId = preset.id;
         button.draggable = true;
-        button.textContent = preset.name.trim() || '预设 #' + preset.id;
-        button.title = '双击编辑预设';
+        button.textContent = preset.name.trim() || msg('预设 #') + preset.id;
+        button.title = msg('双击编辑预设');
         return button;
       });
       if (!buttons.length) {
         const empty = document.createElement('p');
         empty.className = 'hint';
-        empty.textContent = '尚无预设。';
+        empty.textContent = msg('尚无预设。');
         buttons.push(empty);
       }
       list.replaceChildren(...buttons);
@@ -4289,21 +4561,21 @@ import { desktop, notify } from './desktop.js';
   function deletePreset(id) {
     const preset = presetLibrary.find((item) => item.id === id);
     if (!preset) return;
-    const label = preset.name.trim() || '预设 #' + preset.id;
+    const label = preset.name.trim() || msg('预设 #') + preset.id;
     const localIds = new Set(preset.bones.map((bone) => bone.id));
     const instances = [...objectTemplates(sceneState.bones)].filter(bone => bone.kind === 'presetInstance' && bone.presetId === id);
     if (instances.length) {
-      alert('此预设仍被场景中的预设对象引用。请先删除这些实例。');
+      alert(msg('此预设仍被场景中的预设对象引用。请先删除这些实例。'));
       return;
     }
     const outside = [sceneState, ...presetLibrary].filter(workspace => workspace !== preset).flatMap(workspace => workspace.bones);
     const refs = [...objectTemplates(outside)].filter(emitter => isEmitter(emitter) &&
       (presetTargetId(emitter.emitTarget) === id || localIds.has(emitterTargetId(emitter.emitTarget))));
     if (refs.length) {
-      alert('此预设仍被 ' + refs.map(emitterLabel).join('、') + ' 引用。请先更改它们的发射对象。');
+      alert(msg('此预设仍被 ') + refs.map(emitterLabel).join('、') + msg(' 引用。请先更改它们的发射对象。'));
       return;
     }
-    if (!confirm('删除预设「' + label + '」？')) return;
+    if (!confirm(msg('删除预设「') + label + '」？')) return;
     if (playing) setPlaying(false);
     pushUndo();
     presetLibrary = presetLibrary.filter((item) => item.id !== id);
@@ -4319,7 +4591,7 @@ import { desktop, notify } from './desktop.js';
   function renamePreset(id) {
     const preset = presetLibrary.find((item) => item.id === id);
     if (!preset) return;
-    const name = prompt('重命名预设', preset.name);
+    const name = prompt(msg('重命名预设'), preset.name);
     if (name == null) return;
     pushUndo();
     preset.name = name.trim();
@@ -4329,7 +4601,7 @@ import { desktop, notify } from './desktop.js';
 
   /* 重命名分组：把该分组下所有预设的 group 改成新名字（改成已有分组名即为合并） */
   function renamePresetGroup(group) {
-    const name = prompt('重命名分组「' + group + '」', group);
+    const name = prompt(msg('重命名分组「') + group + '」', group);
     if (name == null) return;
     const next = name.trim();
     pushUndo();
@@ -4347,7 +4619,7 @@ import { desktop, notify } from './desktop.js';
     if (!presetLibrary.length) {
       const empty = document.createElement('p');
       empty.className = 'hint';
-      empty.textContent = '尚无预设。';
+      empty.textContent = msg('尚无预设。');
       list.appendChild(empty);
       return;
     }
@@ -4363,13 +4635,13 @@ import { desktop, notify } from './desktop.js';
       const head = document.createElement('div');
       head.className = 'preset-group-head';
       const title = document.createElement('span');
-      title.textContent = group || '未分组';
+      title.textContent = group || msg('未分组');
       head.appendChild(title);
       if (group) {
         const rename = document.createElement('button');
         rename.type = 'button';
         rename.dataset.group = group;
-        rename.textContent = '重命名分组';
+        rename.textContent = msg('重命名分组');
         head.appendChild(rename);
       }
       list.appendChild(head);
@@ -4379,16 +4651,16 @@ import { desktop, notify } from './desktop.js';
         const pick = document.createElement('button');
         pick.type = 'button';
         pick.dataset.pickPreset = preset.id;
-        pick.textContent = preset.name.trim() || '预设 #' + preset.id;
+        pick.textContent = preset.name.trim() || msg('预设 #') + preset.id;
         const rename = document.createElement('button');
         rename.type = 'button';
         rename.dataset.renamePreset = preset.id;
-        rename.title = '重命名预设';
+        rename.title = msg('重命名预设');
         rename.textContent = '✎';
         const del = document.createElement('button');
         del.type = 'button';
         del.dataset.delPreset = preset.id;
-        del.title = '删除预设';
+        del.title = msg('删除预设');
         del.textContent = '×';
         row.append(pick, rename, del);
         list.appendChild(row);
@@ -4514,6 +4786,10 @@ import { desktop, notify } from './desktop.js';
   function translateWorkspaceBone(bone, x, y) {
     bone.x += x;
     bone.y += y;
+    if (bone.follow && !bone.follow_board && !bone.follow_target) {
+      bone.follow_x = (bone.follow_x || 0) + x;
+      bone.follow_y = (bone.follow_y || 0) + y;
+    }
     shiftTw(bone, 'x', x);
     shiftTw(bone, 'y', y);
     if (bone.emitAnchor) {
@@ -4537,7 +4813,7 @@ import { desktop, notify } from './desktop.js';
     instance.time = clamp(time, 0, timelineTotal());
     state.bones.push(instance);
     selected = new Set([instance.id]);
-    arenaSelected = false;
+    boardSelected = false;
     curTime = instance.time;
     openInspector('properties');
     renderAll();
@@ -4547,7 +4823,7 @@ import { desktop, notify } from './desktop.js';
   $('preset-place').addEventListener('click', function () {
     const preset = presetById(presetId) || presetLibrary[0];
     if (presetsView) switchWorkspace(false);
-    placePresetInstance(preset, state.arena);
+    placePresetInstance(preset, state.board);
   });
 
   function registerPresetInstanceDrop(zone, placement) {
@@ -4568,7 +4844,7 @@ import { desktop, notify } from './desktop.js';
     });
   }
   registerPresetInstanceDrop(cv, (e) => ({ position: toGame(e) }));
-  registerPresetInstanceDrop($('tl-scroll'), (e) => ({ position: state.arena, time: tlTimeAt(tlPoint(e).x, tlMetrics()) }));
+  registerPresetInstanceDrop($('tl-scroll'), (e) => ({ position: state.board, time: tlTimeAt(tlPoint(e).x, tlMetrics()) }));
   $('preset-name').addEventListener('focus', pushUndo);
   $('preset-name').addEventListener('input', function () {
     const preset = presetById(presetId) || presetLibrary[0];
@@ -4608,14 +4884,15 @@ import { desktop, notify } from './desktop.js';
       if (targetId === null && Object.hasOwn(BONE_MODES, emitter.emitTarget)) return chain;
       emitter = findEmitter(targetId);
     }
-    throw new Error('发射对象有缺失或循环引用。');
+    throw new Error(msg('发射对象有缺失或循环引用。'));
   }
 
   function parsePresetFile(data, project = false) {
+    readBoardSchema(data);
     const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
     const isIntegerIn = (value, min, max = Number.MAX_SAFE_INTEGER) =>
       Number.isSafeInteger(value) && value >= min && value <= max;
-    const invalid = () => { throw new Error(project ? '项目包含无效的战斗框、对象、缓动或引用。' : '预设文件格式无效。'); };
+    const invalid = () => { throw new Error(project ? msg('项目包含无效的战斗框、对象、缓动或引用。') : msg('预设文件格式无效。')); };
     function readObjectMetadata(bone, entry) {
       if (typeof entry.name === 'string') bone.name = entry.name;
       if (entry.parentBinding !== undefined) {
@@ -4667,11 +4944,13 @@ import { desktop, notify } from './desktop.js';
         if (!isIntegerIn(entry.audioIn, 0)) invalid();
         bone.audioIn = entry.audioIn;
       }
-      if (isMediaObject(bone)) {
+      if (bone.kind === 'bullet' || isMediaObject(bone)) {
         for (const key of ['assetId', 'assetName', 'gmlAsset']) {
           if (typeof entry[key] === 'string') bone[key] = entry[key];
         }
       }
+      if (Number.isFinite(entry.direction)) bone.direction = normAngle(entry.direction);
+      if (typeof entry.path_function === 'string' && supportsPath(bone)) bone.path_function = entry.path_function;
       if (isIntegerIn(entry.track, 0)) bone.track = entry.track;
       return bone;
     }
@@ -4753,7 +5032,7 @@ import { desktop, notify } from './desktop.js';
       return readObjectMetadata(emitter, entry);
     }
 
-    const arenaDefault = defaultWorkspaceArena(true);
+    const boardDefault = defaultWorkspaceBoard(true);
     if (data.version === 1) {
       if (!Array.isArray(data.emitters) || !data.emitters.length) invalid();
       const emitters = data.emitters.map(readBone);
@@ -4763,9 +5042,9 @@ import { desktop, notify } from './desktop.js';
       if (chain.length !== emitters.length) invalid();
       chain.forEach((emitter, index) => {
         emitter.emitTemplate = index !== 0;
-        translateWorkspaceBone(emitter, -DEFAULT_ARENA.x, -DEFAULT_ARENA.y);
+        translateWorkspaceBone(emitter, -DEFAULT_BOARD.x, -DEFAULT_BOARD.y);
       });
-      return [{ id: 0, name: chain[0].emitName || '发射器预设', arena: arenaDefault,
+      return [{ id: 0, name: chain[0].emitName || msg('发射器预设'), board: boardDefault,
         camera: defaultCamera(), bones: chain }];
     }
 
@@ -4773,17 +5052,18 @@ import { desktop, notify } from './desktop.js';
       !Array.isArray(data.dependencies)) invalid();
     const workspaces = data.workspaces.map((entry) => {
       if (!isObject(entry) || !isIntegerIn(entry.id, project ? 0 : 1) || typeof entry.name !== 'string' ||
-        !Array.isArray(entry.bones) || !isObject(entry.arena)) invalid();
-      const arena = { ...arenaDefault };
-      for (const key of ARENA_PROPS) {
-        const value = key === 'angle' ? entry.arena.angle ?? 0 : entry.arena[key];
+        !Array.isArray(entry.bones) || !isObject(entry.board)) invalid();
+      const board = { ...boardDefault };
+      for (const key of BOARD_PROPS) {
+        const value = key === 'angle' ? entry.board.angle ?? 0 : entry.board[key];
         if (!Number.isFinite(value) || (!['x', 'y', 'angle'].includes(key) && value < 10)) invalid();
-        arena[key] = value;
+        board[key] = value;
       }
-      arena.tws = readTweens(entry.arena.tws, ARENA_PROPS).map(t => normalizeCustom(arena, t, true));
-      if (entry.arena.mods) arena.mods = normalizedMods(entry.arena, ARENA_PROPS);
+      Object.assign(board, readShapes(entry.board, invalid));
+      board.tws = readTweens(entry.board.tws, BOARD_PROPS).map(t => normalizeCustom(board, t, true));
+      if (entry.board.mods) board.mods = normalizedMods(entry.board, BOARD_PROPS);
       if (entry.total !== undefined && !isIntegerIn(entry.total, 10, 60000)) invalid();
-      const workspace = { id: entry.id, name: entry.name.slice(0, 60), arena,
+      const workspace = { id: entry.id, name: entry.name.slice(0, 60), board,
         bones: entry.bones.map(readBone), total: entry.total ?? DEFAULT_TIMELINE_TOTAL,
         soulHidden: entry.soulHidden === true, trackNames: readTrackNames(entry.trackNames), ...timelineAnnotations(entry) };
       let camera = null;
@@ -4865,7 +5145,7 @@ import { desktop, notify } from './desktop.js';
         if (checked.has(emitter)) continue;
         checked.add(emitter);
         const target = emitter.emitTarget;
-        if (wouldCycle(emitter, target, project)) throw new Error('发射对象存在循环引用。');
+        if (wouldCycle(emitter, target, project)) throw new Error(msg('发射对象存在循环引用。'));
         if (Object.hasOwn(BONE_MODES, target)) continue;
         const child = project.get(emitterTargetId(target));
         const preset = presetById(presetTargetId(target)) || owners.get(child?.id);
@@ -4877,11 +5157,11 @@ import { desktop, notify } from './desktop.js';
           dependencies.add(child);
           pending.push(child);
         } else {
-          throw new Error('发射对象已删除，无法打包预设。');
+          throw new Error(msg('发射对象已删除，无法打包预设。'));
         }
       }
       const data = { format: presetFileFormat, version: 2, workspaces: [...workspaces], dependencies: [...dependencies] };
-      const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || '预设';
+      const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || msg('预设');
       message.textContent = await saveLibraryFile('presets', name + '.json', data);
     } catch (error) {
       message.textContent = error.message;
@@ -4893,6 +5173,7 @@ import { desktop, notify } from './desktop.js';
     const newIds = new Map(bones.map((bone) => [bone.id, nextId++]));
     for (const bone of bones) {
       bone.id = newIds.get(bone.id);
+      if (bone.follow_target > 0) bone.follow_target = newIds.get(bone.follow_target) ?? 0;
       if (bone.parentBinding && !isSceneParent(bone.parentBinding.id)) {
         bone.parentBinding.id = newIds.get(bone.parentBinding.id);
       }
@@ -4907,10 +5188,10 @@ import { desktop, notify } from './desktop.js';
     }
     for (const workspace of workspaces) {
       workspace.id = workspaceIds.get(workspace.id);
-      for (const host of [workspace.arena, ...workspace.bones]) {
+      for (const host of [workspace.board, ...workspace.bones]) {
         for (const mod of host.mods || []) {
           if (mod.kind !== 'formula') continue;
-          mod.expr = mod.expr.replace(/b(\d+)\./g, (ref, id) =>
+          mod.expr = mod.expr.replace(/\bb(\d+)\./g, (ref, id) =>
             newIds.has(Number(id)) ? 'b' + newIds.get(Number(id)) + '.' : ref);
         }
       }
@@ -4932,9 +5213,9 @@ import { desktop, notify } from './desktop.js';
 
       renderAll();
       save();
-      message.textContent = '已载入预设。';
+      message.textContent = msg('已载入预设。');
     } catch (error) {
-      message.textContent = error instanceof SyntaxError ? '无法读取预设 JSON。' : error.message;
+      message.textContent = error instanceof SyntaxError ? msg('无法读取预设 JSON。') : error.message;
     }
   });
 
@@ -4955,8 +5236,8 @@ import { desktop, notify } from './desktop.js';
     const phase = $('emitter-phase');
     configureTimeInput(interval, b.emitInterval, b.time, 1);
     configureTimeInput(phase, emissionPhase(b), b.time, 0, b.emitInterval - 1);
-    interval.parentElement.firstChild.nodeValue = '周期 a（' + timeUnitLabel() + '）';
-    phase.parentElement.firstChild.nodeValue = '余数 b（' + timeUnitLabel() + '）';
+    interval.parentElement.firstChild.nodeValue = msg('周期 a（') + timeUnitLabel() + '）';
+    phase.parentElement.firstChild.nodeValue = msg('余数 b（') + timeUnitLabel() + '）';
     setVal('emitter-count', b.emitCount);
     const target = $('emitter-target');
     const items = Object.entries(OBJECT_LABELS).filter(([kind]) =>
@@ -4969,18 +5250,18 @@ import { desktop, notify } from './desktop.js';
     for (const preset of presetLibrary) {
       const value = 'preset:' + preset.id;
       if (!preset.bones.length || wouldCycle(b, value, project)) continue;
-      items.push([value, '预设 · ' + (preset.name || '#' + preset.id)]);
+      items.push([value, msg('预设 · ') + (preset.name || '#' + preset.id)]);
     }
     if (!items.some(([value]) => value === b.emitTarget)) {
       const child = project.get(emitterTargetId(b.emitTarget));
-      items.push([b.emitTarget, child && !wouldCycle(b, b.emitTarget, project) ? emitterLabel(child) : '目标不可用']);
+      items.push([b.emitTarget, child && !wouldCycle(b, b.emitTarget, project) ? emitterLabel(child) : msg('目标不可用')]);
     }
     const emitterTracks = new Map(objectTrackGroups(isEmitter).flatMap(([lane, bones]) =>
       bones.map(other => ['emitter:' + other.id, lane])));
     const signature = JSON.stringify([items, [...emitterTracks].map(([value, lane]) => [value, lane, trackLabel(lane)])]);
     if (target.dataset.options !== signature) {
       target.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
-      const folders = ['骨头', '发射器', '灵魂', '预设弹幕'].map(label => {
+      const folders = [msg('骨头'), msg('发射器'), msg('灵魂'), msg('预设弹幕')].map(label => {
         const folder = document.createElement('details');
         const title = document.createElement('summary');
         title.textContent = label;
@@ -5017,7 +5298,7 @@ import { desktop, notify } from './desktop.js';
         folder.open = Array.from(choices.querySelectorAll('[data-target]')).some(button => button.dataset.target === b.emitTarget);
         if (!choices.childElementCount) {
           const empty = document.createElement('span');
-          empty.textContent = '暂无可选对象';
+          empty.textContent = msg('暂无可选对象');
           choices.append(empty);
         }
       }
@@ -5025,7 +5306,7 @@ import { desktop, notify } from './desktop.js';
       target.dataset.options = signature;
     }
     target.value = b.emitTarget;
-    $('emitter-target-button').textContent = (target.selectedOptions[0]?.textContent ?? '选择发射对象') + ' ▾';
+    $('emitter-target-button').textContent = (target.selectedOptions[0]?.textContent ?? msg('选择发射对象')) + ' ▾';
     for (const button of $('emitter-target-grid').querySelectorAll('[data-target]')) {
       button.setAttribute('aria-pressed', String(button.dataset.target === b.emitTarget));
     }
@@ -5033,8 +5314,8 @@ import { desktop, notify } from './desktop.js';
     const count = scheduledEmissionCount(b, first);
     const last = first + (count - 1) * b.emitInterval;
     const shots = editableEmissionShots(b);
-    const timing = count === 0 ? '首发帧已达到持续时间，实际发射 0 次。' :
-      '首发 +' + timeText(first, b.time) + ' · 末次 +' + timeText(last, b.time) + ' · 实际发射 ' + count + ' 次';
+    const timing = count === 0 ? msg('首发帧已达到持续时间，实际发射 0 次。') :
+      msg('首发 +') + timeText(first, b.time) + msg(' · 末次 +') + timeText(last, b.time) + msg(' · 实际发射 ') + count + msg(' 次');
     $('emitter-status').textContent = emissionSchedule().errors.get(b.id) || timing;
     $('edit-emissions').disabled = !shots.length;
   }
@@ -5161,26 +5442,26 @@ import { desktop, notify } from './desktop.js';
     if (isEmitter(shot)) {
       const base = shot.emissionBase;
       return [
-        ['x', { label: 'X 偏移', type: 'number', default: 0 }],
-        ['y', { label: 'Y 偏移', type: 'number', default: 0 }],
-        ['angle', { label: '角度', type: 'number', default: base.angle }],
-        ['rotate', { label: '角速度（°/帧）', type: 'number', default: base.rotate }],
-        ['hspeed', { label: '水平速度', type: 'number', default: base.hspeed }],
-        ['vspeed', { label: '垂直速度', type: 'number', default: base.vspeed }],
-        ['duration', { label: '持续帧数（-1 为不限）', type: 'integer', default: base.duration, minimum: -1 }],
-        ['emitInterval', { label: '周期 a（帧）', type: 'integer', default: base.emitInterval, minimum: 1 }],
-        ['emitPhase', { label: '余数 b', type: 'integer', default: emissionPhase(base), minimum: 0 }],
-        ['emitCount', { label: '发射次数', type: 'integer', default: base.emitCount, minimum: 1, maximum: EMISSION_LIMIT }],
+        ['x', { label: msg('X 偏移'), type: 'number', default: 0 }],
+        ['y', { label: msg('Y 偏移'), type: 'number', default: 0 }],
+        ['angle', { label: msg('角度'), type: 'number', default: base.angle }],
+        ['rotate', { label: msg('角速度（°/帧）'), type: 'number', default: base.rotate }],
+        ['hspeed', { label: msg('水平速度'), type: 'number', default: base.hspeed }],
+        ['vspeed', { label: msg('垂直速度'), type: 'number', default: base.vspeed }],
+        ['duration', { label: msg('持续帧数（-1 为不限）'), type: 'integer', default: base.duration, minimum: -1 }],
+        ['emitInterval', { label: msg('周期 a（帧）'), type: 'integer', default: base.emitInterval, minimum: 1 }],
+        ['emitPhase', { label: msg('余数 b'), type: 'integer', default: emissionPhase(base), minimum: 0 }],
+        ['emitCount', { label: msg('发射次数'), type: 'integer', default: base.emitCount, minimum: 1, maximum: EMISSION_LIMIT }],
       ];
     }
     const mode = boneMode(shot);
     const fields = [];
     for (const [key, field] of Object.entries(mode.definition.parameters)) {
-      if (key === 'time') continue;
+      if (key === 'time' || key === 'follow_target' && shot.emissionBase.follow_target > 0) continue;
       if (key === 'angle' && (mode.edge || mode.pair)) {
-        fields.push([key, { label: '角度偏移', type: 'number', default: 0 }]);
+        fields.push([key, { label: msg('角度偏移'), type: 'number', default: 0 }]);
       } else if (field.editable !== false) {
-        const name = key === 'x' || key === 'y' ? key.toUpperCase() + ' 偏移' : field.label;
+        const name = key === 'x' || key === 'y' ? key.toUpperCase() + msg(' 偏移') : field.label;
         const value = key === 'x' || key === 'y' ? 0 :
           (shot.useBaseValues ? shot.emissionBase[key] : field.default);
         fields.push([key, { ...field, label: name, default: value }]);
@@ -5255,8 +5536,8 @@ import { desktop, notify } from './desktop.js';
     }
     updateEmissionFieldVisibility();
     syncEmissionPhaseLimit();
-    $('emission-tween-hint').textContent = '延迟从生成帧起算，起点留空取生成值。' +
-      (isEmitter(shot) ? ' X / Y 使用发射偏移。' : ' X / Y 使用画布坐标。');
+    $('emission-tween-hint').textContent = msg('延迟从生成帧起算，起点留空取生成值。') +
+      (isEmitter(shot) ? msg(' X / Y 使用发射偏移。') : msg(' X / Y 使用画布坐标。'));
     renderEmissionTweens();
   }
 
@@ -5269,7 +5550,7 @@ import { desktop, notify } from './desktop.js';
     emissionEditor = { template: !!root.emitTemplate, shots };
     $('emission-shot').replaceChildren(...shots.map((shot, i) =>
       new Option('#' + (i + 1) + ' · ' + timeText(shot.time) + ' · ' + OBJECT_LABELS[shot.kind] +
-        (emissionEditor.template ? ' · 来自发射器 #' + shot.emissionRoot : ''), emissionOptionValue(shot))));
+        (emissionEditor.template ? msg(' · 来自发射器 #') + shot.emissionRoot : ''), emissionOptionValue(shot))));
     const current = shots.find((shot) => shot.time >= curTime);
     $('emission-shot').value = emissionOptionValue(current || shots[shots.length - 1]);
     renderEmissionEditor();
@@ -5379,13 +5660,26 @@ import { desktop, notify } from './desktop.js';
     saveEmissionOverride(values, emissionTweens(host, emissionEditor.tws));
   });
 
+  function canFollowTarget(target, child) {
+    return target && !target.repeatEffect && !specialKinds.has(target.kind) && !isEmitter(target) &&
+      !boneMode(target).pair && target.time <= child.time && target.time + objectLifespan(target) > child.time;
+  }
+
+  function followInstance(b) {
+    return b.follow && !b.follow_board && b.follow_target > 0 ? (b.followInstance || boneById(b.follow_target)) : null;
+  }
+
   function bindingWouldCycle(child, parent) {
     const visited = new Set();
-    for (let current = parent; current; current = boneById(current.parentBinding?.id)) {
+    const search = current => {
+      if (!current) return false;
       if (current === child || visited.has(current)) return true;
       visited.add(current);
-    }
-    return false;
+      const cycle = search(boneById(current.parentBinding?.id)) || search(followInstance(current));
+      visited.delete(current);
+      return cycle;
+    };
+    return search(parent);
   }
 
   function syncParentControls() {
@@ -5394,7 +5688,7 @@ import { desktop, notify } from './desktop.js';
     const host = selectedLoopHost();
     $('loop-tab').disabled = !host;
     if (inspectorView === 'loop') {
-      if (!host) openInspector(arenaSelected ? 'arena' : 'properties');
+      if (!host) openInspector(boardSelected ? 'board' : 'properties');
       else if (host !== editedLoop) loadLoopInspector();
     } else if (host !== editedLoop) {
       editedLoop = null;
@@ -5403,13 +5697,13 @@ import { desktop, notify } from './desktop.js';
     const control = $('parent-binding');
     const groups = objectTrackGroups(parent => canBindObject(parent) &&
       children.every(child => !bindingWouldCycle(child, parent)));
-    const special = children.some(child => child.kind === 'audio') ? [] : [['Arena', 'arena'], ['灵魂', 'soul']];
+    const special = children.some(child => child.kind === 'audio') ? [] : [[msg('战斗框'), 'board'], [msg('灵魂'), 'soul']];
     const value = children.every(child => child.parentBinding?.id === children[0].parentBinding?.id)
       ? String(children[0].parentBinding?.id ?? '') : 'mixed';
     const signature = JSON.stringify([special, groups.map(([lane, bones]) => [trackLabel(lane), bones.map(b => [b.id, objectLabel(b)])])]);
     if (control.dataset.choices !== signature) {
       control.dataset.choices = signature;
-      control.replaceChildren(new Option('无', ''), new Option('多个父物体', 'mixed'),
+      control.replaceChildren(new Option(msg('无'), ''), new Option(msg('多个父物体'), 'mixed'),
         ...special.map(([label, id]) => new Option(label, id)), ...objectTrackOptions(groups));
       renderGroupedObjectPicker(control);
     }
@@ -5474,11 +5768,11 @@ import { desktop, notify } from './desktop.js';
     fields.replaceChildren();
     if (!editedTemplate) return;
     const parameters = isEmitter(editedTemplate) ? {
-      angle: numberField('角度', 0), duration: integerField('持续时间', -1, -1),
-      emitInterval: integerField('发射间隔', 5, 1), emitCount: integerField('发射次数', 10, 1)
+      angle: numberField(msg('角度'), 0), duration: integerField(msg('持续时间'), -1, -1),
+      emitInterval: integerField(msg('发射间隔'), 5, 1), emitCount: integerField(msg('发射次数'), 10, 1)
     } : boneMode(editedTemplate).definition.parameters;
     if (editedTemplate.kind === 'loop' && loopPatternData(editedTemplate.loopPattern).mode === 'formula') {
-      for (const [key, title] of [['count', '内层次数'], ['x', '内层相对 X'], ['y', '内层相对 Y'], ['angle', '内层相对角度']]) {
+      for (const [key, title] of [['count', msg('内层次数')], ['x', msg('内层相对 X')], ['y', msg('内层相对 Y')], ['angle', msg('内层相对角度')]]) {
         const label = document.createElement('label');
         label.textContent = title;
         const input = document.createElement('input');
@@ -5498,7 +5792,7 @@ import { desktop, notify } from './desktop.js';
     for (const [key, field] of Object.entries(parameters)) {
       if (['time', 'x', 'y'].includes(key) || field.editable === false) continue;
       const label = document.createElement('label');
-      label.textContent = '模板' + field.label;
+      label.textContent = msg('模板') + field.label;
       const input = document.createElement(field.options ? 'select' : 'input');
       if (field.options) input.replaceChildren(...Object.entries(field.options).map(([id, name]) => new Option(name, id)));
       else if (field.type === 'boolean') input.type = 'checkbox';
@@ -5560,7 +5854,7 @@ import { desktop, notify } from './desktop.js';
     const rows = $('loop-extra-formulas');
     const picker = $('loop-formula-param');
     rows.replaceChildren();
-    const options = [new Option('选择参数', '')];
+    const options = [new Option(msg('选择参数'), '')];
     for (const [key, field] of Object.entries(fields)) {
       if (['x', 'y', 'angle'].includes(key) || field.editable === false) continue;
       if (!Object.hasOwn(expressions, key)) {
@@ -5576,7 +5870,7 @@ import { desktop, notify } from './desktop.js';
       input.dataset.formulaParam = key;
       label.append(input);
       const remove = document.createElement('button');
-      Object.assign(remove, { type: 'button', textContent: '×', title: '移除' + field.label + '公式' });
+      Object.assign(remove, { type: 'button', textContent: '×', title: msg('移除') + field.label + msg('公式') });
       remove.onclick = () => {
         const remaining = loopExtraExpressions();
         delete remaining[key];
@@ -5610,7 +5904,7 @@ import { desktop, notify } from './desktop.js';
     $('loop-template-source').hidden = !legacy;
     $('loop-remove').hidden = legacy || !editedLoop.repeatEffect;
     editedTemplate = legacy && editedLoop.loopTemplate ? structuredClone(editedLoop.loopTemplate) : null;
-    loopForm.elements.source.replaceChildren(new Option(editedTemplate ? '保留当前模板' : '选择场景对象', ''),
+    loopForm.elements.source.replaceChildren(new Option(editedTemplate ? msg('保留当前模板') : msg('选择场景对象'), ''),
       ...objectTrackOptions(objectTrackGroups(b => b !== editedLoop && canBindObject(b) && (b.kind !== 'loop' || b.loopTemplate))));
     renderGroupedObjectPicker(loopForm.elements.source);
     syncGroupedObjectPicker(loopForm.elements.source);
@@ -5645,7 +5939,7 @@ import { desktop, notify } from './desktop.js';
       ...Object.fromEntries(['x', 'y', 'angle'].map(key => [key, loopForm.elements[key].value.trim()])) });
     try {
       const legacy = editedLoop.kind === 'loop';
-      if (legacy && !editedTemplate) throw new Error('请选择模板对象。');
+      if (legacy && !editedTemplate) throw new Error(msg('请选择模板对象。'));
       const values = Object.fromEntries([...loopForm.querySelectorAll('[data-pattern-field]')].map(input =>
         [input.dataset.patternField, input.type === 'checkbox' ? input.checked : input.valueAsNumber]));
       const pattern = loopPatternData({ ...values, mode: loopForm.elements.mode.value });
@@ -5672,31 +5966,51 @@ import { desktop, notify } from './desktop.js';
       syncBoundAudioTimes();
       emissionCache = null;
     }
-    const a = state.arena;
+    const a = state.board;
+    syncShapePanel();
     setVal('a-x', a.x); setVal('a-y', a.y);
     setVal('a-angle', a.angle);
     setVal('a-up', a.up); setVal('a-down', a.down);
     setVal('a-left', a.left); setVal('a-right', a.right);
-    $('a-rect').textContent = '矩形：(' + fmt(a.x - a.left) + ', ' + fmt(a.y - a.up) + ') – (' +
-      fmt(a.x + a.right) + ', ' + fmt(a.y + a.down) + ')，尺寸 ' +
+    $('a-rect').textContent = shapeAt(a, curTime).shape !== 'rect' ? shapeSizeLabel() : msg('矩形：(') + fmt(a.x - a.left) + ', ' + fmt(a.y - a.up) + ') – (' +
+      fmt(a.x + a.right) + ', ' + fmt(a.y + a.down) + msg(')，尺寸 ') +
       fmt(a.left + a.right) + '×' + fmt(a.up + a.down);
     if ((a.tws || []).length) {
-      const v = arenaView();
-      $('a-rect').textContent += ' · t=' + Math.round(curTime) + ' 预览 ('
+      const v = boardView();
+      $('a-rect').textContent += ' · t=' + Math.round(curTime) + msg(' 预览 (')
         + fmt(v.x) + ', ' + fmt(v.y) + ') ' + fmt(v.up) + '/' + fmt(v.down) + '/' + fmt(v.left) + '/' + fmt(v.right);
     }
 
     const b = primaryBone();
     syncParentControls();
     propsEl.classList.toggle('camera-properties', b === state.camera);
-    if (b) arenaSelected = false;
+    if (b) boardSelected = false;
 
-    $('media-binding').hidden = !b || !isMediaObject(b);
-
-    if (b && isMediaObject(b)) setVal('media-gml-name', b.gmlAsset ?? '');
-    $('scene-arena').setAttribute('aria-pressed', String(arenaSelected));
+    for (const id of ['i-speed', 'i-direction']) $(id).closest('label').hidden = !hasFreeVelocity(b);
+    if (hasFreeVelocity(b)) {
+      setVal('i-speed', Math.hypot(b.hspeed, b.vspeed));
+      setVal('i-direction', moveDirection(b));
+    }
+    const bullet = b?.kind === 'bullet';
+    $('media-binding').hidden = !b || !(isMediaObject(b) || bullet);
+    $('media-binding').firstChild.nodeValue = msg(bullet ? '精灵资源名' : 'GameMaker 资源名');
+    if (b && (isMediaObject(b) || bullet)) setVal('media-gml-name', b.gmlAsset ?? (bullet ? 'spr_default' : ''));
+    $('path-binding').hidden = !b || !supportsPath(b);
+    setVal('path-function', b?.path_function || '');
+    $('scene-board').setAttribute('aria-pressed', String(boardSelected));
     $('scene-soul').setAttribute('aria-pressed', String(!!b && isSoul(b)));
     propsEl.disabled = !b;
+    const colored = b && soulKinds.includes(b.kind);
+    propsEl.classList.toggle('soul-properties', !!b && isSoul(b));
+    $('soul-choice').hidden = !colored || selected.size !== 1;
+    if (colored) {
+      const select = $('soul-color');
+      if (select.dataset.lang !== document.documentElement.lang) {
+        select.dataset.lang = document.documentElement.lang;
+        select.replaceChildren(...soulKinds.map(k => new Option(OBJECT_LABELS[k], k)));
+      }
+      select.value = b.kind;
+    }
     syncEmitterFields(b);
     const extra = $('bone-extra');
     const pair = b && boneMode(b).pair;
@@ -5717,7 +6031,7 @@ import { desktop, notify } from './desktop.js';
         const label = document.createElement('label');
         const offsetLabel = b.kind === 'blaster' && GB_OFFSET_LABELS[key];
         label.textContent = offsetLabel || field.label;
-        if (offsetLabel) label.title = '起始值 = 目标值 + 入场偏移';
+        if (offsetLabel) label.title = msg('起始值 = 目标值 + 入场偏移');
         const input = document.createElement(field.options ? 'select' : 'input');
         input.dataset.key = key;
         if (field.options) {
@@ -5729,9 +6043,9 @@ import { desktop, notify } from './desktop.js';
         extra.append(label);
       }
     }
-    $('props-title').textContent = arenaSelected
-      ? (b ? '骨头 #' + b.id : '正在编辑框缓动')
-      : (!b ? '未选中' : (selected.size > 1 ? ('已选 ' + selected.size + ' 个对象') :
+    $('props-title').textContent = boardSelected
+      ? (b ? msg('骨头 #') + b.id : msg('正在编辑战斗框缓动'))
+      : (!b ? msg('未选中') : (selected.size > 1 ? (msg('已选 ') + selected.size + msg(' 个对象')) :
         objectLabel(b)));
     if (!b) {
       Object.values(inputs).forEach(input => { input.closest('label').hidden = false; });
@@ -5739,7 +6053,7 @@ import { desktop, notify } from './desktop.js';
         if (k === 'out' || k === 'auto') inputs[k].checked = false;
         else inputs[k].value = '';
       });
-      $('props-hint').textContent = '从资源管理器选类型，再新建对象。';
+      $('props-hint').textContent = msg('从资源管理器选类型，再新建对象。');
       renderTweenQueue();
       return;
     }
@@ -5768,7 +6082,7 @@ import { desktop, notify } from './desktop.js';
     Object.keys(inputs).forEach(function (key) {
       const input = inputs[key];
       const field = isEmitter(b) && key === 'duration'
-        ? { label: '持续帧数', type: 'integer', minimum: -1 }
+        ? { label: msg('持续帧数'), type: 'integer', minimum: -1 }
         : params[key === 'auto' ? 'auto_destroy' : key];
       if (field && isNumberControl(input)) configureNumberInput(input, field);
       const label = input.closest('label');
@@ -5776,17 +6090,17 @@ import { desktop, notify } from './desktop.js';
       if (field?.label && text?.nodeType === Node.TEXT_NODE) {
         text.nodeValue = (input.type === 'checkbox' ? ' ' : '') + field.label;
       }
-      if (key === 'time') { input.step = timeUnit() === 'frames' ? '1' : 'any'; text.nodeValue = '生成时间（' + timeUnitLabel() + '）'; }
+      if (key === 'time') { input.step = timeUnit() === 'frames' ? '1' : 'any'; text.nodeValue = msg('生成时间（') + timeUnitLabel() + '）'; }
       if (key === 'duration') {
         configureTimeInput(input, b.duration, b.time, field?.minimum ?? -1);
-        text.nodeValue = (field?.label || '持续时间').replace(/帧数/g, '时长') + '（' + timeUnitLabel() + '）';
+        text.nodeValue = (field?.label || msg('持续时间')).replace(/帧数/g, msg('时长')) + '（' + timeUnitLabel() + '）';
       }
       if (b.kind === 'blaster' && GB_TARGET_LABELS[key]) text.nodeValue = GB_TARGET_LABELS[key];
-      if (isEmitter(b) && key === 'rotate' && text?.nodeType === Node.TEXT_NODE) text.nodeValue = '角速度（°/帧）';
+      if (isEmitter(b) && key === 'rotate' && text?.nodeType === Node.TEXT_NODE) text.nodeValue = msg('角速度（°/帧）');
       input.disabled = unused.includes(key) || (b === state.camera && key === 'time');
-      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key);
-      label.title = input.disabled ? '此骨头类型的生成方式固定了该属性' : '';
-      if (isEmitter(b) && key === 'duration') label.title = '-1 为不限，发射次数仍有效';
+      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key) || isSoul(b) && unused.includes(key);
+      label.title = input.disabled ? msg('此骨头类型的生成方式固定了该属性') : '';
+      if (isEmitter(b) && key === 'duration') label.title = msg('-1 为不限，发射次数仍有效');
       if (isNumberControl(input)) input.placeholder = input.disabled ? '—' : '';
       if (isNumberControl(input) && input.disabled && boneMode(b).pair) input.value = '';
     });
@@ -5794,42 +6108,70 @@ import { desktop, notify } from './desktop.js';
       const key = input.dataset.key;
       const offset = b.kind === 'blaster' && GB_OFFSET_LABELS[key];
       const value = twBase(b, key);
+      if (key === 'follow_target' && b.follow && !b.follow_board) {
+        const choices = Object.entries(params.follow_target.options);
+        for (const target of state.bones) {
+          if (selected.has(target.id) || !canFollowTarget(target, b) || bindingWouldCycle(b, target)) continue;
+          choices.push([String(target.id), objectLabel(target)]);
+        }
+        if (value > 0 && !choices.some(([id]) => Number(id) === value)) {
+          choices.push([String(value), msg('跟随目标不可用') + ' #' + value]);
+        }
+        const stamp = JSON.stringify(choices);
+        if (input.dataset.choices !== stamp) {
+          input.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+          input.dataset.choices = stamp;
+        }
+      }
+      input.parentElement.hidden = (key === 'angle_offset' && !b.point_at) ||
+        (key === 'follow_board' && !b.follow) || (key === 'follow_target' && (!b.follow || !!b.follow_board)) ||
+        (['follow_angle', 'follow_x', 'follow_y'].includes(key) && (!b.follow || !!b.follow_board || !!b.follow_target));
+      input.disabled = (key === 'point_at' || key === 'angle_offset') && !!b.follow ||
+        key === 'point' && !!pair && pairUsesAnchors({ ...b, point: 0 });
+      if (input.disabled && key === 'point') input.value = '1';
+      if (key === 'point_at') {
+        input.title = input.disabled ? msg('跟随时由目标角度决定朝向。') : '';
+        if (input.disabled) input.value = '0';
+      }
+      if (input.disabled) return;
       if (timedObjectFields.has(key)) {
         const field = boneMode(b).definition.parameters[key];
         configureTimeInput(input, value, b.time, field.minimum ?? 0);
-        input.parentElement.firstChild.nodeValue = field.label.replace(/帧数/g, '时长') + '（' + timeUnitLabel() + '）';
+        input.parentElement.firstChild.nodeValue = field.label.replace(/帧数/g, msg('时长')) + '（' + timeUnitLabel() + '）';
       } else setVal(input, offset ? (key === 'targetAngle' ? b.angle - value : -value) : value);
     });
     renderTweenQueue();
 
-    let hint = isSoul(b) ? '播放时用方向键移动，按住 X 或 Shift 慢走。' :
-      isMediaObject(b) ? '导出时按 GameMaker 资源名引用。' : boneMode(b).fn || '';
+    let hint = isSoul(b) ? msg('播放时用方向键移动，按住 X 或 Shift 慢走。') :
+      isMediaObject(b) ? msg('导出时按 GameMaker 资源名引用。') : boneMode(b).fn || '';
+    if (b.kind === 'bullet') hint = msg('基础弹幕触发受击事件，默认不扣血或回血。自定义精灵和路径请在游戏中确认。');
+    if (b.kind === 'guardArrow') hint = msg('切换到绿色灵魂，用护盾挡住箭矢。');
     if (b.kind === 'audio') {
       const end = audioEndFrame(b);
-      hint = '实际播放 ' + timeText(end - b.time, b.time) + ' · 在 ' + timeText(end) + ' 停止';
+      hint = msg('实际播放 ') + timeText(end - b.time, b.time) + msg(' · 在 ') + timeText(end) + msg(' 停止');
     }
-    if (b.kind === 'camera') hint = '摄像机轨道的显隐只控制画布上能否拖动。';
-    if (b.kind === 'parent') hint = '空父物体的位移和旋转会传给子物体。';
+    if (b.kind === 'camera') hint = msg('摄像机轨道的显隐只控制画布上能否拖动。');
+    if (b.kind === 'parent') hint = msg('空父物体的位移和旋转会传给子物体。');
     if (b.kind === 'loop') hint = emissionSchedule().errors.get(b.id) ||
-      (b.loopTemplate ? '同帧生成 ' + b.loopCount + ' 份' : '在「For 效果」中选择模板。');
-    if (b.kind === 'presetInstance') hint = '引用预设 · ' + (presetById(b.presetId)?.name || '预设不可用');
-    if (b.kind === 'soulBlue') hint = '播放时沿垂直于重力的方向移动，按反重力方向键跳跃。';
-    if (b.kind === 'soulGravity') hint = '在生成帧执行 BlueSoulControl，以当前位置施加重力冲击。';
-    if (b.repeatEffect) hint = emissionSchedule().errors.get(b.id) || 'For 效果 · ' + b.repeatEffect.loopCount + ' 份';
-    if (b.kind === 'circle') hint += ' · 使用游戏函数的默认持续时间';
-    if (pair && unlocked) hint += ' · 拖动蓝色内端手柄可单独调整长度';
-    if (pair && !unlocked) hint += ' · 间隙位置偏移：正值向' + (pair[0] === 'x' ? '右' : '下') + '移动';
+      (b.loopTemplate ? msg('同帧生成 ') + b.loopCount + msg(' 份') : msg('在「重复」中选择模板。'));
+    if (b.kind === 'presetInstance') hint = msg('引用预设 · ') + (presetById(b.presetId)?.name || msg('预设不可用'));
+    if (soulHints[b.kind]) hint = msg(soulHints[b.kind]);
+    if (b.kind === 'soulBlue') hint = msg('播放时沿垂直于重力的方向移动，按反重力方向键跳跃。');
+    if (b.kind === 'soulGravity') hint = msg('在生成帧向当前位置施加重力冲击。');
+    if (b.repeatEffect) hint = emissionSchedule().errors.get(b.id) || msg('重复 · ') + b.repeatEffect.loopCount + msg(' 份');
+    if (pair && unlocked) hint += msg(' · 拖动蓝色内端手柄可单独调整长度');
+    if (pair && !unlocked) hint += msg(' · 间隙位置偏移：正值向') + (pair[0] === 'x' ? msg('右') : msg('下')) + msg('移动');
     if (b.tws && b.tws.length) {
-      hint += ' · 队列 ' + boneTweenSummary(b);
+      hint += msg(' · 队列 ') + boneTweenSummary(b);
     }
     if (presetsView && b.emitAnchor) {
-      hint += '相对原点偏移 (' + fmt(templateOffset(b, 'x')) + ', ' + fmt(templateOffset(b, 'y')) + ')';
+      hint += msg('相对原点偏移 (') + fmt(templateOffset(b, 'x')) + ', ' + fmt(templateOffset(b, 'y')) + ')';
     }
     if (curTime > b.time) {
       const v = boneView(b);
-      hint += ' · t=' + Math.round(curTime) + ' 时位于 (' + fmt(v.x) + ',' + fmt(v.y) + ')';
+      hint += ' · t=' + Math.round(curTime) + msg(' 时位于 (') + fmt(v.x) + ',' + fmt(v.y) + ')';
     }
-    if (settings.showOut && boneOutOfArena(boneView(b))) hint += ' · 已越出 Arena';
+    if (settings.showOut && boneOutOfBoard(boneView(b))) hint += msg(' · 已越出战斗框');
     $('props-hint').textContent = hint;
   }
 
@@ -5855,7 +6197,7 @@ import { desktop, notify } from './desktop.js';
       return evalFormulaAst(ast, { strictDivision: true, var(name) {
         if (name === 'pi') return Math.PI;
         if (name === 'e') return Math.E;
-        throw new Error('未知数值变量 ' + name);
+        throw new Error(msg('未知数值变量 ') + name);
       } });
     } catch { return NaN; }
   }
@@ -5879,7 +6221,7 @@ import { desktop, notify } from './desktop.js';
     input.classList.add('number-control');
     input.autocomplete = 'off';
     input.spellcheck = false;
-    if (!input.title) input.title = '输入数值或算式 · 上下拖动 · Shift 慢速 · Ctrl 每次 10';
+    if (!input.title) input.title = msg('输入数值或算式 · 上下拖动 · Shift 慢速 · Ctrl 每次 10');
     let value = input.value, display = value;
     Object.defineProperty(input, 'value', {
       get() {
@@ -5915,7 +6257,7 @@ import { desktop, notify } from './desktop.js';
   floatingNumber.type = 'text';
   floatingNumber.autocomplete = 'off';
   floatingNumber.spellcheck = false;
-  floatingNumber.setAttribute('aria-label', '编辑数值');
+  floatingNumber.setAttribute('aria-label', msg('编辑数值'));
   numberEditor.append(floatingNumber);
   document.body.append(numberEditor);
 
@@ -6072,8 +6414,20 @@ import { desktop, notify } from './desktop.js';
   $('media-gml-name').addEventListener('focus', pushUndo);
   $('media-gml-name').addEventListener('change', function () {
     const b = primaryBone();
-    if (!b || !isMediaObject(b)) return;
+    if (!b || !(isMediaObject(b) || b.kind === 'bullet')) return;
     b.gmlAsset = this.value.trim();
+    save();
+  });
+
+  function supportsPath(b) {
+    return !!boneMode(b).definition.parameters.disposable && !isEmitter(b);
+  }
+
+  $('path-function').addEventListener('focus', pushUndo);
+  $('path-function').addEventListener('change', function () {
+    const b = primaryBone();
+    if (!b || !supportsPath(b)) return;
+    b.path_function = this.value.trim();
     save();
   });
 
@@ -6146,14 +6500,24 @@ import { desktop, notify } from './desktop.js';
   });
 
   /* ---------------- 缓动队列（骨头 / 框，共享一套 UI） ---------------- */
-  const TWQ_PROPS_BONE = [['x', 'x'], ['y', 'y'], ['angle', '角度'], ['length', '长度'],
+  const TWQ_PROPS_BONE = [['x', '横坐标'], ['y', '纵坐标'], ['angle', '角度'], ['length', '长度'],
     ['hspeed', '水平速度'], ['vspeed', '垂直速度'], ['rotate', '自旋']];
-  const TWQ_PROPS_ARENA = [['x', 'x'], ['y', 'y'], ['angle', '角度'], ['up', '上(top)'], ['down', '下'], ['left', '左'], ['right', '右']];
+  const TWQ_PROPS_BOARD = [['x', '中心 X'], ['y', '中心 Y'], ['angle', '角度'], ['up', '上边距'], ['down', '下边距'], ['left', '左边距'], ['right', '右边距']];
+  const curveLabels = { LINEAR: '线性', SINE: '正弦', QUAD: '二次', CUBIC: '三次', QUART: '四次', QUINT: '五次',
+    EXPO: '指数', CIRC: '圆形', BACK: '回退', ELASTIC: '弹性', BOUNCE: '弹跳', CUSTOM: '贝塞尔',
+    IN: '缓入', OUT: '缓出', IN_OUT: '缓入缓出' };
+  function curveName(tween) {
+    return curveLabels[tween.type] + (tween.type === 'CUSTOM' ? '' : ' · ' + curveLabels[tween.ease]);
+  }
+  function propertyName(host, key) {
+    const props = host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host);
+    return props.find(([id]) => id === key)?.[1] || key;
+  }
   const TWQ_TYPES = ['LINEAR', 'SINE', 'QUAD', 'CUBIC', 'QUART', 'QUINT', 'EXPO', 'CIRC', 'BACK', 'ELASTIC', 'BOUNCE', 'CUSTOM'];
   const TWQ_EASES = ['IN', 'OUT', 'IN_OUT'];
   function boneTweenProps(b) {
     if (isEmitter(b)) return TWQ_PROPS_BONE.filter(([key]) => key !== 'length')
-      .map(([key, label]) => [key, key === 'rotate' ? '角速度' : label]);
+      .map(([key, label]) => [key, key === 'rotate' ? msg('角速度') : label]);
     const { gml, parameters, tweenable } = boneMode(b).definition;
     return tweenable.filter(function (key) {
       const condition = gml.tweenConditions?.[key];
@@ -6169,9 +6533,9 @@ import { desktop, notify } from './desktop.js';
   }
 
   /* 当前队列编辑对象：框优先，否则选中的骨头 */
-  function twqHost() { return arenaSelected ? state.arena : primaryBone(); }
+  function twqHost() { return boardSelected ? state.board : primaryBone(); }
   function twqProps() {
-    if (arenaSelected) return TWQ_PROPS_ARENA;
+    if (boardSelected) return TWQ_PROPS_BOARD;
     const targets = twqTargets();
     if (!targets.length) return [];
     return boneTweenProps(targets[0]).filter(function ([key]) {
@@ -6181,14 +6545,14 @@ import { desktop, notify } from './desktop.js';
     });
   }
   function twqTargets() {
-    if (arenaSelected) return [state.arena];
+    if (boardSelected) return [state.board];
     return [...state.bones, state.camera].filter(bb => selected.has(bb.id));
   }
 
   function twqDefault(obj, prop) {
     const p = prop || 'x';
     const t = { prop: p, dur: 60, delay: 0, type: 'CIRC', ease: 'OUT' };
-    const increments = { x: 120, y: obj === state.arena ? 120 : 0, length: 0, angle: 0, alpha: -1,
+    const increments = { x: 120, y: obj === state.board ? 120 : 0, length: 0, angle: 0, alpha: -1,
       hspeed: 2, vspeed: 2, rotate: 90, scale: 0.25, scaleX: 10, scaleY: 10, scaleZ: 10, gapPosition: 20 };
     t.to = twBase(obj, p) + (increments[p] ?? 40);
     return t;
@@ -6206,26 +6570,26 @@ import { desktop, notify } from './desktop.js';
     const isEmitterObject = Boolean(host && isEmitter(host));
     const isCamera = host === state.camera;
     editMods.hidden = !isPresetObject && !isEmitterObject && !isCamera;
-    editMods.textContent = isCamera ? '编辑摄像机调制' : isEmitterObject ? '编辑发射器调制' : '编辑预设对象调制';
+    editMods.textContent = isCamera ? msg('编辑摄像机调制') : isEmitterObject ? msg('编辑发射器调制') : msg('编辑预设对象调制');
     $('twq-heading').hidden = isPresetObject;
     listEl.hidden = isPresetObject;
     $('btn-twq-add').disabled = !host || !twqProps().length;
     if (!host) {
       listEl.innerHTML = '';
       badge.textContent = '';
-      $('twq-hint').textContent = '选中骨头，或点 Arena 的「编辑框缓动」后在这里加缓动；灵魂点左上角「灵魂」按钮';
+      $('twq-hint').textContent = msg('选择场景对象或战斗框，然后添加缓动。');
       return;
     }
     const rows = (host.tws || []);
-    badge.textContent = arenaSelected
-      ? 'Arena'
-      : (selected.size > 1 ? ('已选 ' + selected.size + ' 根') : ('#' + host.id));
-    $('twq-hint').textContent = isPresetObject ? '调制作用于场景中的这个预设对象。' : arenaSelected
-      ? '拖块体或两端改时间。起点留空时使用战斗框当前值。'
-      : isSoul(host) ? '灵魂位置缓动：x / y 覆盖灵魂坐标，拖子轨改时间'
-      : '初始值留空 = 取生成值；位置缓动期间覆盖速度，结束后恢复速度移动';
+    badge.textContent = boardSelected
+      ? msg('战斗框')
+      : (selected.size > 1 ? (msg('已选 ') + selected.size + msg(' 根')) : ('#' + host.id));
+    $('twq-hint').textContent = isPresetObject ? msg('调制作用于场景中的这个预设对象。') : boardSelected
+      ? msg('拖块体或两端改时间。起点留空时使用战斗框当前值。')
+      : isSoul(host) ? msg('灵魂位置缓动会覆盖坐标，拖动子轨可调整时间。')
+      : msg('起点留空时使用生成值。位置缓动结束后恢复原速度。');
 
-    const props = arenaSelected ? TWQ_PROPS_ARENA : boneTweenProps(host);
+    const props = boardSelected ? TWQ_PROPS_BOARD : boneTweenProps(host);
     const qKey = twHostKey(host);
     const opened = openTweenCards.get(host) || new Set(rows.slice(0, 1));
     openTweenCards.set(host, opened);
@@ -6235,7 +6599,7 @@ import { desktop, notify } from './desktop.js';
       const label = props.find(([prop]) => prop === t.prop)?.[1] || t.prop;
       return '<details class="twq-fold' + (picked ? ' is-picked' : '') + '" data-card="' + i + '"' +
         (opened.has(t) ? ' open' : '') + '><summary>' + label + ' · ' + timeText(s) + '–' + timeText(e) +
-        '<button class="mini twq-del twq-collapsed-delete" type="button" aria-label="删除这条缓动">×</button></summary>' +
+        '<button class="mini twq-del twq-collapsed-delete" type="button" aria-label="' + msg('删除这条缓动') + '">×</button></summary>' +
         tweenRow(host, props, t, i, picked) + '</details>';
     }).join('');
   }
@@ -6244,31 +6608,31 @@ import { desktop, notify } from './desktop.js';
     const opts = function (list, cur) {
       return list.map(function (v) {
         const val = Array.isArray(v) ? v[0] : v;
-        const lab = Array.isArray(v) ? v[1] : v;
+        const lab = Array.isArray(v) ? v[1] : curveLabels[v] || v;
         return '<option value="' + val + '"' + (val === cur ? ' selected' : '') + '>' + lab + '</option>';
       }).join('');
     };
     const id = name => popup ? ' id="tw-pop-' + name + '"' : '';
-    return '<label>属性<select class="twq-prop"' + id('prop') + '>' + opts(props, t.prop) + '</select></label>' +
-      '<label>起点<input class="twq-from"' + id('from') + ' type="number" step="any" title="留空取生成值" placeholder="' +
+    return '<label>' + msg('属性') + '<select class="twq-prop"' + id('prop') + '>' + opts(props, t.prop) + '</select></label>' +
+      '<label>' + msg('起点') + '<input class="twq-from"' + id('from') + ' type="number" step="any" title="' + msg('留空取生成值') + '" placeholder="' +
       fmt(twBase(host, t.prop)) + '" value="' + (typeof t.from === 'number' ? t.from : '') + '"></label>' +
-      '<label>终点<input class="twq-to"' + id('to') + ' type="number" step="any" value="' + Number(t.to) + '"></label>' +
-      '<label>时长（' + timeUnitLabel() + '）<input class="twq-dur"' + id('dur') +
+      '<label>' + msg('终点') + '<input class="twq-to"' + id('to') + ' type="number" step="any" value="' + Number(t.to) + '"></label>' +
+      '<label>' + msg('时长（') + timeUnitLabel() + '）<input class="twq-dur"' + id('dur') +
       ' type="number" min="0" step="any" value="' + timeInputValue(t.dur, twHostStart(host) + t.delay) + '"></label>' +
-      '<label><span' + id('delay-label') + '>' + (host === state.arena || host === state.camera ? '开始时间' : '延迟') + '</span>' +
+      '<label><span' + id('delay-label') + '>' + (host === state.board || host === state.camera ? msg('开始时间') : msg('延迟')) + '</span>' +
       '<input class="twq-delay"' + id('delay') + ' type="number" min="0" step="any" value="' +
       timeInputValue(t.delay, twHostStart(host)) + '"></label>' +
-      '<label class="tween-curve">曲线<select class="twq-type"' + id('type') + '>' +
+      '<label class="tween-curve">' + msg('曲线') + '<select class="twq-type"' + id('type') + '>' +
       opts(customAllowed(host, t.prop) ? TWQ_TYPES : TWQ_TYPES.filter(type => type !== 'CUSTOM'), t.type) + '</select></label>' +
-      '<label class="tween-ease">方向<select class="twq-ease"' + id('ease') + (t.type === 'CUSTOM' ? ' disabled' : '') + '>' +
+      '<label class="tween-ease">' + msg('方向') + '<select class="twq-ease"' + id('ease') + (t.type === 'CUSTOM' ? ' disabled' : '') + '>' +
       opts(TWQ_EASES, t.ease) + '</select></label>';
   }
 
   function tweenRow(host, props, t, i, isSel = false) {
     return '<div class="twq-row' + (isSel ? ' sel' : '') + '" data-i="' + i + '">' +
       tweenFields(host, props, t) +
-      '<button class="mini twq-del" type="button" title="删除这条">×</button>' +
-      (t.type === 'CUSTOM' ? '<button class="mini twq-bez" type="button">编辑贝塞尔</button>' : '') +
+      '<button class="mini twq-del" type="button" title="' + msg('删除这条') + '">×</button>' +
+      (t.type === 'CUSTOM' ? '<button class="mini twq-bez" type="button">' + msg('编辑贝塞尔') + '</button>' : '') +
       '</div>';
   }
 
@@ -6303,7 +6667,7 @@ import { desktop, notify } from './desktop.js';
     const value = input.value;
     const number = parseFloat(value);
     if (input.classList.contains('twq-prop')) {
-      const props = host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host);
+      const props = host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host);
       if (!props.some(([key]) => key === value)) return;
       t.prop = value;
       t.to = twqDefault(host, value).to;
@@ -6323,16 +6687,16 @@ import { desktop, notify } from './desktop.js';
   }
 
   function modQueueLabel(host, mod) {
-    return MOD_LABELS[mod.kind] + ' · ' + mod.prop + ' · ' + timeText(mod.delay, twHostStart(host)) + ' / ' +
-      (mod.dur ? timeText(mod.dur, twHostStart(host) + mod.delay) : '至结束');
+    return MOD_LABELS[mod.kind] + ' · ' + propertyName(host, mod.prop) + ' · ' + timeText(mod.delay, twHostStart(host)) + ' / ' +
+      (mod.dur ? timeText(mod.dur, twHostStart(host) + mod.delay) : msg('至结束'));
   }
 
   function renderModQueue() {
     const host = twqHost();
     const section = $('modq-box');
     section.hidden = !modHostProps(host).length;
-    $('modq-hint').textContent = section.hidden ? '选中支持调制的对象后在这里编辑。' : '';
-    $('modq-target').textContent = !host ? '' : host === state.arena ? 'Arena' : '#' + host.id;
+    $('modq-hint').textContent = section.hidden ? msg('选中支持调制的对象后在这里编辑。') : '';
+    $('modq-target').textContent = !host ? '' : host === state.board ? msg('战斗框') : '#' + host.id;
     const list = $('modq-list');
     if (formulaDock.parentElement !== $('inspect-mods')) $('inspect-mods').append(formulaDock);
     list.replaceChildren();
@@ -6356,7 +6720,7 @@ import { desktop, notify } from './desktop.js';
       remove.type = 'button';
       remove.className = 'mini twq-collapsed-delete';
       remove.textContent = '×';
-      remove.setAttribute('aria-label', '删除这条调制');
+      remove.setAttribute('aria-label', msg('删除这条调制'));
       remove.onclick = event => {
         event.stopPropagation();
         if (modEditor?.mod === mod) closeFormulaInspector();
@@ -6442,7 +6806,7 @@ import { desktop, notify } from './desktop.js';
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = piece.text;
-      button.title = '拖动数字 ' + (index + 1) + ' · Shift 微调 · Ctrl 加速';
+      button.title = msg('拖动数字 ') + (index + 1) + msg(' · Shift 微调 · Ctrl 加速');
       button.onpointerenter = () => { if (!formulaDrag) paintFormula(index, false); };
       button.onpointerleave = () => { if (!formulaDrag) paintFormula(null, false); };
       button.onpointerdown = event => startFormulaDrag(event, button, piece, index);
@@ -6571,17 +6935,17 @@ import { desktop, notify } from './desktop.js';
     const mod = host.mods[index];
     if (!mod) return;
     closeFormulaInspector();
-    arenaSelected = host === state.arena;
-    selected = new Set(arenaSelected ? [] : [host.id]);
+    boardSelected = host === state.board;
+    selected = new Set(boardSelected ? [] : [host.id]);
     openInspector('mods');
     twSel = null;
     modSel = { key: twHostKey(host), id: mod.id };
     renderList();
     syncInputs();
     $('tw-pop').style.display = 'none';
-    $('mod-pop-title').textContent = MOD_LABELS[mod.kind] + '调制';
+    $('mod-pop-title').textContent = MOD_LABELS[mod.kind] + msg('调制');
     const prop = modForm.elements.prop;
-    const labels = new Map(host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host));
+    const labels = new Map(host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host));
     prop.replaceChildren(...modHostProps(host).map(name => new Option(labels.get(name) || name, name)));
     for (const field of modForm.querySelectorAll('[name]')) {
       const key = field.name;
@@ -6727,7 +7091,7 @@ import { desktop, notify } from './desktop.js';
   });
 
   $('a-tw').addEventListener('click', function () {
-    selectArenaInspector('tweens');
+    selectBoardInspector('tweens');
   });
 
   function setVal(el, v) {
@@ -6735,6 +7099,32 @@ import { desktop, notify } from './desktop.js';
     if (!el) return;
     if (document.activeElement === el) return;
     el.value = v;
+  }
+
+  // One velocity vector, two input formats. Keep the heading if the speed is zero.
+  function hasFreeVelocity(b) {
+    return b && ['bullet', 'normal', 'arrow', 'circle', 'solid', 'pairH', 'pairV'].includes(b.kind);
+  }
+  function moveDirection(b) {
+    return b.hspeed || b.vspeed ? normAngle(Math.atan2(-b.vspeed, b.hspeed) * 180 / Math.PI) : b.direction ?? 0;
+  }
+  for (const key of ['speed', 'direction']) {
+    const input = $('i-' + key);
+    input.addEventListener('focus', pushUndo);
+    input.addEventListener('input', () => {
+      const value = input.valueAsNumber;
+      if (!Number.isFinite(value)) return;
+      for (const b of state.bones) {
+        if (!selected.has(b.id) || !hasFreeVelocity(b)) continue;
+        const speed = key === 'speed' ? Math.max(0, value) : Math.hypot(b.hspeed, b.vspeed);
+        b.direction = key === 'direction' ? normAngle(value) : moveDirection(b);
+        const delta = rotatePoint(speed, 0, b.direction);
+        b.hspeed = Math.abs(delta.x) < 1e-12 ? 0 : delta.x;
+        b.vspeed = Math.abs(delta.y) < 1e-12 ? 0 : delta.y;
+      }
+      renderAll();
+      save();
+    });
   }
 
   function applyField(key, value) {
@@ -6757,8 +7147,10 @@ import { desktop, notify } from './desktop.js';
           break;
         case 'rotate': b.rotate = number; break;
         case 'duration': b.duration = Math.round(isEmitter(b) ? Math.max(-1, number) : number); break;
-        case 'hspeed': b.hspeed = number; break;
-        case 'vspeed': b.vspeed = number; break;
+        case 'hspeed': case 'vspeed':
+          if (hasFreeVelocity(b)) b.direction = moveDirection(b);
+          b[key] = number;
+          break;
         case 'time': b.time = Math.round(number); break;
         case 'type': if (Object.hasOwn(field?.options || {}, number)) b.type = number; break;
         case 'out': b.out = value ? 1 : 0; break;
@@ -6798,15 +7190,88 @@ import { desktop, notify } from './desktop.js';
       const v = parseFloat(el.value);
       if (isNaN(v)) return;
       const k = id.slice(2);
-      state.arena[k] = ['up', 'down', 'left', 'right'].includes(k) ? Math.max(10, v) : v;
+      state.board[k] = ['up', 'down', 'left', 'right'].includes(k) ? Math.max(10, v) : v;
       renderAll();
       save();
     });
   });
 
+  function shapeSideKeys(shape, side) {
+    if (shape === 'rect') return [side];
+    if (shape === 'circle' || shape === 'round') return ['left', 'right', 'up', 'down'];
+    return ['left', 'right'].includes(side) ? ['left', 'right'] : ['up', 'down'];
+  }
+  function shapeSizeLabel() {
+    const a = boardView();
+    return msg(shapes[a.shape]) + ' · ' + fmt(a.left * 2) + ' × ' + fmt(a.up * 2);
+  }
+  function syncShapePanel() {
+    const a = state.board, frame = Math.floor(curTime), value = shapeAt(a, frame);
+    const rect = value.shape === 'rect', square = ['circle', 'round'].includes(value.shape);
+    const select = $('a-shape');
+    if (!rect) $('a-rect').textContent = shapeSizeLabel();
+    if (select.dataset.lang !== document.documentElement.lang) {
+      select.dataset.lang = document.documentElement.lang;
+      select.replaceChildren(...Object.entries(shapes).map(([k, name]) => new Option(msg(name), k)));
+    }
+    select.value = value.shape;
+    $('a-sides').parentElement.hidden = value.shape !== 'polygon';
+    $('a-corner').parentElement.hidden = value.shape !== 'round';
+    setVal('a-sides', value.sides); setVal('a-corner', value.corner);
+    for (const key of ['left', 'right', 'up', 'down']) $('a-' + key).parentElement.hidden = !rect;
+    $('shape-radii').hidden = rect;
+    $('a-ry').parentElement.hidden = square;
+    $('shape-radius-label').textContent = msg(square ? '半径' : '横向半径');
+    const rx = (a.left + a.right) / 2, ry = (a.up + a.down) / 2;
+    setVal('a-rx', square ? Math.min(rx, ry) : rx); setVal('a-ry', ry);
+    const keys = [{ ...shapeAt(a, 0), time: 0 }, ...(a.shapeKeys || [])];
+    const current = keys.findLast(key => key.time <= frame);
+    $('a-del-shape').hidden = !frame || current.time !== frame;
+    const row = $('shape-keys');
+    const sig = [select.dataset.lang, current.time, ...keys.map(k => k.time + k.shape)].join('|');
+    if (row.dataset.signature === sig) return;
+    row.dataset.signature = sig;
+    row.replaceChildren(...keys.map(k => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = k.time + ' · ' + msg(shapes[k.shape]);
+      button.setAttribute('aria-pressed', String(current === k));
+      button.onclick = () => { if (playing) setPlaying(false); seek(k.time); };
+      return button;
+    }));
+  }
+  function changeShape(edit) {
+    if (playing) setPlaying(false);
+    pushUndo();
+    const a = state.board, frame = Math.floor(curTime);
+    const value = { ...shapeAt(a, frame), ...edit };
+    if (!frame) Object.assign(a, value);
+    else {
+      a.shapeKeys = (a.shapeKeys || []).filter(k => k.time !== frame);
+      if (edit) a.shapeKeys.push({ ...value, time: frame });
+      a.shapeKeys.sort((l, r) => l.time - r.time);
+    }
+    renderAll(); save();
+  }
+  $('a-shape').onchange = e => changeShape({ shape: e.target.value });
+  $('a-del-shape').onclick = () => changeShape(null);
+  for (const key of ['sides', 'corner', 'rx', 'ry']) {
+    $('a-' + key).onchange = e => {
+      const v = e.target.valueAsNumber;
+      if (!Number.isFinite(v)) { e.target.blur(); syncShapePanel(); return; }
+      if (key === 'sides') return changeShape({ sides: clamp(Math.round(v), 3, 32) });
+      if (key === 'corner') return changeShape({ corner: Math.max(1, v) });
+      pushUndo();
+      for (const side of shapeSideKeys(shapeAt(state.board, curTime).shape, key === 'rx' ? 'left' : 'up')) {
+        state.board[side] = Math.max(10, v);
+      }
+      renderAll(); save();
+    };
+  }
+
   $('a-reset').addEventListener('click', function () {
     pushUndo();
-    state.arena = defaultWorkspaceArena(presetsView);
+    state.board = defaultWorkspaceBoard(presetsView);
     renderAll();
     save();
   });
@@ -6816,12 +7281,12 @@ import { desktop, notify } from './desktop.js';
   const collapsedObjectTracks = new WeakMap();
 
   function trackLabel(lane) {
-    return state.trackNames?.[lane] || { arena: 'Arena', camera: '摄像机', soul: '灵魂' }[lane] || '轨道 ' + (lane + 1);
+    return state.trackNames?.[lane] || { board: msg('战斗框'), camera: msg('摄像机'), soul: msg('灵魂') }[lane] || msg('轨道 ') + (lane + 1);
   }
 
   function objectLabel(b) {
     return b.name?.trim() || (b.kind === 'presetInstance' && presetById(b.presetId)?.name) ||
-      b.assetName || (OBJECT_LABELS[b.kind] || '骨头') + ' #' + b.id;
+      b.assetName || (OBJECT_LABELS[b.kind] || msg('骨头')) + ' #' + b.id;
   }
 
   function objectTrackGroups(include = () => true) {
@@ -6884,7 +7349,7 @@ import { desktop, notify } from './desktop.js';
 
   function syncGroupedObjectPicker(control) {
     const picker = control.nextElementSibling;
-    picker.querySelector('summary').textContent = control.selectedOptions[0]?.textContent || '选择对象';
+    picker.querySelector('summary').textContent = control.selectedOptions[0]?.textContent || msg('选择对象');
     for (const button of picker.querySelectorAll('[data-value]')) {
       button.setAttribute('aria-pressed', String(button.dataset.value === control.value));
     }
@@ -6897,7 +7362,7 @@ import { desktop, notify } from './desktop.js';
   });
 
   function renameTrack(lane) {
-    const name = prompt('重命名轨道', trackLabel(lane));
+    const name = prompt(msg('重命名轨道'), trackLabel(lane));
     if (name == null) return;
     pushUndo();
     const tracks = state.trackNames ??= {};
@@ -6908,7 +7373,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function renameObject(b) {
-    const name = prompt('重命名对象', objectLabel(b));
+    const name = prompt(msg('重命名对象'), objectLabel(b));
     if (name == null) return;
     pushUndo();
     b.name = name.trim();
@@ -6919,7 +7384,7 @@ import { desktop, notify } from './desktop.js';
 
 
   function renderList() {
-    $('scene-arena').querySelector('span').textContent = state.trackNames?.arena || '战斗框';
+    $('scene-board').querySelector('span').textContent = state.trackNames?.board || msg('战斗框');
     $('scene-soul').querySelector('span').textContent = trackLabel('soul');
     const soulVisible = !state.soulHidden;
     const soulToggle = $('scene-soul-vis');
@@ -6934,23 +7399,23 @@ import { desktop, notify } from './desktop.js';
     const escape = value => value.replace(/[&<>]/g, character =>
       ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character]);
     function item(b) {
-      const oob = (settings.showOut && boneOutOfArena(boneView(b))) ? '<span class="oob" title="越出 Arena">⚠</span>' : '';
+      const oob = (settings.showOut && boneOutOfBoard(boneView(b))) ? '<span class="oob" title="' + msg('越出战斗框') + '">⚠</span>' : '';
       return '<li class="row' + (selected.has(b.id) ? ' selected' : '') + (b.hidden ? ' is-hidden' : '') +
-        '" data-id="' + b.id + '" draggable="true" title="双击重命名">' +
+        '" data-id="' + b.id + '" draggable="true" title="' + msg('双击重命名') + '">' +
         '<span class="dot" style="background:' + (isEmitter(b) ? '#6caaf2' : (TYPE_COLORS[b.type] || '#fff')) + '"></span>' +
         '<span class="main" title="' + escape(objectLabel(b)).replace(/"/g, '&quot;') + ' · ' + timeText(b.time) + '">' +
         escape(objectLabel(b)) + ' ' + oob + '</span>' +
         '<span class="sub">' + timeText(b.time) + '</span>' +
-        '<button class="tag vis' + (b.hidden ? ' off' : '') + '" data-act="vis" title="显示/隐藏" aria-label="显示对象" aria-pressed="' + !b.hidden + '">' + (b.hidden ? '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg>' : '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg>') + '</button>' +
-        '<button class="tag solo' + (b.solo ? ' on' : '') + '" data-act="solo" title="独奏" aria-label="独奏" aria-pressed="' + !!b.solo + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-headphones"/></svg></button>' +
-        '<button class="tag" data-act="rename" title="重命名对象" aria-label="重命名对象"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button>' +
-        '<button class="del" title="删除" aria-label="删除"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"/></svg></button>' +
+        '<button class="tag vis' + (b.hidden ? ' off' : '') + '" data-act="vis" title="' + msg('显示/隐藏') + '" aria-label="' + msg('显示对象') + '" aria-pressed="' + !b.hidden + '">' + (b.hidden ? '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg>' : '<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg>') + '</button>' +
+        '<button class="tag solo' + (b.solo ? ' on' : '') + '" data-act="solo" title="' + msg('独奏') + '" aria-label="' + msg('独奏') + '" aria-pressed="' + !!b.solo + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-headphones"/></svg></button>' +
+        '<button class="tag" data-act="rename" title="' + msg('重命名对象') + '" aria-label="' + msg('重命名对象') + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button>' +
+        '<button class="del" title="' + msg('删除') + '" aria-label="' + msg('删除') + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"/></svg></button>' +
         '</li>';
     }
     listEl.innerHTML = objectTrackGroups().map(([lane, bones]) =>
       '<li><details class="object-track" data-lane="' + lane + '"' + (collapsed.has(lane) ? '' : ' open') +
-      '><summary>' + escape(trackLabel(lane)) + ' <button type="button" data-rename-track title="重命名轨道" ' +
-      'aria-label="重命名轨道"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button></summary><ul>' + bones.map(item).join('') + '</ul></details></li>').join('');
+      '><summary>' + escape(trackLabel(lane)) + ' <button type="button" data-rename-track title="' + msg('重命名轨道') + '" ' +
+      'aria-label="' + msg('重命名轨道') + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button></summary><ul>' + bones.map(item).join('') + '</ul></details></li>').join('');
   }
 
   listEl.addEventListener('dblclick', function (e) {
@@ -7003,7 +7468,7 @@ import { desktop, notify } from './desktop.js';
     if (e.ctrlKey || e.metaKey) selectToggle(id);
     else if (e.shiftKey) selectRange(id);
     else selectSingle(id);
-    if (inspectorView === 'arena') openInspector('properties');
+    if (inspectorView === 'board') openInspector('properties');
     twSel = modSel = null;
     const b = boneById(id);
     if (b) curTime = clamp(b.time, 0, timelineTotal());
@@ -7153,8 +7618,8 @@ import { desktop, notify } from './desktop.js';
   }
   let tlOnlySel = false;   // 只展示选中元素的缓动
 
-  function twHostKey(host) { return host === state.arena ? 'arena' : host === state.camera ? 'camera' : ('b' + host.id); }
-  function twHostStart(host) { return host === state.arena ? 0 : (host.time || 0); }
+  function twHostKey(host) { return host === state.board ? 'board' : host === state.camera ? 'camera' : ('b' + host.id); }
+  function twHostStart(host) { return host === state.board ? 0 : (host.time || 0); }
   function twHostTws(host) { return Array.isArray(host.tws) ? host.tws : []; }
   function twTimes(tw, host) {
     const s = twHostStart(host) + Math.max(0, tw.delay || 0);
@@ -7162,7 +7627,7 @@ import { desktop, notify } from './desktop.js';
   }
   function twIsOpen(host) {
     if (!tlOpenAll || !(twHostTws(host).length || host.mods?.length)) return false;
-    const on = host === state.arena ? arenaSelected : selected.has(host.id);
+    const on = host === state.board ? boardSelected : selected.has(host.id);
     if (!on && !keepTweenSubtracks.checked) return false;
     const key = twHostKey(host);
     if (twOpenState[key] !== undefined) return twOpenState[key];
@@ -7170,7 +7635,7 @@ import { desktop, notify } from './desktop.js';
     return false;
   }
   function twHostByKey(key) {
-    if (key === 'arena') return state.arena;
+    if (key === 'board') return state.board;
     if (key === 'camera') return state.camera;
     return boneById(Number(String(key).replace(/^b/, ''))) || null;
   }
@@ -7300,7 +7765,7 @@ import { desktop, notify } from './desktop.js';
       g.stroke();
       g.restore();
     }
-    if (row.host !== state.arena && Number.isFinite(objectLifespan(row.host))) {
+    if (row.host !== state.board && Number.isFinite(objectLifespan(row.host))) {
       const lifetimeEnd = tlX(boneEnd(row.host), m);
       if (lifetimeEnd < right) {
         g.fillStyle = 'rgba(0,0,0,0.45)';
@@ -7367,11 +7832,11 @@ import { desktop, notify } from './desktop.js';
 
   function twRows(override) {
     const rows = [];
-    if (!tlOnlySel || arenaSelected) {
-      rows.push({ kind: 'bone', host: state.arena, key: 'arena' });
-      if (twIsOpen(state.arena)) {
-        pushTweenRows(rows, state.arena);
-        pushModRows(rows, state.arena);
+    if (!tlOnlySel || boardSelected) {
+      rows.push({ kind: 'bone', host: state.board, key: 'board' });
+      if (twIsOpen(state.board)) {
+        pushTweenRows(rows, state.board);
+        pushModRows(rows, state.board);
       }
     }
     if (!tlOnlySel || selected.has('camera')) {
@@ -7410,7 +7875,7 @@ import { desktop, notify } from './desktop.js';
     return rows;
   }
   function twPropAllowed(host, prop) {
-    if (host === state.arena) return ARENA_PROPS.includes(prop);
+    if (host === state.board) return BOARD_PROPS.includes(prop);
     return boneTweenProps(host).some(function ([key]) { return key === prop; });
   }
   function twRowIndex(key, index) {
@@ -7531,7 +7996,7 @@ import { desktop, notify } from './desktop.js';
     /* 尺子 */
     g.fillStyle = '#191919';
     g.fillRect(0, 0, m.w, TL_RULER);
-    g.font = '13.333333px FZXS, monospace';
+    g.font = '16px FZXS, monospace';
     g.textBaseline = 'middle';
     g.textAlign = 'left';
     g.strokeStyle = 'rgba(255,255,255,0.3)';
@@ -7570,13 +8035,28 @@ import { desktop, notify } from './desktop.js';
       }
       if (row.kind !== 'tw') {
         const host = row.host;
-        if (host === state.arena) {
+        if (host === state.board) {
           const ax0 = tlX(0, m), ax1 = tlX(m.total, m);
-          g.globalAlpha = arenaSelected ? 1 : 0.7;
-          g.fillStyle = arenaSelected ? '#ff0' : '#363636';
+          g.globalAlpha = boardSelected ? 1 : 0.7;
+          g.fillStyle = boardSelected ? '#ff0' : '#363636';
           g.fillRect(ax0, y, Math.max(2.5, ax1 - ax0), bh);
+          if (hasShapes(host)) {
+            const keys = [{ ...shapeAt(host, 0), time: 0 }, ...(host.shapeKeys || [])];
+            g.save(); g.globalAlpha = 1;
+            g.font = '14px FZXS, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'middle';
+            keys.forEach((k, i) => {
+              const x = tlX(k.time, m), end = tlX(keys[i + 1]?.time ?? m.total, m);
+              if (end < m.x0 || x > m.w || end <= x) return;
+              const active = curTime >= k.time && curTime < (keys[i + 1]?.time ?? Infinity);
+              g.fillStyle = boardSelected ? '#000' : active ? '#ffff00' : '#eee';
+              g.fillRect(x, y, 2, bh);
+              const label = msg(shapes[k.shape]);
+              if (end - x > g.measureText(label).width + 10) g.fillText(label, x + 6, y + bh / 2);
+            });
+            g.restore();
+          }
           g.globalAlpha = 1;
-          if (arenaSelected) {
+          if (boardSelected) {
             g.strokeStyle = '#ffffff';
             g.strokeRect(ax0 + 0.5, y + 0.5, Math.max(2, ax1 - ax0 - 1), bh - 1);
           }
@@ -7623,7 +8103,7 @@ import { desktop, notify } from './desktop.js';
         g.globalAlpha = 1;
 
         /* 超出骨头存活时长的部分：暗色遮罩 */
-        if (host !== state.arena && host.duration >= 0) {
+        if (host !== state.board && host.duration >= 0) {
           const ex = tlX(host.time + host.duration, m);
           if (ex < x1) {
             g.fillStyle = 'rgba(0,0,0,0.5)';
@@ -7645,10 +8125,10 @@ import { desktop, notify } from './desktop.js';
 
     if (!state.bones.length && m.h - TL_RULER - rows.length * TL_LANE >= 28) {
       g.fillStyle = 'rgba(255,255,255,0.52)';
-      g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+      g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText('拖动资源到此处添加弹幕', (m.w + m.x0) / 2, TL_RULER + rows.length * TL_LANE + 18);
+      g.fillText(msg('拖动资源到此处添加弹幕'), (m.w + m.x0) / 2, TL_RULER + rows.length * TL_LANE + 18);
     }
 
     /* A/B 标记 */
@@ -7736,7 +8216,7 @@ import { desktop, notify } from './desktop.js';
         });
         if (pa) {
           const label = tlDrag.targetLane === -1 ? trackLabel('soul') + ' · ' + timeText(pa.t) :
-            (tlDrag.invalid ? '⚠ 重叠 · ' : '') + trackLabel(tlDrag.targetLane ?? 0) + ' · '
+            (tlDrag.invalid ? msg('⚠ 重叠 · ') : '') + trackLabel(tlDrag.targetLane ?? 0) + ' · '
               + timeText(pa.t) + ' → ' + (pa.d < 0 ? '∞' : timeText(pa.t + pa.d)) + '  (' + (pa.d < 0 ? '∞' : timeText(pa.d, pa.t)) + ')';
           g.font = '10px FZXS, Consolas, monospace';
           const lw = g.measureText(label).width + 12;
@@ -7843,11 +8323,11 @@ import { desktop, notify } from './desktop.js';
     g.fill();
     if (isSoul(b)) {
       // 用窄色条区分灵魂模式，轨道背景保持灰阶。
-      g.fillStyle = b.kind === 'soulRed' ? '#ff3349' : '#489dff';
+      g.fillStyle = soulColors[b.kind];
       g.fillRect(x0, y, Math.min(4, w), bh);
     }
     if (b.kind === 'audio') {
-      const label = b.name || b.assetName || '音频';
+      const label = b.name || b.assetName || msg('音频');
       const header = bh >= 22 ? 13 : 0;
       drawAudioWaveform(g, m, b, x0, y + header, w, bh - header, t1 - t0);
       if (header && w > 16) {
@@ -7881,12 +8361,12 @@ import { desktop, notify } from './desktop.js';
     if (w > (b.name ? 16 : 64) && b.kind !== 'audio') {
       const n = twHostTws(b).length;
       g.fillStyle = isSoul(b) && !sel ? '#fff' : '#080808';
-      g.font = '13.333333px FZXS, monospace';
+      g.font = '16px FZXS, monospace';
       g.textAlign = 'left';
       g.textBaseline = 'middle';
       const duration = timelineBarDuration(b);
       const label = b.name || (b.kind === 'presetInstance' ? (presetById(b.presetId)?.name || OBJECT_LABELS[b.kind]) :
-        isSoul(b) ? OBJECT_LABELS[b.kind] + (b.emissionRoot == null ? '' : ' · 预设/发射器') : '#' + b.id +
+        isSoul(b) ? OBJECT_LABELS[b.kind] + (b.emissionRoot == null ? '' : msg(' · 预设/发射器')) : '#' + b.id +
         (duration >= 0 ? ' ' + timeText(duration, b.time) : ' ∞') + (n ? ' ⇢' + n : ''));
       g.fillText(label, x0 + 9, y + bh / 2, w - 14);
     }
@@ -7985,16 +8465,16 @@ import { desktop, notify } from './desktop.js';
     g.fillRect(0, 0, m.x0, m.h);
     g.fillStyle = '#191919';
     g.fillRect(0, 0, m.x0, TL_RULER);
-    g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+    g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#a9afb9';
-    g.fillText('轨道', 9, TL_RULER / 2);
+    g.fillText(msg('轨道'), 9, TL_RULER / 2);
     rows.forEach(function (row, i) {
       const y = TL_RULER + i * TL_LANE;
       if (row.kind === 'mod') {
         g.fillStyle = MOD_COLORS[row.mod.kind];
-        g.fillText(MOD_LABELS[row.mod.kind] + ' · ' + row.mod.prop, 22, y + TL_LANE / 2, m.x0 - 28);
+        g.fillText(MOD_LABELS[row.mod.kind] + ' · ' + propertyName(row.host, row.mod.prop), 22, y + TL_LANE / 2, m.x0 - 28);
         return;
       }
       if (row.kind === 'camera') {
@@ -8002,26 +8482,26 @@ import { desktop, notify } from './desktop.js';
           g.fillStyle = '#383838'; g.fillRect(0, y, m.x0, TL_LANE);
         }
         g.fillStyle = selected.has('camera') ? '#ff0' : '#fff';
-        g.font = '13.333333px FZXS, sans-serif';
+        g.font = '16px FZXS, sans-serif';
         g.fillText(trackLabel('camera'), 9, y + TL_LANE / 2, m.x0 - 38);
         drawGutterChip(g, m.x0 - 25, y + TL_LANE / 2 - 8, row.host.movable ? 'eye' : 'eye-off', row.host.movable);
         return;
       }
       const isTween = row.kind === 'tw';
-      const isArena = !isTween && row.host === state.arena;
+      const isBoard = !isTween && row.host === state.board;
       const bones = row.items ? row.items.map(function (it) { return it.b; }) : null;
       const active = isTween ? row.clips.some(clip => tweenIsSelected(row.key, clip.index)) :
-        isArena ? arenaSelected : bones ? bones.some(function (b) { return selected.has(b.id); }) : false;
+        isBoard ? boardSelected : bones ? bones.some(function (b) { return selected.has(b.id); }) : false;
       if (active) {
         g.fillStyle = '#191900';
         g.fillRect(0, y, m.x0, TL_LANE);
       }
       let label;
       if (isTween) {
-        const props = row.host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(row.host);
+        const props = row.host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(row.host);
         label = props.find(function ([key]) { return key === row.tw.prop; })?.[1] || row.tw.prop;
-      } else if (isArena) {
-        label = trackLabel('arena');
+      } else if (isBoard) {
+        label = trackLabel('board');
       } else if (row.soul) {
         label = trackLabel('soul');
       } else {
@@ -8030,11 +8510,11 @@ import { desktop, notify } from './desktop.js';
       const allHidden = bones?.length && bones.every(function (b) { return b.hidden; });
       g.textAlign = 'left';
       g.textBaseline = 'middle';
-      g.font = '13.333333px FZXS, "Microsoft YaHei", sans-serif';
+      g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
       g.fillStyle = active ? '#ff0' : isTween ? '#b0b8c4' : (allHidden ? '#7b828d' : '#e0e5ec');
       g.fillText(label, isTween ? 22 : 9, y + TL_LANE / 2, m.x0 - (isTween ? 28 : 54));
       /* 轨道级「显 / 独」：控制该轨道上全部对象 */
-      if (bones && !isArena && !row.soul) {
+      if (bones && !isBoard && !row.soul) {
         drawGutterChip(g, m.x0 - 46, y + TL_LANE / 2 - 8, allHidden ? 'eye-off' : 'eye', !allHidden);
         drawGutterChip(g, m.x0 - 22, y + TL_LANE / 2 - 8, 'headphones', bones.some(b => b.solo));
       }
@@ -8071,7 +8551,7 @@ import { desktop, notify } from './desktop.js';
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#b8bfce';
-    g.fillText('标签', 9, TL_TICKS + TL_LABEL_HEIGHT / 2);
+    g.fillText(msg('标签'), 9, TL_TICKS + TL_LABEL_HEIGHT / 2);
     g.save();
     g.beginPath();
     g.rect(m.x0, TL_TICKS, m.w - m.x0, TL_LABEL_HEIGHT);
@@ -8141,8 +8621,8 @@ import { desktop, notify } from './desktop.js';
   const beatError = $('timeline-beat-error');
 
   $('tl-beats').onclick = () => {
-    $('timeline-beat-help').textContent = '每行输入「开始时间（' + timeUnitLabel() +
-      '） BPM」。第一行也可只填 BPM，从 0 开始。清空列表恢复 120 BPM。';
+    $('timeline-beat-help').textContent = msg('每行输入「开始时间（') + timeUnitLabel() +
+      msg('） BPM」。第一行也可只填 BPM，从 0 开始。清空列表恢复 120 BPM。');
     const list = beatForm.elements.tempos;
     list.placeholder = '0 120' + String.fromCharCode(10) + timeInputValue(480) + ' 150';
     list.value = (state.tempos || []).map(tempo => timeInputValue(tempo.frame) + ' ' + tempo.bpm).join(String.fromCharCode(10));
@@ -8160,7 +8640,7 @@ import { desktop, notify } from './desktop.js';
       const frame = timeUnit() === 'beats' ? Math.round(tempoCoordinate(position, true, tempos)) : readTimeValue(position);
       if (values.length > 2 || !Number.isSafeInteger(frame) || frame < 0 || frame > timelineTotal() ||
           !Number.isFinite(bpm) || bpm < 1 || bpm > 600 || (index && frame <= tempos[index - 1].frame)) {
-        beatError.textContent = '第 ' + (index + 1) + ' 行无效。开始时间需递增，BPM 范围为 1–600。';
+        beatError.textContent = msg('第 ') + (index + 1) + msg(' 行无效。开始时间需递增，BPM 范围为 1–600。');
         return;
       }
       tempos.push({ frame, bpm });
@@ -8278,14 +8758,14 @@ import { desktop, notify } from './desktop.js';
   function blasterMarkers(b, m) {
     const { squeeze, retreat, fade } = blasterAlarms(b);
     const phases = [
-      ['time', 0, '生', '生成帧', '#e2e8f0'],
-      ['moveTime', twBase(b, 'moveTime'), '移', '移动帧数', '#86d3ff'],
-      ['pause', squeeze, '等', '移动完成后的等待帧数', '#c3a9ff'],
-      ['releaseStay', retreat, '留', '开火后停留帧数', '#ffce78'],
-      ['duration', fade, '淡', '退场至光束淡出的帧数', '#fc9da9']
+      ['time', 0, msg('生'), msg('生成帧'), '#e2e8f0'],
+      ['moveTime', twBase(b, 'moveTime'), msg('移'), msg('移动帧数'), '#86d3ff'],
+      ['pause', squeeze, msg('等'), msg('移动完成后的等待帧数'), '#c3a9ff'],
+      ['releaseStay', retreat, msg('留'), msg('开火后停留帧数'), '#ffce78'],
+      ['duration', fade, msg('淡'), msg('光束维持帧数'), '#fc9da9']
     ];
     let last = -Infinity;
-    const markers = phases.map(([key, offset, icon, label, color]) => {
+    const markers = phases.sort((a, b) => a[1] - b[1]).map(([key, offset, icon, label, color]) => {
       const frame = b.time + offset;
       const anchor = tlX(frame, m);
       return { key, frame, anchor, icon, label, color };
@@ -8357,7 +8837,7 @@ import { desktop, notify } from './desktop.js';
       if (row.kind === 'mod') return { type: 'modLabel', row };
       if (row.kind === 'tw') return { type: 'twLabel', row: row };
       if (row.kind === 'camera') return { type: p.x >= m.x0 - 26 ? 'cameraVis' : 'cameraBar', row };
-      if (row.host === state.arena) return { type: 'arenaBar', row: row };
+      if (row.host === state.board) return { type: 'boardBar', row: row };
       const cy = TL_RULER + lane * TL_LANE + TL_LANE / 2;
       if (!row.soul && Math.abs(p.y - cy) <= 8) {
         if (p.x >= m.x0 - 22 && p.x <= m.x0 - 2) return { type: 'laneSolo', row: row };
@@ -8407,7 +8887,7 @@ import { desktop, notify } from './desktop.js';
         return nearest || { type: 'empty', t: clamp(Math.round(tf), 0, m.total), row };
       }
       if (row.kind === 'bone') {
-        return { type: 'arenaBar', row: row };
+        return { type: 'boardBar', row: row };
       }
       if (row.kind === 'camera') return { type: 'cameraBar', row };
       for (let k = row.items.length - 1; k >= 0; k--) {
@@ -8456,7 +8936,7 @@ import { desktop, notify } from './desktop.js';
   function tlCursor(p, m) {
     const hit = tlHit(p, m);
     let c = 'default';
-    if (['bar', 'ruler', 'arenaBar', 'twBar', 'modBar'].includes(hit.type)) c = 'grab';
+    if (['bar', 'ruler', 'boardBar', 'twBar', 'modBar'].includes(hit.type)) c = 'grab';
     if (hit.type === 'modL' || hit.type === 'modR') c = 'ew-resize';
     else if (hit.type === 'soulBoundary' || hit.type === 'blasterMarker' || hit.type === 'trimL' || hit.type === 'trimR' ||
       hit.type === 'playhead' || hit.type === 'twL' || hit.type === 'twR') c = 'ew-resize';
@@ -8485,11 +8965,11 @@ import { desktop, notify } from './desktop.js';
       const row = hit.row;
       const tt = twTimes(row.tw, row.host);
       const lines = [];
-      lines.push((row.host === state.arena ? 'Arena' : '#' + row.host.id) + ' · ' + row.tw.prop + ' → ' + fmt(row.tw.to));
-      const startLabel = row.host === state.arena ? '开始时间' : '延迟';
+      lines.push((row.host === state.board ? msg('战斗框') : '#' + row.host.id) + ' · ' + propertyName(row.host, row.tw.prop) + ' → ' + fmt(row.tw.to));
+      const startLabel = row.host === state.board ? msg('开始时间') : msg('延迟');
       lines.push(timeText(tt.s) + '–' + timeText(tt.e) + '（' + timeText(row.tw.dur, tt.s) +
         (row.tw.delay ? '，' + startLabel + ' ' + timeText(row.tw.delay, twHostStart(row.host)) : '') + '）');
-      lines.push(row.tw.type + '.' + row.tw.ease + ' · 点菱形跳帧 · 拖菱形改起止帧 · 双击编辑');
+      lines.push(curveName(row.tw) + msg(' · 点菱形跳帧 · 拖菱形改起止帧 · 双击编辑'));
       tlTip.innerHTML = lines.join('<br>');
       tlTip.style.display = 'block';
       const cr = tlCv.getBoundingClientRect();
@@ -8509,34 +8989,35 @@ import { desktop, notify } from './desktop.js';
     const b = hit.bone;
     const rows = [];
     const duration = timelineBarDuration(b);
-    rows.push('#' + b.id + ' · type ' + b.type + ' · ' +
+    rows.push('#' + b.id + msg(' · 类型 ') + b.type + ' · ' +
       (duration >= 0 ? timeText(b.time) + '–' + timeText(boneEnd(b)) + '（' + timeText(duration, b.time) + '）' : timeText(b.time) + '–∞'));
     if (b.kind === 'blaster') {
-      rows.push('目标 (' + fmt(b.x + twBase(b, 'targetX')) + ', ' + fmt(b.y + twBase(b, 'targetY')) +
+      rows.push(msg('目标 (') + fmt(b.x + twBase(b, 'targetX')) + ', ' + fmt(b.y + twBase(b, 'targetY')) +
         ') · ' + fmt(twBase(b, 'targetAngle')) + '°');
-    } else rows.push('(' + fmt(b.x) + ', ' + fmt(b.y) + ') · L' + fmt(b.length) + ' · ' + fmt(b.angle) + '°');
+    } else rows.push('(' + fmt(b.x) + ', ' + fmt(b.y) + msg(') · 长度 ') + fmt(b.length) + ' · ' + fmt(b.angle) + '°');
     const xt = xTw(b), yt = yTw(b);
     if (xt) {
-      rows.push('x 缓动 ' + xt.type + '.' + xt.ease + ' · ' + timeText(xt.dur, b.time + xt.delay) + ' · → ' +
-        fmt(xt.to) + (xt.delay ? ' · 延迟 ' + timeText(xt.delay, b.time) : ''));
+      rows.push(msg('x 缓动 ') + curveName(xt) + ' · ' + timeText(xt.dur, b.time + xt.delay) + ' · → ' +
+        fmt(xt.to) + (xt.delay ? msg(' · 延迟 ') + timeText(xt.delay, b.time) : ''));
     }
     if (yt) {
-      rows.push('y 缓动 ' + yt.type + '.' + yt.ease + ' · ' + timeText(yt.dur, b.time + yt.delay) + ' · → ' +
-        fmt(yt.to) + (yt.delay ? ' · 延迟 ' + timeText(yt.delay, b.time) : ''));
+      rows.push(msg('y 缓动 ') + curveName(yt) + ' · ' + timeText(yt.dur, b.time + yt.delay) + ' · → ' +
+        fmt(yt.to) + (yt.delay ? msg(' · 延迟 ') + timeText(yt.delay, b.time) : ''));
     }
     const hsT = twBase(b, 'hspeed'), vsT = twBase(b, 'vspeed');
-    if (hsT || vsT) rows.push('速度 (' + fmt(hsT) + ', ' + fmt(vsT) + ') px/帧');
-    if (b.auto_destroy) rows.push('撞即销毁');
+    if (hsT || vsT) rows.push(msg('速度 (') + fmt(hsT) + ', ' + fmt(vsT) + msg(') px/帧'));
+    if (b.auto_destroy) rows.push(msg('离开房间后销毁'));
+    if (b.disposable) rows.push(msg('碰撞后销毁'));
     if (b.tws && b.tws.length) {
-      rows.push('队列 ' + boneTweenSummary(b));
+      rows.push(msg('队列 ') + boneTweenSummary(b));
     }
     if (hit.marker) {
       rows.splice(0, rows.length, hit.marker.label + ' ' + timeText(twBase(b, hit.marker.key), hit.marker.key === 'time' ? 0 : b.time),
-        '拖动调整 · 点击跳到 ' + timeText(hit.marker.frame));
+        msg('拖动调整 · 点击跳到 ') + timeText(hit.marker.frame));
     }
     if (isSoul(b)) {
       rows.splice(0, rows.length, OBJECT_LABELS[b.kind]);
-      if (hit.boundary) rows.push('拖动调整切换时间（' + timeText(hit.boundary.time) + '）');
+      if (hit.boundary) rows.push(msg('拖动调整切换时间（') + timeText(hit.boundary.time) + '）');
     }
     tlTip.innerHTML = rows.join('<br>');
     tlTip.style.display = 'block';
@@ -8553,6 +9034,7 @@ import { desktop, notify } from './desktop.js';
   function tlClampTime(t, lo, hi) { return clamp(Math.round(t), Math.floor(lo), Math.ceil(hi)); }
 
   function updateTimeUI() {
+    if (boardSelected && playing) syncShapePanel();
     $('tl-unit').value = timeUnit();
     $('tl-snap-beat-grid').hidden = timeUnit() !== 'beats';
     $('tl-snap-second-grid').hidden = timeUnit() === 'beats';
@@ -8623,9 +9105,14 @@ import { desktop, notify } from './desktop.js';
   }
 
   let soulPreview = null;
-  const soulKeys = new Set();
+  const soulKeys = new Set(), soulPressed = new Set();
+  let soulShots = [], aimTarget = null;
+  function clearSoulPreview() {
+    soulPreview = null; soulPressed.clear(); soulShots = []; aimTarget = null;
+  }
   const playingAudio = new Map();
   const gmSoundFiles = {
+    snd_shoot: 'snd_shoot.wav', snd_ding: 'snd_ding.wav',
     snd_exclamation: 'snd_exclamation.wav', snd_bone_out: 'snd_bone_out.wav',
     snd_gb_charge: 'snd_gb_charge.wav', snd_gb_release: 'snd_gb_release.wav', snd_dong: 'snd_dong.ogg'
   };
@@ -8667,7 +9154,7 @@ import { desktop, notify } from './desktop.js';
       if (time > previous && time <= curTime) cues.push({ time, name, restart });
     };
     for (const b of objects) {
-      if (b.kind === 'boneWall') {
+      if (b.kind === 'boneWall' || b.kind === 'roundWall') {
         cue(b.time, 'snd_exclamation', true);
         cue(b.time + b.pause, 'snd_bone_out');
       } else if (b.kind === 'blaster') {
@@ -8725,13 +9212,42 @@ import { desktop, notify } from './desktop.js';
     180: { x: -1, y: 0, jump: 'ArrowRight' }, 270: { x: 0, y: 1, jump: 'ArrowUp' }
   };
 
-  function confineSoul(point, arena) {
-    const local = arenaLocal(arena, point.x, point.y);
-    const unit = rotatePoint(1, 0, arena.angle);
+  const polygonInsets = new WeakMap();
+  function confineSoul(point, board) {
+    if (board.vertices) {
+      if (!polygonInsets.has(board)) polygonInsets.set(board, polygonForSoul(board));
+      const vertices = polygonInsets.get(board);
+      if (!vertices) return { x: board.x, y: board.y };
+      const p = boardLocal(board, point.x, point.y);
+      const q = limitLocal({ vertices }, p.x, p.y);
+      return q ? boardWorld(board, q.x, q.y) : { x: point.x, y: point.y };
+    }
+    if (board.shape && board.shape !== 'rect') {
+      // Resolve all four probes against curved boundaries.
+      let x = point.x, y = point.y;
+      for (let i = 0; i < 12; i++) {
+        let max = 0, target;
+        for (const [dx, dy] of [[-8, 0], [8, 0], [0, -8], [0, 8]]) {
+          const p = boardLocal(board, x + dx, y + dy);
+          const q = limitLocal(board, p.x, p.y);
+          if (!q) continue;
+          const dist = Math.hypot(q.x - p.x, q.y - p.y);
+          if (dist > max) {
+            const w = boardWorld(board, q.x, q.y);
+            max = dist; target = { x: w.x - dx, y: w.y - dy };
+          }
+        }
+        if (max < 1e-6) break;
+        ({ x, y } = target);
+      }
+      return { x, y };
+    }
+    const local = boardLocal(board, point.x, point.y);
+    const unit = rotatePoint(1, 0, board.angle);
     // 工程用精灵四个轴向边缘点测战斗框，精灵宽高均为 16。
     const inset = 8 * Math.max(Math.abs(unit.x), Math.abs(unit.y));
-    return arenaWorld(arena, clamp(local.x, -arena.left + inset, arena.right - inset),
-      clamp(local.y, -arena.up + inset, arena.down - inset));
+    return boardWorld(board, clamp(local.x, -board.left + inset, board.right - inset),
+      clamp(local.y, -board.up + inset, board.down - inset));
   }
 
   function firstPlatformContact(start, travel, platforms) {
@@ -8761,18 +9277,81 @@ import { desktop, notify } from './desktop.js';
     return first;
   }
 
-  function stepSoul(point, actor, arena, platforms) {
-    if (actor.followBoard && point.board) {
-      point.x += arena.x - point.board.x;
-      point.y += arena.y - point.board.y;
+  function aquaNearBullet(point, objects) {
+    for (const b of objects) {
+      if (previewRemoved.has(b.id) || specialKinds.has(b.kind) && !['guardArrow', 'roundWall', 'boneWall'].includes(b.kind)) continue;
+      const v = boneView(b);
+      for (const part of boneMode(b).pair ? pairViews(v) : [v]) {
+        const c = boneCenter(part), q = rotatePoint(point.x - c.x, point.y - c.y, c.angle);
+        const w = b.kind === 'bullet' ? 5 * Math.abs(b.scaleX ?? 1) : Math.max(5, part.length / 2);
+        const h = b.kind === 'bullet' ? 5 * Math.abs(b.scaleY ?? 1) : 5;
+        if (Math.hypot(Math.max(0, Math.abs(q.x) - w), Math.max(0, Math.abs(q.y) - h)) <= 30) return true;
+      }
     }
-    point.board = arena;
+    return false;
+  }
+  function stepSoul(point, actor, board, platforms, objects) {
+    if (actor.followBoard && point.board) {
+      point.x += board.x - point.board.x;
+      point.y += board.y - point.board.y;
+      if (point.cursor) {
+        point.cursor.x += board.x - point.board.x;
+        point.cursor.y += board.y - point.board.y;
+      }
+    }
+    point.board = board;
     const horizontal = Number(soulKeys.has('ArrowRight')) - Number(soulKeys.has('ArrowLeft'));
     const vertical = Number(soulKeys.has('ArrowDown')) - Number(soulKeys.has('ArrowUp'));
     const speed = soulKeys.has('x') || soulKeys.has('Shift') ? 1 : 2;
     point.light = clamp(point.light + (speed === 1 ? 0.2 : -0.2), 0, 1);
-    if (actor.kind === 'soulRed') {
-      Object.assign(point, confineSoul({ x: point.x + horizontal * speed, y: point.y + vertical * speed }, arena));
+    const input = { horizontal, vertical, speed, held: soulKeys, pressed: soulPressed };
+    const free = { x: point.x + horizontal * speed, y: point.y + vertical * speed };
+    for (const shot of soulShots) { shot.x += shot.vx; shot.y += shot.vy; }
+    soulShots = soulShots.filter(s => s.x >= -8 && s.x <= GAME_W + 8 && s.y >= -8 && s.y <= GAME_H + 8);
+    switch (actor.kind) {
+      case 'soulBlue': case 'soulGravity': break;
+      case 'soulGreen':
+        stepShield(point, actor, input);
+        break;
+      case 'soulPurple':
+        stepRails(point, actor, input, p => {
+          const q = boardLocal(board, p.x, p.y);
+          return !limitLocal(board, q.x, q.y);
+        });
+        break;
+      case 'soulAqua':
+        if (actor.aquaMode === 0) {
+          if (aquaNearBullet(point, objects)) Object.assign(point, free);
+        } else {
+          const cursor = point.cursor || point;
+          point.cursor = confineSoul({ x: cursor.x + horizontal * speed, y: cursor.y + vertical * speed }, board);
+          if (![...soulKeys].some(k => k.startsWith('Arrow'))) Object.assign(point, point.cursor);
+        }
+        break;
+      case 'soulOrange': {
+        point.dir ??= actor.orangeDir ?? 0;
+        if (horizontal || vertical) point.dir = Math.atan2(-vertical, horizontal) * 180 / Math.PI;
+        const delta = rotatePoint(1.5 * speed, 0, point.dir);
+        point.x += delta.x; point.y += delta.y;
+        point.trail = (point.trail || []).filter(t => --t.life > 0);
+        if (++point.ticks % 3 === 0) point.trail.push({ x: point.x, y: point.y, life: 20 });
+        break;
+      }
+      case 'soulYellow': {
+        Object.assign(point, free);
+        const dir = actor.aimMode && aimTarget ? Math.atan2(aimTarget.y - point.y, aimTarget.x - point.x) : -Math.PI / 2;
+        point.angle = dir * 180 / Math.PI - 90;
+        if (soulPressed.has('fire') && !state.soulHidden && soulIsVisible(actor)) {
+          soulShots.push({ x: point.x, y: point.y, vx: Math.cos(dir) * 8, vy: Math.sin(dir) * 8, angle: dir + Math.PI / 2 });
+          playGameEffect('snd_shoot');
+        }
+        break;
+      }
+      default: Object.assign(point, free);
+    }
+    soulPressed.clear();
+    if (!['soulBlue', 'soulGravity'].includes(actor.kind)) {
+      Object.assign(point, confineSoul(point, board));
       return;
     }
 
@@ -8784,24 +9363,24 @@ import { desktop, notify } from './desktop.js';
       point.y += support.view.y - oldPlatform.y;
     }
     // Step_0：先处理方向键及上升速度，然后沿重力方向移动。
-    if (point.move < 0) point.move += 0.20;
+    if (point.move < 0) point.move += actor.jumpGravity ?? 0.15;
     if (point.jumpState === 0 && soulKeys.has(gravity.jump)) {
       point.jumpState = 1;
-      point.move = -5;
+      point.move = -(actor.jumpSpeed ?? 4.8);
     }
     const start = confineSoul({ x: point.x + (gravity.y ? horizontal * speed : 0),
-      y: point.y + (gravity.x ? vertical * speed : 0) }, arena);
+      y: point.y + (gravity.x ? vertical * speed : 0) }, board);
     const travel = { x: gravity.x * point.move, y: gravity.y * point.move };
     const contact = point.move >= 0 ? firstPlatformContact(start, {
       x: travel.x + gravity.x, y: travel.y + gravity.y
     }, platforms) : null;
     const distance = contact ? Math.min(point.move, contact.t * (point.move + 1)) : point.move;
     const wanted = { x: start.x + gravity.x * distance, y: start.y + gravity.y * distance };
-    const bounded = confineSoul(wanted, arena);
+    const bounded = confineSoul(wanted, board);
     Object.assign(point, bounded);
     const clipped = (wanted.x - bounded.x) * gravity.x + (wanted.y - bounded.y) * gravity.y;
     const test = { x: bounded.x + gravity.x, y: bounded.y + gravity.y };
-    const testBound = confineSoul(test, arena);
+    const testBound = confineSoul(test, board);
     const onBoard = (test.x - testBound.x) * gravity.x + (test.y - testBound.y) * gravity.y > 1e-6;
     // Step_2：支撑检测、松键短跳、下落加速度和落地状态。
     if (point.jumpState === 1) {
@@ -8825,7 +9404,8 @@ import { desktop, notify } from './desktop.js';
       point.move = onPlatform ? 0 : 1;
     } else if (point.jumpState !== 1) {
       point.jumpState = 2;
-      point.move = point.move <= 10 ? point.move + 0.15 : 10;
+      const max = actor.maxFall ?? 20;
+      point.move = point.move <= max ? point.move + (actor.fallGravity ?? 0.15) : max;
     }
     point.platform = onPlatform ? { id: onPlatform.b.id, x: onPlatform.view.x, y: onPlatform.view.y } : null;
   }
@@ -8835,44 +9415,102 @@ import { desktop, notify } from './desktop.js';
     if (soulPreview?.id !== actor.id) {
       const control = actor.kind === 'soulGravity';
       const impact = control || (actor.kind === 'soulBlue' && actor.impactSpeed > 0);
-      const position = control || actor === fallbackSoul ? soulPreview || arenaView() :
-        soulPreview && !actor.resetPosition && soulPreview.id !== fallbackSoul.id ? soulPreview : actor;
+      const position = control || actor === fallbackSoul ? soulPreview || sceneParentPose('soul', curTime) :
+        soulPreview && !actor.resetPosition ? soulPreview : localObjectPose(actor, Math.max(0, curTime - actor.time));
       soulPreview = { id: actor.id, x: position.x, y: position.y, move: impact ? (actor.impactSpeed ?? 10) : 0,
-        jumpState: impact ? 2 : 0, impact, frames: 0, light: 0, platform: null };
+        jumpState: impact ? 2 : 0, impact, frames: 0, ticks: 0, light: 0, platform: null };
     }
     const point = soulPreview;
+    if (!point.origin) point.origin = { x: point.x, y: point.y };
+    if (actor.kind === 'soulGreen') point.shield ??= actor.shieldAngle ?? 90;
     point.frames += dt;
     if (point.frames < 1) return;
     /* 缓动区间内由缓动接管位置，并把模拟位置同步到缓动值，结束后从那里继续受玩家控制 */
     const soulDt = Math.max(0, curTime - (actor.time || 0));
-    const pinned = (actor.tws || []).some(function (t) {
+    const pinned = (actor.tws || []).filter(t => {
       if (!t || (t.prop !== 'x' && t.prop !== 'y')) return false;
       const span = twSpan(t);
       return soulDt >= span.s && soulDt <= span.e;
     });
-    const arena = arenaView();
-    const platforms = actor.kind !== 'soulRed' ? objects.filter((b) => b.kind === 'platform')
+    const board = boardView();
+    const platforms = ['soulBlue', 'soulGravity'].includes(actor.kind) ? objects.filter((b) => b.kind === 'platform')
       .map((b) => ({ b, view: boneView(b) })) : [];
     while (point.frames >= 1) {
-      stepSoul(point, actor, arena, platforms);
+      stepSoul(point, actor, board, platforms, objects);
       point.frames--;
     }
     /* 走完这一步再钉一次，保证缓动区间内玩家的位移不会叠加到缓动结果上 */
-    if (pinned) {
-      const pose = localObjectPose(actor, soulDt);
-      point.x = pose.x;
-      point.y = pose.y;
+    if (pinned.length) {
+      for (const t of pinned) {
+        const start = t.from ?? point.origin[t.prop];
+        point[t.prop] = start + (t.to - start) * twEaseValue(t, tweenProgress(t, soulDt));
+      }
+      Object.assign(point, confineSoul(point, board));
       point.platform = null;
     }
   }
 
+  // Preview only. Model the 640 x 480 battle room, bone shaft and default 10 px
+  // soul mask. GameMaker owns exact sprite masks, invulnerability and HP/KR.
+  function previewBulletEvents(objects) {
+    const green = soulPreview && !state.soulHidden && soulAtTime(curTime).kind === 'soulGreen';
+    if (green) soulPreview.frontArrow = null;
+    for (const b of objects) {
+      if (b.kind !== 'guardArrow' || previewRemoved.has(b.id) || !soulPreview || state.soulHidden) continue;
+      const v = boneView(b);
+      if (green && arrowBlocked(soulPreview, v)) {
+        previewRemoved.add(b.id); soulPreview.flash = 4;
+        if (soulIsVisible(soulAtTime(curTime))) playGameEffect('snd_ding');
+      } else if (Math.hypot(v.x - soulPreview.x, v.y - soulPreview.y) < 8) {
+        previewRemoved.add(b.id);
+      } else if (green && !b.type) soulPreview.frontArrow ??= b.id;
+    }
+    for (const b of objects) {
+      if (previewRemoved.has(b.id) || !(b.auto_destroy || b.disposable || b.type === 4 && (b.kind === 'bullet' || soulShots.length))) continue;
+      const v = boneView(b);
+      const pair = boneMode(b).pair;
+      for (const part of pair ? pairViews(v) : [v]) {
+        const id = pair ? b.id + ':' + part.key : b.id;
+        if (previewRemoved.has(id)) continue;
+        const center = boneCenter(part);
+        const rad = center.angle * Math.PI / 180;
+        const c = Math.abs(Math.cos(rad)), s = Math.abs(Math.sin(rad));
+        const bullet = b.kind === 'bullet';
+        const halfWidth = bullet ? 5 * Math.abs(animatedField(b, 'scaleX', v.dt)) :
+          b.kind === 'platform' ? v.length / 2 : supportsPath(b) ? Math.max(0, part.length / 2 - 1) : 0;
+        const halfHeight = bullet ? 5 * Math.abs(animatedField(b, 'scaleY', v.dt)) : supportsPath(b) ? 3 : 0;
+        const dx = halfWidth * c + halfHeight * s, dy = halfWidth * s + halfHeight * c;
+        if (b.type === 4 && soulShots.length) {
+          const hit = soulShots.findIndex(shot => {
+            const p = rotatePoint(shot.x - center.x, shot.y - center.y, center.angle);
+            return Math.abs(p.x) <= halfWidth + 4 && Math.abs(p.y) <= halfHeight + 6;
+          });
+          if (hit >= 0) {
+            soulShots.splice(hit, 1); previewRemoved.add(id); continue;
+          }
+        }
+        if (b.auto_destroy && (center.x + dx < 0 || center.x - dx >= GAME_W || center.y + dy < 0 || center.y - dy >= GAME_H)) {
+          previewRemoved.add(id);
+        } else if (soulPreview && !state.soulHidden && (b.disposable || bullet && b.type === 4)) {
+          const x = soulPreview.x - center.x, y = soulPreview.y - center.y;
+          const local = rotatePoint(x, y, center.angle);
+          const reach = 5 * (c + s);
+          if (Math.abs(x) < dx + 5 && Math.abs(y) < dy + 5 && Math.abs(local.x) < halfWidth + reach &&
+              Math.abs(local.y) < halfHeight + reach) previewRemoved.add(id);
+        }
+      }
+      if (pair && PAIR_LENGTH_KEYS.every(key => previewRemoved.has(b.id + ':' + key))) previewRemoved.add(b.id);
+    }
+  }
+
   function setPlaying(v) {
+    previewRemoved.clear();
     playing = !!v;
     $('tl-play').setAttribute('aria-pressed', String(playing));
-    $('tl-play').querySelector('span').textContent = playing ? '暂停' : '播放';
+    $('tl-play').querySelector('span').textContent = playing ? msg('暂停') : msg('播放');
     playLast = 0;
     if (!playing) {
-      soulPreview = null;
+      clearSoulPreview();
       soulKeys.clear();
       for (const id of playingAudio.keys()) stopPreviewAudio(id);
       resetGameEffects();
@@ -8890,11 +9528,13 @@ import { desktop, notify } from './desktop.js';
     const ms = Math.min(100, ts - playLast);
     playLast = ts;
     const r = playRange();
+    let previous = curTime;
     curTime += ms * 60 / 1000 * playSpeed;
     if (curTime >= r.b) {
       if ($('tl-loop').checked) {
-        curTime = r.a;
-        soulPreview = null;
+        curTime = previous = r.a;
+        previewRemoved.clear();
+        clearSoulPreview();
         for (const id of playingAudio.keys()) stopPreviewAudio(id);
         resetGameEffects();
       } else {
@@ -8906,8 +9546,19 @@ import { desktop, notify } from './desktop.js';
       const previewOn = previewVisibility();
       const visible = state.bones.filter(b => !b.repeatEffect).concat(emissionSchedule().bones).filter((b) =>
         previewOn(boneById(b.loopRoot ?? b.emissionRoot) || b) && !b.hidden);
-      const objects = visible.filter((b) => curTime >= b.time && curTime - b.time < objectLifespan(b));
-      advanceSoulPreview(objects, ms * 60 / 1000 * playSpeed);
+      // Do not skip a short cue, a shield impact or a shot when a render spans
+      // several game steps. Keep fractional time for smooth canvas playback.
+      const target = curTime;
+      const active = t => visible.filter(b => t >= b.time && t - b.time < objectLifespan(b));
+      for (let frame = Math.floor(previous) + 1; frame <= target; frame++) {
+        curTime = frame;
+        const objects = active(frame);
+        advanceSoulPreview(objects, 1);
+        previewBulletEvents(objects);
+      }
+      curTime = target;
+      const objects = active(target);
+      if (!soulPreview) advanceSoulPreview(objects, 0);
       syncPreviewAudio(objects);
       syncGameEffects(visible);
     }
@@ -8999,7 +9650,7 @@ import { desktop, notify } from './desktop.js';
 
   function tlSelect(b, mode) {
     twSel = modSel = null;
-    if (inspectorView === 'arena') openInspector('properties');
+    if (inspectorView === 'board') openInspector('properties');
     if (mode === 'toggle') selectToggle(b.id);
     else if (mode === 'range') selectRange(b.id);
     else if (!selected.has(b.id)) selectSingle(b.id);
@@ -9037,11 +9688,11 @@ import { desktop, notify } from './desktop.js';
     const cards = openTweenCards.get(row.host) || new Set();
     for (const index of indices || [row.index]) cards.add(row.host.tws[index]);
     openTweenCards.set(row.host, cards);
-    if (row.host === state.arena) {
-      arenaSelected = true;
+    if (row.host === state.board) {
+      boardSelected = true;
       selected.clear();
     } else {
-      arenaSelected = false;
+      boardSelected = false;
       selected = new Set([row.host.id]);
       tlAnchorId = row.host.id;
     }
@@ -9065,7 +9716,7 @@ import { desktop, notify } from './desktop.js';
   /* 时间轴上就地编辑缓动 */
   const bezInputs = [...$('tw-pop-bez').querySelectorAll('input')];
   const bezPreset = $('bez-preset');
-  bezPreset.add(new Option('选择预设', ''));
+  bezPreset.add(new Option(msg('选择预设'), ''));
   BEZ_PRESETS.forEach(([label], index) => bezPreset.add(new Option(label, index)));
   bezPreset.onchange = () => {
     const curve = BEZ_PRESETS[Number(bezPreset.value)]?.[1];
@@ -9100,8 +9751,8 @@ import { desktop, notify } from './desktop.js';
     const host = row.host;
     const tw = twHostTws(host)[row.index];
     if (!tw) return;
-    $('tw-pop-title').textContent = (host === state.arena ? 'Arena' : host === state.camera ? '摄像机' : '#' + host.id) + ' · ' + tw.prop;
-    const props = host === state.arena ? TWQ_PROPS_ARENA : boneTweenProps(host);
+    $('tw-pop-title').textContent = (host === state.board ? msg('战斗框') : host === state.camera ? msg('摄像机') : '#' + host.id) + ' · ' + propertyName(host, tw.prop);
+    const props = host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host);
     $('tw-pop-fields').innerHTML = tweenFields(host, props, tw, true);
     bezInputs.forEach((input, i) => { input.value = twBez(tw)[i]; });
     renderBezierControls(tw);
@@ -9215,15 +9866,16 @@ import { desktop, notify } from './desktop.js';
       return;
     }
     if (hit.type === 'cameraBar') {
-      arenaSelected = false;
+      boardSelected = false;
       selected = new Set(['camera']);
       twSel = null;
       openInspector('properties');
       renderAll();
       return;
     }
-    if (hit.type === 'arenaBar') {
-      selectArenaInspector('arena');
+    if (hit.type === 'boardBar') {
+      if (p.x >= m.x0 && hasShapes(state.board)) seek(tlTimeAt(p.x, m));
+      selectBoardInspector('board');
       return;
     }
     if (hit.type === 'gutter') return;
@@ -9231,7 +9883,7 @@ import { desktop, notify } from './desktop.js';
       if (hit.bone === fallbackSoul) {
         /* 没有灵魂时点灵魂轨就是点默认红色灵魂：落成一条 0 帧的红灵魂再选中 */
         if (ensureDefaultSoul()) { save(); renderAll(); }
-        const first = state.bones.find(function (x) { return x.kind === 'soulRed' || x.kind === 'soulBlue'; });
+        const first = state.bones.find(function (x) { return soulKinds.includes(x.kind); });
         if (first) tlSelect(first, '');
       } else {
         tlSelect(hit.bone, '');
@@ -9480,7 +10132,7 @@ import { desktop, notify } from './desktop.js';
         const lane = Math.floor((p.y - TL_RULER) / TL_LANE);
         const r = rows[lane];
         let targetHost = null;
-        if (r && r.kind === 'bone' && r.host !== state.arena) targetHost = r.host;
+        if (r && r.kind === 'bone' && r.host !== state.board) targetHost = r.host;
         else if (r && r.kind === 'lane') {
           const tf2 = tlTimeAtF(p.x, m);
           const item = r.items.find(function (it) {
@@ -9693,7 +10345,7 @@ import { desktop, notify } from './desktop.js';
           renderAll();
           save();
         } else if (!d.moved && name === 'pointerup') {
-          arenaSelected = false;
+          boardSelected = false;
           twSel = null;
           const bones = d.row.soul
             ? state.bones.filter(isSoul).concat(emissionSchedule().soulCues)
@@ -9798,8 +10450,8 @@ import { desktop, notify } from './desktop.js';
               to.tws.push(tw);
               twSel = { key: twHostKey(to), index: to.tws.length - 1 };
               twOpenState[twHostKey(to)] = true;
-              if (to === state.arena) { arenaSelected = true; selected.clear(); }
-              else { arenaSelected = false; selected = new Set([to.id]); }
+              if (to === state.board) { boardSelected = true; selected.clear(); }
+              else { boardSelected = false; selected = new Set([to.id]); }
             }
           }
         }
@@ -9825,15 +10477,15 @@ import { desktop, notify } from './desktop.js';
     }
   });
 
-  /* 双击：缓动块 → 就地编辑；骨头条/Arena → 展开或收起缓动子轨 */
+  /* 双击：缓动块 → 就地编辑；骨头条/战斗框 → 展开或收起缓动子轨 */
   tlScroll.addEventListener('dblclick', function (e) {
 
     const p = tlPoint(e), m = tlMetrics();
     const hit = tlHit(p, m);
     if (hit.type === 'timelineMarker') { openTimelineMarker(hit.marker); return; }
     if (hit.type === 'laneLabel') { renameTrack(hit.row.soul ? 'soul' : hit.row.lane); return; }
-    if (p.x < m.x0 - 4 && (hit.type === 'arenaBar' || hit.type === 'cameraBar')) {
-      renameTrack(hit.type === 'arenaBar' ? 'arena' : 'camera');
+    if (p.x < m.x0 - 4 && (hit.type === 'boardBar' || hit.type === 'cameraBar')) {
+      renameTrack(hit.type === 'boardBar' ? 'board' : 'camera');
       return;
     }
     if (['fixedSoul', 'soulBoundary'].includes(hit.type) && state.bones.includes(hit.bone)) {
@@ -9858,12 +10510,12 @@ import { desktop, notify } from './desktop.js';
       twOpenState[key] = !twIsOpen(state.camera);
       if (twOpenState[key]) openInspector('tweens');
       renderAll();
-    } else if (hit.type === 'arenaBar' && hit.row) {
-      arenaSelected = true;
+    } else if (hit.type === 'boardBar' && hit.row) {
+      boardSelected = true;
       selected = new Set();
       twSel = null;
       const key = hit.row.key;
-      twOpenState[key] = !twIsOpen(state.arena);
+      twOpenState[key] = !twIsOpen(state.board);
       renderAll();
     }
   });
@@ -9903,7 +10555,7 @@ import { desktop, notify } from './desktop.js';
   window.addEventListener('resize', function () { applyTlHeight(false); drawTimeline(); });
 
   $('tl-play').addEventListener('click', function () { setPlaying(!playing); });
-  $('tl-arena-mask').addEventListener('change', draw);
+  $('tl-board-mask').addEventListener('change', draw);
   $('tl-zero').addEventListener('click', function () { setPlaying(false); seek(0); });
 
   /* 精确跳帧：输入帧号回车 */
@@ -9960,19 +10612,29 @@ import { desktop, notify } from './desktop.js';
   });
 
   /* ---------------- 导出 ---------------- */
+  // The native Begin Step integrates local coordinates before rotating them.
+  function instanceField(b, prop) {
+    if (b.follow && ['x', 'y', 'angle', 'hspeed', 'vspeed'].includes(prop)) return '_' + prop;
+    return boneMode(b).definition.parameters[prop]?.gmlInstanceProperty || prop;
+  }
+
   function boneCall(b) {
+    if (b.kind === 'bullet') return 'instance_create_depth(' + gmlNumber(b.x) + ', ' + gmlNumber(b.y) + ', 0, battle_bullet)';
     const mode = boneMode(b);
-    const { gml, optionalGmlParameters } = mode.definition;
+    const { gml } = mode.definition;
     const args = gml.arguments.slice(0, gml.editorExportCount).map(function (argument) {
-      const optional = optionalGmlParameters?.[argument];
-      if (optional) {
-        const value = optional.editorExportValue ?? optional.gmlDefault ?? optional.omitValue;
-        if (value !== undefined) return value;
+      // Bind instances after all spawns for this frame, including forward references.
+      if (argument === 'follow_target') return 'noone';
+      if (argument === 'follow_board') return b.follow && b.follow_board ? 1 : 0;
+      if (argument === 'point' && mode.pair && pairUsesAnchors(b)) return 1;
+      if (argument === 'point_at' && b.follow) return 0;
+      if (['follow_angle', 'follow_x', 'follow_y'].includes(argument) && (!b.follow || b.follow_board || b.follow_target)) {
+        return b.kind === 'arrow' ? 0 : 'noone';
       }
       const mapping = mode.argumentFields.get(argument);
-      if (!mapping) throw new Error(mode.definition.name + ' 缺少 GML 参数 ' + argument);
+      if (!mapping) throw new Error(mode.definition.name + msg(' 缺少 GML 参数 ') + argument);
       const [key, field] = mapping;
-      const value = zeroExportSpeed(b, key) ? 0 : twBase(b, key);
+      const value = key !== 'ringRotate' && zeroExportSpeed(b, key) ? 0 : twBase(b, key);
       if (field.gmlEncoding === '0/1') return value ? 1 : 0;
       if (field.type === 'boolean') return !!value;
       if (mode.pair?.[0] === key) return value + (b.gapCenterOffset ?? 0);
@@ -9983,42 +10645,94 @@ import { desktop, notify } from './desktop.js';
     }).join(', ') + ')';
   }
 
+  // UTEU's ELASTIC.IN_OUT tests the wrong half after shifting t. Its separate
+  // IN and OUT curves are valid. Two half-duration animations also work for odd lengths.
+  function nativeTween(target, prop, start, change, t) {
+    const call = (ease, from, delta, duration, delay) => 'Anim_Create(' + target + ', "' + prop + '", ANIM_TWEEN.' +
+      t.type + ', ANIM_EASE.' + ease + ', ' + from + ', ' + delta + ', ' + gmlNumber(duration) + ', ' + gmlNumber(delay) + ');';
+    if (t.type !== 'ELASTIC' || t.ease !== 'IN_OUT') return call(t.ease, start, change, t.dur, t.delay);
+    const half = Math.max(1, t.dur) / 2, delta = '((' + change + ') / 2)';
+    return call('IN', start, delta, half, t.delay) + ' ' +
+      call('OUT', '(' + start + ' + ' + delta + ')', delta, half, (t.delay || 0) + half);
+  }
+
   function exportBoneAnimations(b, name) {
     const mode = boneMode(b);
     const exclusive = exclusiveProps(b);
     let code = '';
     const write = function (target, prop, start, change, t) {
-      code += '\tAnim_Create(' + target + ', "' + prop + '", ANIM_TWEEN.' + t.type +
-        ', ANIM_EASE.' + t.ease + ', ' + start + ', ' + change + ', ' + gmlNumber(t.dur) + ', ' + gmlNumber(t.delay) + ');\n';
+      code += '\t' + nativeTween(target, prop, start, change, t) + '\n';
     };
     if (b.kind === 'circle') {
+      code += '\t' + name + '.duration = ' + gmlNumber(b.duration) + ';\n';
       code += '\t' + name + '.rott = ' + gmlNumber(boneParam(b, 'phase')) + ';\n';
       for (const prop of ['hspeed', 'vspeed']) {
         if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
       }
     }
-    if ((b.kind === 'arrow' || b.kind === 'solid') && b.duration >= 0) {
-      code += '\t' + name + '.alarm[0] = ' + gmlNumber(Math.max(1, b.duration)) + ';\n';
+    if (b.kind === 'bullet') {
+      const sprite = b.gmlAsset || 'spr_default';
+      if (!/^[A-Za-z_]\w*$/.test(sprite)) throw new Error(msg('精灵或函数名无效') + ' #' + b.id);
+      const fields = { sprite_index: 'asset_get_index("' + sprite + '")', type: b.type, out: +b.out,
+        angle: b.angle, _angle: b.angle, rotate: zeroExportSpeed(b, 'rotate') ? 0 : b.rotate,
+        auto_destroy: +b.auto_destroy, duration: b.duration, follow: +b.follow, follow_board: +b.follow_board,
+        follow_x: b.follow_x, follow_y: b.follow_y, follow_angle: b.follow_angle, point_at: b.follow ? 0 : b.point_at,
+        image_xscale: twBase(b, 'scaleX'), image_yscale: twBase(b, 'scaleY'),
+        image_index: twBase(b, 'spriteFrame'), image_speed: twBase(b, 'spriteSpeed') };
+      for (const [key, value] of Object.entries(fields)) {
+        code += '\t' + name + '.' + key + ' = ' + (key === 'sprite_index' ? value : gmlNumber(Number(value))) + ';\n';
+      }
+      for (const prop of ['hspeed','vspeed']) {
+        if (!zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+      }
+    }
+    if (['circle', 'solid'].includes(b.kind) && b.auto_destroy) code += '\t' + name + '.auto_destroy = true;\n';
+    if (b.kind === 'arrow') {
+      // bone_arrow overrides Draw, so the base bullet's angle code never runs.
+      if (!boneParam(b, 'point')) code += '\twith (' + name + ') { for (var _i = 0; _i < 3; _i++) b[_i].point = 0; }\n';
+      if (b.follow || b.point_at || b.rotate || b.tws?.some(t => t.prop === 'rotate') || b.mods?.some(m => m.prop === 'rotate')) {
+        code += '\t' + name + '._last_x = ' + name + '.x; ' + name + '._last_y = ' + name + '.y;\n' +
+          '\t' + name + '.path_function = method(' + name + ', function() {\n' +
+          '\t\tif (follow) { _angle += rotate; angle = _angle + follow_angle; } else {\n' +
+          '\t\t\tif (point_at && (x != _last_x || y != _last_y)) angle = point_direction(_last_x, _last_y, x, y) + angle_offset; _last_x = x; _last_y = y;\n' +
+          '\t\t\tangle += rotate;\n\t\t}\n\t});\n';
+      }
     }
     const supported = new Set(boneTweenProps(b).map(function ([key]) { return key; }));
     const targets = mode.pair ? [name + '[0]', name + '[1]'] : [name];
     for (const [index, target] of targets.entries()) {
+      if (b.alpha !== undefined && b.alpha !== 1 && mode.definition.parameters.alpha) {
+        code += '\t' + target + '.image_alpha = ' + gmlNumber(clamp(b.alpha, 0, 1)) + ';\n';
+      }
+      if (b.angle_offset !== undefined && b.angle_offset !== 180) {
+        code += '\t' + target + '.angle_offset = ' + gmlNumber(b.angle_offset) + ';\n';
+      }
+      if (b.path_function && supportsPath(b)) {
+        if (!/^[A-Za-z_]\w*$/.test(b.path_function)) throw new Error(msg('精灵或函数名无效') + ' #' + b.id);
+        code += '\t' + target + '.path_function = method(' + target + ', ' + b.path_function + ');\n';
+      }
+      if (b.disposable && mode.definition.parameters.disposable) code += '\t' + target + '.disposable = true;\n';
       if ((mode.edge || mode.pair) && b.emissionAngle) {
-        code += '\t' + target + '.angle += ' + gmlNumber(b.emissionAngle) + ';\n';
+        code += '\t' + target + '.' + instanceField(b, 'angle') + ' += ' + gmlNumber(b.emissionAngle) + ';\n';
       }
       if (mode.pair) {
-        const [axis, low, high] = mode.pair;
+        const [axis] = mode.pair;
         const prop = axis === 'x' ? 'hspeed' : 'vspeed';
         if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
         if (pairUsesAnchors(b)) {
-          const edge = index === 0 ? ' - battle_board.' + low : ' + battle_board.' + high;
-          code += '\t' + target + '.point = 1;\n';
-          code += '\t' + target + '.' + axis + ' = battle_board.' + axis + edge + ';\n';
+          // Both edge constructors already place point=1 at the board boundary.
           if (b.gapLocked === false) {
             const key = PAIR_LENGTH_KEYS[index];
             const length = b[key] === undefined ? 'max(0, ' + target + '.length)' : gmlNumber(twBase(b, key));
             code += '\t' + target + '.length = ' + length + ';\n';
           }
+        }
+      }
+      if (b.follow) {
+        for (const prop of ['hspeed', 'vspeed']) {
+          // Create ran before the constructor assigned speed. Seed the local accumulator explicitly.
+          code += '\t' + target + '._' + prop + ' = ' + gmlNumber(zeroExportSpeed(b, prop) ? 0 : twBase(b, prop)) + ';\n';
+          code += '\t' + target + '.' + prop + ' = 0;\n';
         }
       }
       for (const t of b.tws || []) {
@@ -10047,7 +10761,7 @@ import { desktop, notify } from './desktop.js';
           }
           continue;
         }
-        const prop = mode.definition.parameters[t.prop]?.gmlInstanceProperty || t.prop;
+        const prop = instanceField(b, t.prop);
         const start = twStart(b, t);
         if (mode.pair && ['x', 'y', 'angle'].includes(t.prop)) {
           const shift = start - twBase(b, t.prop);
@@ -10092,19 +10806,54 @@ import { desktop, notify } from './desktop.js';
           frames.push('if (' + age + ' == 0) ' + offset + ' = ' + target + '.' + prop + ' - ' + gmlNumber(twBase(bone, prop)) + ';');
         }
         if (exclusiveProps(bone).has(prop)) continue;
-        frames.push(target + '.' + prop + ' = ' + sample(axis) + (pair ? ' + ' + offset : '') + ';');
+        frames.push(target + '.' + instanceField(bone, prop) + ' = ' + sample(axis) + (pair ? ' + ' + offset : '') + ';');
       }
       ['hspeed', 'vspeed'].forEach((prop, axis) => {
         if (zeroExportSpeed(bone, prop)) return;
-        frames.push(target + '.' + prop + ' = (' + age + ' == ' + duration + ' ? ' +
-          sample(axis + 2) + ' * global.delta_time_factor : 0);');
+        frames.push(target + '.' + instanceField(bone, prop) + ' = (' + age + ' == ' + duration + ' ? ' +
+          sample(axis + 2) + (bone.follow ? '' : ' * global.delta_time_factor') + ' : 0);');
       });
       frames.push('}');
     }
     frames.push('}');
   }
 
-  function exportSpecialObject(b, name, firstSoul) {
+  // UTEU resets alarm[0] every Begin Step for non-following bullets. Keep a
+  // handle in the turn and expire it on the same timeline as the preview.
+  // GB manages its own charge, fire and retreat unless explicitly trimmed.
+  function bulletEndFrame(b) {
+    if (specialKinds.has(b.kind) && !['platform', 'boneWall', 'roundWall', 'guardArrow'].includes(b.kind) &&
+        !(b.kind === 'blaster' && b.timelineCut)) return null;
+    const life = objectLifespan(b);
+    return Number.isFinite(life) ? b.time + Math.max(1, life) : null;
+  }
+
+  function copyChildAlpha(b) {
+    return ['arrow', 'solid', 'circle'].includes(b.kind) &&
+      ((b.alpha ?? 1) !== 1 || b.tws?.some(t => t.prop === 'alpha') || b.mods?.some(m => m.prop === 'alpha'));
+  }
+
+  function exportChildUpdates(b, frames) {
+    const name = '_bone_' + b.id;
+    if (b.kind === 'guardArrow') frames.push('if (time >= ' + b.time + ' && instance_exists(' + name + ')) ' + name + '.image_angle = ' + name + '._direction;');
+    if (!copyChildAlpha(b)) return;
+    const [count, child] = {
+      circle: ['enable ? array_length(bone) : 0', 'bone[_i]'],
+      arrow: ['array_length(b)', 'b[_i]'],
+      solid: ['array_length(edge_list)', 'edge_list[_i][2]']
+    }[b.kind];
+    frames.push('if (time >= ' + b.time + ' && instance_exists(' + name + ')) with (' + name + ') {',
+      '  for (var _i = 0; _i < (' + count + '); _i++) {',
+      '    var _child = ' + child + ';',
+      '    if (instance_exists(_child)) _child.image_alpha = image_alpha;', '  }', '}');
+  }
+
+  function needsBulletHandle(b) {
+    return bulletEndFrame(b) !== null || exclusiveProps(b).size || b.templateMotion || hasPoseParent(b) ||
+      copyChildAlpha(b) || b.kind === 'guardArrow' || !!b.follow;
+  }
+
+  function exportSpecialObject(b, name, firstSoul, textureObject) {
     const { x, y, kind } = b;
     const args = (values) => values.map((value) => typeof value === 'number' ? gmlNumber(value) : String(value)).join(', ');
     if (kind === 'camera') {
@@ -10121,23 +10870,23 @@ import { desktop, notify } from './desktop.js';
     }
     if (kind === 'soulGravity') {
       const direction = { 0: 'RIGHT', 90: 'UP', 180: 'LEFT', 270: 'DOWN' }[b.gravityDir] || 'DOWN';
-      return '\tBlueSoulControl(DIR.' + direction + ', ' + gmlNumber(b.impactSpeed ?? 10) + ');\n';
+      return '\tBlueSoulControl(DIR.' + direction + ', ' + gmlNumber(b.impactSpeed ?? 10) + ');\n' +
+        '\twith (battle_soul_blue) { ' + setupSoul(b, gmlNumber) + '}\n';
     }
     if (isSoul(b)) {
-      const object = kind === 'soulBlue' ? 'battle_soul_blue' : 'battle_soul_red';
+      const object = 'battle_soul_' + kind.slice(4).toLowerCase();
       const posTws = (b.tws || []).filter(t => t && (t.prop === 'x' || t.prop === 'y'));
       /* 只有第一条灵魂或勾选「切换时定位」才写死坐标；否则沿用运行时位置，接上一段继续走 */
       const pinPosition = firstSoul || Boolean(b.resetPosition);
       const position = pinPosition ? 'x = ' + gmlNumber(x) + '; y = ' + gmlNumber(y) + '; ' : '';
-      const setup = position + (b.followBoard ? 'follow_board = true; ' : '');
+      const setup = position + (b.followBoard ? 'follow_board = true; ' : '') + setupSoul(b, gmlNumber);
       const anims = posTws.map(function (t) {
         const explicit = typeof t.from === 'number';
         const start = explicit ? gmlNumber(t.from)
           : pinPosition ? gmlNumber(twStart(b, t)) : t.prop;
         const change = explicit ? gmlNumber(t.to - t.from)
           : pinPosition ? gmlNumber(t.to - twStart(b, t)) : '(' + gmlNumber(t.to) + ' - ' + t.prop + ')';
-        return 'Anim_Create(id, "' + t.prop + '", ANIM_TWEEN.' + t.type + ', ANIM_EASE.' + t.ease + ', ' +
-          start + ', ' + change + ', ' + gmlNumber(t.dur) + ', ' + gmlNumber(t.delay) + ');';
+        return nativeTween('id', t.prop, start, change, t);
       }).join(' ');
       if (kind === 'soulBlue') {
         const direction = b.gravityDir ?? 270;
@@ -10165,10 +10914,24 @@ import { desktop, notify } from './desktop.js';
         '\t\twith (battle_soul) { ' + anims + ' }\n' +
         '\t}\n';
     }
+    if (kind === 'roundWall') {
+      const call = 'Battle_MakeBoneWallRound(' + args([b.rotate, b.radius, b.type, b.pause, b.duration]) + ')';
+      return '\t' + (needsBulletHandle(b) ? name + ' = ' : '') + call + ';\n';
+    }
+    if (kind === 'guardArrow') {
+      return '\t' + (needsBulletHandle(b) ? '' : 'var ') + name + ' = instance_create_depth(battle_soul.x, battle_soul.y, 0, battle_bullet_arrow);\n' +
+        '\twith (' + name + ') {\n\t\t_distance = ' + gmlNumber(b.distance) + '; range = ' + gmlNumber(b.range) + ';\n' +
+        '\t\t_speed = ' + gmlNumber(b.arrowSpeed) + '; _direction = ' + gmlNumber(b.approach) + '; _dir = _direction;\n' +
+        '\t\ttype = ' + gmlNumber(b.type) + '; image_index = type ? 2 : 0; image_speed = 0; duration = ' + gmlNumber(b.duration) + '; processed = true;\n' +
+        '\t\tx += lengthdir_x(_distance, _direction); y += lengthdir_y(_distance, _direction); image_angle = _direction;\n\t}\n';
+    }
     if (kind === 'boneWall') {
       const side = ['Bottom', 'Left', 'Right', 'Top'][b.side] || 'Bottom';
       const call = 'Battle_MakeBoneWall' + side + '(' + args([b.pause, b.length, b.duration, b.type, b.followBoard]) + ')';
-      return '\t' + (b.timelineCut || hasPoseParent(b) ? name + ' = ' : '') + call + ';\n';
+      // The four wall helpers fill the caller's b[1..n]. Isolate each wall
+      // so that simultaneous walls never overwrite one another's handles.
+      return '\tvar _saved_b_' + b.id + ' = variable_instance_get(id, "b");\n\tb = [];\n' +
+        '\t' + (needsBulletHandle(b) ? name + ' = ' : '') + call + ';\n\tb = _saved_b_' + b.id + ';\n';
     }
     if (kind === 'blaster') {
       const value = (key) => twBase(b, key);
@@ -10177,10 +10940,10 @@ import { desktop, notify } from './desktop.js';
       const stay = value('releaseStay');
       if (!stay && !b.timelineCut && !hasPoseParent(b)) return '\t' + call + ';\n';
       return '\t' + (b.timelineCut || hasPoseParent(b) ? '' : 'var ') + name + ' = ' + call + ';\n' +
-        (stay ? '\t' + name + '.time_release_stay = ' + gmlNumber(stay) + ';\n' : '');
+        (stay ? '\t' + name + '.time_stay = ' + gmlNumber(stay) + ';\n' : '');
     }
     if (kind === 'platform') {
-      return '\t' + (exclusiveProps(b).size || b.templateMotion ? '' : 'var ') + name + ' = Battle_MakePlatform(' +
+      return '\t' + (needsBulletHandle(b) ? '' : 'var ') + name + ' = Battle_MakePlatform(' +
         args([x, y, b.length, b.angle, zeroExportSpeed(b, 'hspeed') ? 0 : b.hspeed,
         zeroExportSpeed(b, 'vspeed') ? 0 : b.vspeed, b.sticky, b.bounce, b.duration, !!b.auto_destroy]) + ');\n' + exportBoneAnimations(b, name);
     }
@@ -10195,8 +10958,14 @@ import { desktop, notify } from './desktop.js';
       return code + '\tif (audio_exists(' + asset + ')) { ' + play + ' audio_sound_set_track_position(' +
         handle + ', ' + gmlNumber(offset / 60) + '); }\n';
     }
-    code += '\tif (sprite_exists(' + asset + ')) {\n';
-    code += '\t\tvar ' + name + ' = Sprite_Create(0, ' + args([x, y, asset, b.scale, b.scale, b.angle]) + ');\n';
+    const helper = name + '_helper';
+    code += '\tvar ' + helper + ' = asset_get_index("' + textureObject + '");\n';
+    code += '\tif (sprite_exists(' + asset + ') && object_exists(' + helper + ')) {\n';
+    code += '\t\tvar ' + name + ' = instance_create_depth(' + args([x, y, 0, helper]) + ');\n';
+    code += '\t\t' + name + '.sprite_index = ' + asset + ';\n';
+    code += '\t\t' + name + '.image_xscale = ' + gmlNumber(b.scale) + ';\n';
+    code += '\t\t' + name + '.image_yscale = ' + gmlNumber(b.scale) + ';\n';
+    code += '\t\t' + name + '.image_angle = ' + gmlNumber(b.angle) + ';\n';
     code += '\t\t' + handle + ' = ' + name + ';\n';
     if (b.hspeed && !zeroExportSpeed(b, 'hspeed')) code += '\t\t' + name + '.hspeed = ' + gmlNumber(b.hspeed) + ' * global.delta_time_factor;\n';
     if (b.vspeed && !zeroExportSpeed(b, 'vspeed')) code += '\t\t' + name + '.vspeed = ' + gmlNumber(b.vspeed) + ' * global.delta_time_factor;\n';
@@ -10210,6 +10979,7 @@ import { desktop, notify } from './desktop.js';
 
   function exclusiveProps(host) {
     const props = new Set((host.mods || []).map(mod => mod.prop));
+    if (host.kind === 'circle' && (host.ringRotate || props.has('ringRotate') || host.tws?.some(t => t.prop === 'ringRotate'))) props.add('angle');
     if (host.loopEdgeOffset) props.add(boneMode(host).edge[0]);
     if (hasPoseParent(host) && supportsPresetPose(host)) {
       for (const key of ['x', 'y', host.kind === 'solid' ? 'angleZ' : 'angle']) props.add(key);
@@ -10233,8 +11003,10 @@ import { desktop, notify } from './desktop.js';
   }
 
   function exportSpeed(host, prop) {
-    if (host.kind === 'solid' && prop === 'angleZ') return 'rotateZ';
-    if (host === state.arena || host.kind === 'camera' || (host.kind === 'circle' && prop === 'angle')) return null;
+    if (host.kind === 'solid' && ['angleX', 'angleY', 'angleZ'].includes(prop)) return 'rotate' + prop.at(-1);
+    if (host.kind === 'circle' && prop === 'phase') return 'rotate';
+    if (host.kind === 'circle' && prop === 'angle') return 'ringRotate';
+    if (host === state.board || host.kind === 'camera') return null;
     return Object.hasOwn(MOD_SPEED, prop) ? MOD_SPEED[prop] : null;
   }
 
@@ -10276,7 +11048,10 @@ import { desktop, notify } from './desktop.js';
       } else {
         const type = TWQ_TYPES.includes(tw.type) ? tw.type : 'LINEAR';
         const ease = TWQ_EASES.includes(tw.ease) ? tw.ease : 'IN';
-        lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.' + type + ', ANIM_EASE.' + ease + ', ' + p + ');');
+        if (type === 'ELASTIC' && ease === 'IN_OUT') {
+          lines.push('  ' + p + ' = ' + p + ' < 0.5 ? Anim_GetValue(ANIM_TWEEN.ELASTIC, ANIM_EASE.IN, 2 * ' + p + ') / 2' +
+            ' : 0.5 + Anim_GetValue(ANIM_TWEEN.ELASTIC, ANIM_EASE.OUT, 2 * ' + p + ' - 1) / 2;');
+        } else lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.' + type + ', ANIM_EASE.' + ease + ', ' + p + ');');
       }
       const start = twStart(host, tw, baseOnly);
       lines.push('  ' + value + ' = ' + gmlNumber(start) + ' + (' + gmlNumber(tw.to - start) + ') * ' + p + ';', '}');
@@ -10326,7 +11101,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function modExportTag(host, mod) {
-    return '_r' + (host === state.arena ? 'ar' : 'b' + host.id) + '_' + mod.id;
+    return '_r' + (host === state.board ? 'ar' : 'b' + host.id) + '_' + mod.id;
   }
 
   function emitMods(lines, host, prop, dt, dest) {
@@ -10343,13 +11118,13 @@ import { desktop, notify } from './desktop.js';
         let temporaryCount = 0;
         raw = gmlFormula(parseFormula(mod.expr).ast, name => {
           if (name === 't') return t;
-          if (name === 'time') return host === state.arena ? dt : '(' + dt + ' + ' + host.time + ')';
+          if (name === 'time') return host === state.board ? dt : '(' + dt + ' + ' + host.time + ')';
           if (name === 'pi') return 'pi';
           if (name === 'e') return gmlNumber(Math.E);
           if (references.has(name)) return references.get(name);
-          if (Object.hasOwn(ARENA_ALIAS, name)) {
-            const value = emitTweenBase(lines, state.arena, ARENA_ALIAS[name],
-              host === state.arena ? dt : '(' + dt + ' + ' + host.time + ')', tag + '_ref' + references.size).value;
+          if (Object.hasOwn(BOARD_ALIAS, name)) {
+            const value = emitTweenBase(lines, state.board, BOARD_ALIAS[name],
+              host === state.board ? dt : '(' + dt + ' + ' + host.time + ')', tag + '_ref' + references.size).value;
             references.set(name, value);
             return value;
           }
@@ -10393,7 +11168,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function modulationHandles(host) {
-    if (host === state.arena) return ['battle_board'];
+    if (host === state.board) return ['battle_board'];
     if (host === state.camera) return ['camera'];
     if (host.kind === 'texture') return ['__animora_media[$ "' + host.id + '"]'];
     const name = '_bone_' + host.id;
@@ -10504,7 +11279,7 @@ import { desktop, notify } from './desktop.js';
       init.push(table + ' = [' + poses.join(', ') + '];');
       frames.push('if (time >= ' + first + ' && instance_exists(' + name + ')) {',
         'var _gb_pose = ' + table + '[min(' + (poses.length - 1) + ', time - ' + first + ')];',
-        name + '.x = _gb_pose[0]; ' + name + '.y = _gb_pose[1]; ' + name + '.angle = _gb_pose[2];', '}');
+        name + '.blaster.x = _gb_pose[0]; ' + name + '.blaster.y = _gb_pose[1]; ' + name + '.blaster.image_angle = _gb_pose[2];', '}');
       return;
     }
     frames.push('if (time >= ' + host.time + ' && is_array(' + name + ')) {');
@@ -10528,7 +11303,7 @@ import { desktop, notify } from './desktop.js';
     const bindings = new Map();
     const parents = new Set(objects.map(b => b.presetModHost).filter(Boolean));
     for (const parent of parents) emitPresetMods(init, frames, parent);
-    for (const host of [state.arena, state.camera, ...objects]) {
+    for (const host of [state.board, state.camera, ...objects]) {
       if (hasPoseParent(host) && ['boneWall', 'blaster'].includes(host.kind)) {
         exportSpecialBinding(init, frames, host, bindings);
         continue;
@@ -10536,18 +11311,18 @@ import { desktop, notify } from './desktop.js';
       const props = exclusiveProps(host);
       if (host.templateMotion) emitTemplateMotion(init, frames, host);
       if (!props.size && !host.templateMotion) continue;
-      const isArena = host === state.arena;
-      const key = isArena ? 'ar' : 'b' + host.id;
+      const isBoard = host === state.board;
+      const key = isBoard ? 'ar' : 'b' + host.id;
       const dt = '_mod_dt_' + key;
       const handles = modulationHandles(host);
       const pair = handles.length === 2;
-      if (!isArena && host !== state.camera && host.kind !== 'texture') init.push('_bone_' + host.id + ' = noone;');
+      if (!isBoard && host !== state.camera && host.kind !== 'texture') init.push('_bone_' + host.id + ' = noone;');
       if (!props.size) continue;
       initRandomMods(init, host);
       const poseWrites = {};
       const exists = pair ? 'is_array(_bone_' + host.id + ')' :
         (host.kind === 'texture' ? '!is_undefined(' + handles[0] + ') && ' : '') + 'instance_exists(' + handles[0] + ')';
-      frames.push('if (' + (isArena ? 'instance_exists(battle_board)' : 'time >= ' + host.time + ' && ' + exists) + ') {',
+      frames.push('if (' + (isBoard ? 'instance_exists(battle_board)' : 'time >= ' + host.time + ' && ' + exists) + ') {',
         'var ' + dt + ' = time - ' + twHostStart(host) + ';');
       if (hasPoseParent(host)) exportBinding(init, frames, host, bindings);
       for (const prop of props) {
@@ -10583,15 +11358,20 @@ import { desktop, notify } from './desktop.js';
           frames.push('if (!' + base.active + ') ' + base.value + ' += ' + acc + ' - ' + atEnd + ';');
         }
         emitMods(frames, host, prop, dt, base.value);
-        const field = isArena ? prop : boneMode(host).definition.parameters[prop]?.gmlInstanceProperty || prop;
-        if (!isArena && boneMode(host).edge?.[0] === prop) {
+        const field = isBoard ? prop : instanceField(host, prop);
+        if (!isBoard && boneMode(host).edge?.[0] === prop) {
           const offset = tag + '_spawn_offset';
           init.push(offset + ' = 0;');
           frames.push('if (' + dt + ' == 0) ' + offset + ' = ' + handles[0] + '.' + field + ' - (' +
             gmlNumber(twBase(host, prop) - (host.loopEdgeOffset ?? 0)) + ');', base.value + ' += ' + offset + ';');
         }
         const value = prop === 'length' ? 'max(1, ' + base.value + ')' :
-          ['hspeed', 'vspeed'].includes(prop) ? base.value + ' * global.delta_time_factor' : base.value;
+          prop === 'alpha' ? 'clamp(' + base.value + ', 0, 1)' :
+          !host.follow && ['hspeed', 'vspeed'].includes(prop) ? base.value + ' * global.delta_time_factor' : base.value;
+        if (host.kind === 'texture' && prop === 'scale') {
+          frames.push(handles[0] + '.image_xscale = ' + value + ';', handles[0] + '.image_yscale = ' + value + ';');
+          continue;
+        }
         if (host === state.camera || host.presetModHost || hasPoseParent(host)) poseWrites[prop] = { field, value };
         else for (const handle of handles) {
           frames.push((pair ? 'if (instance_exists(' + handle + ')) ' : '') + handle + '.' + field + ' = ' + value + ';');
@@ -10613,24 +11393,27 @@ import { desktop, notify } from './desktop.js';
   }
 
   function validateMods(objects) {
-    for (const host of [state.arena, state.camera, ...objects]) {
+    for (const host of [state.board, state.camera, ...objects]) {
       for (const mod of host.mods || []) {
         if (mod.kind !== 'formula') continue;
         const { err } = parseFormula(mod.expr);
-        if (err) throw new Error((host === state.arena ? 'Arena' : '骨头 #' + host.id) + ' · ' + mod.prop + '：' + err);
+        if (err) throw new Error((host === state.board ? msg('战斗框') : msg('骨头 #') + host.id) + ' · ' + propertyName(host, mod.prop) + '：' + err);
       }
     }
   }
 
-  function buildExport() {
+  function projectStem() { return suggestName($('export-name').value); }
+
+  function buildScene(stem) {
+    const { texture } = resourceNames(stem);
     syncBoundAudioTimes();
     emissionCache = null;
     const schedule = emissionSchedule();
     if (schedule.errors.size) {
       const [id, error] = schedule.errors.entries().next().value;
-      throw new Error((OBJECT_LABELS[boneById(id)?.kind] || '对象') + ' #' + id + '：' + error);
+      throw new Error((OBJECT_LABELS[boneById(id)?.kind] || msg('对象')) + ' #' + id + '：' + error);
     }
-    const a = state.arena;
+    const a = state.board;
     const embedded = new Map(schedule.soulCues.map(cue => [cue.time, cue]));
     const objects = state.bones.filter(b =>
       !b.repeatEffect && !isEmitter(b) && !['presetInstance', 'parent', 'loop'].includes(b.kind) && (!isSoul(b) || !embedded.has(b.time)))
@@ -10638,25 +11421,35 @@ import { desktop, notify } from './desktop.js';
     const emitterIds = new Set(schedule.shots.map(shot => shot.emissionSource));
     validateMods(objects.concat(state.bones.filter(b => b.kind === 'presetInstance'),
       projectEmitters().filter(emitter => emitterIds.has(emitter.id))));
+    const byId = new Map(objects.map(b => [b.id, b]));
+    const links = new Map();
+    const persistent = new Set();
+    for (const b of objects) {
+      if (!b.follow || b.follow_board || !b.follow_target) continue;
+      const target = byId.get(followInstance(b)?.id);
+      if (b.follow_target !== -1) {
+        if (!canFollowTarget(target, b)) throw new Error(msg('跟随目标不可用') + ' #' + b.id);
+        if (bindingWouldCycle(b, target)) throw new Error(msg('跟随目标形成循环') + ' #' + b.id);
+        persistent.add(target);
+      }
+      if (!links.has(b.time)) links.set(b.time, []);
+      const reference = target ? '_bone_' + target.id : 'battle_soul';
+      for (const handle of modulationHandles(b)) links.get(b.time).push(handle + '.follow_target = ' + reference + ';');
+    }
     const modulation = exportModulation(objects);
+    for (const b of objects) exportChildUpdates(b, modulation.frames);
+    const media = objects.filter(isMediaObject).map(b => ({ id: b.id, kind: b.kind,
+      name: b.gmlAsset || b.assetName?.replace(/\.[^.]+$/, '') || '' }));
     let out = '';
-    out += '/// ============================================================\n';
-    out += '/// 骨头布局（UTEU-Bullet Editor 导出）\n';
-    out += '/// 用法：粘贴到回合对象（turn_xxx）的 Step_0.gml 中\n';
-    out += '/// 分辨率 640×480，坐标原点在左上角\n';
-    out += '/// 缓动：Anim_Create(骨头实例, "属性", ANIM_TWEEN.xx, ANIM_EASE.xx, start, change, frames, delay)\n';
-    out += '///   start 为缓动初始值（编辑器里可单独指定），change = 目标值 - 初始值\n';
-    out += '///   速度缓动会在一段时间内改变生成速度，位移由引擎按帧累加\n';
-    out += '/// 框缓动：Anim_Create(battle_board, "x"/"y"/"up"/"down"/"left"/"right", ...)，从 0 帧起算\n';
-    out += '/// ============================================================\n\n';
-
     out += 'if (time == 0)\n{\n';
     if (objects.some(isMediaObject)) out += '\t__animora_media = {};\n';
     for (const line of modulation.init) out += '\t' + line + '\n';
     for (const b of objects) {
-      if (b.timelineCut && !exclusiveProps(b).size && !b.templateMotion) out += '\t_bone_' + b.id + ' = noone;\n';
+      if ((needsBulletHandle(b) || persistent.has(b)) && !exclusiveProps(b).size && !b.templateMotion && !hasPoseParent(b)) {
+        out += '\t_bone_' + b.id + ' = noone;\n';
+      }
     }
-    out += '\t// —— Arena 初始化 ——\n';
+    out += '\t// —— 战斗框 初始化 ——\n';
     out += '\t// 中心 (' + gmlNumber(a.x) + ', ' + gmlNumber(a.y) + ')，半宽 ' + gmlNumber(a.left) + '/' + gmlNumber(a.right) +
       '，半高 ' + gmlNumber(a.up) + '/' + gmlNumber(a.down) + '\n';
     out += '\tbattle_board.x = ' + gmlNumber(a.x) + ';\n';
@@ -10667,17 +11460,18 @@ import { desktop, notify } from './desktop.js';
     for (const tw of state.camera.tws) {
       if (cameraExclusive.has(tw.prop)) continue;
       const from = twStart(state.camera, tw);
-      out += '\tAnim_Create(camera, "' + tw.prop + '", ANIM_TWEEN.' + tw.type + ', ANIM_EASE.' + tw.ease +
-        ', ' + gmlNumber(from) + ', ' + gmlNumber(tw.to - from) + ', ' + gmlNumber(tw.dur) + ', ' + gmlNumber(tw.delay) + ');\n';
+      out += '\t' + nativeTween('camera', tw.prop, gmlNumber(from), gmlNumber(tw.to - from), tw) + '\n';
     }
     out += '\tBattle_SetBoardSize(' + gmlNumber(a.up) + ', ' + gmlNumber(a.down) + ', ' + gmlNumber(a.left) + ', ' + gmlNumber(a.right) + ', 0);\n';
-    const arenaExclusive = exclusiveProps(a);
+    const boardExclusive = exclusiveProps(a);
     (a.tws || []).forEach(function (tq) {
-      if (arenaExclusive.has(tq.prop)) return;
+      if (boardExclusive.has(tq.prop)) return;
       const st = twStart(a, tq);
-      out += '\tAnim_Create(battle_board, "' + tq.prop + '", ANIM_TWEEN.' + tq.type + ', ANIM_EASE.' + tq.ease +
-        ', ' + gmlNumber(st) + ', ' + gmlNumber(tq.to - st) + ', ' + gmlNumber(tq.dur) + ', ' + gmlNumber(tq.delay) + ');\n';
+      out += '\t' + nativeTween('battle_board', tq.prop, gmlNumber(st), gmlNumber(tq.to - st), tq) + '\n';
     });
+    if (!objects.some(b => isSoul(b) && b.time === 0)) {
+      out += exportSpecialObject({ ...fallbackSoul, x: a.x, y: a.y }, '', true);
+    }
     out += '}\n';
 
     const frames = new Map();
@@ -10687,21 +11481,23 @@ import { desktop, notify } from './desktop.js';
       if (audioEnd !== null && audioEnd <= bone.time) continue;
       if (!frames.has(bone.time)) frames.set(bone.time, []);
       frames.get(bone.time).push(bone);
-      if (audioEnd !== null || bone.timelineCut || (bone.kind === 'texture' && bone.duration >= 0)) {
-        const end = audioEnd ?? bone.time + Math.max(1, bone.timelineCut ?? bone.duration);
+      const end = audioEnd ?? (bone.kind === 'texture' && bone.duration >= 0
+        ? bone.time + Math.max(1, bone.duration) : bulletEndFrame(bone));
+      if (end !== null) {
         if (!endings.has(end)) endings.set(end, []);
         endings.get(end).push(bone);
       }
     }
-    let firstSoul = true;
+    let firstSoul = objects.some(b => isSoul(b) && b.time === 0);
     for (const t of [...new Set([...frames.keys(), ...endings.keys()])].sort((x, y) => x - y)) {
       out += '\nif (time == ' + t + ')\n{\n';
       for (const b of endings.get(t) || []) {
-        if (b.timelineCut && !isMediaObject(b)) {
+        if (!isMediaObject(b)) {
           const handle = '_bone_' + b.id;
-          if (b.kind === 'boneWall') {
+          if (b.kind === 'boneWall' || boneMode(b).pair) {
+            const first = b.kind === 'boneWall' ? 1 : 0;
             out += '\tif (is_array(' + handle + ')) {\n' +
-              '\t\tfor (var _cut_i = 1; _cut_i < array_length(' + handle + '); _cut_i++) {\n' +
+              '\t\tfor (var _cut_i = ' + first + '; _cut_i < array_length(' + handle + '); _cut_i++) {\n' +
               '\t\t\tif (instance_exists(' + handle + '[_cut_i])) instance_destroy(' + handle + '[_cut_i]);\n\t\t}\n\t}\n';
           } else out += '\tif (instance_exists(' + handle + ')) instance_destroy(' + handle + ');\n';
           continue;
@@ -10715,11 +11511,11 @@ import { desktop, notify } from './desktop.js';
       function spawn(b) {
         const name = '_bone_' + b.id;
         if (specialKinds.has(b.kind)) {
-          const code = exportSpecialObject(b, name, firstSoul);
+          const code = exportSpecialObject(b, name, firstSoul, texture);
           if (isSoul(b)) firstSoul = false;
           return code;
         }
-        return '\t' + (exclusiveProps(b).size || b.templateMotion || b.timelineCut ? '' : 'var ') + name + ' = ' + boneCall(b) + ';\n' +
+        return '\t' + (needsBulletHandle(b) || persistent.has(b) ? '' : 'var ') + name + ' = ' + boneCall(b) + ';\n' +
           exportBoneAnimations(b, name);
       }
       for (const b of frames.get(t) || []) {
@@ -10736,6 +11532,7 @@ import { desktop, notify } from './desktop.js';
         });
         out += '\t\t}\n\t}\n';
       }
+      for (const line of links.get(t) || []) out += '\t' + line + '\n';
       out += '}\n';
     }
 
@@ -10744,8 +11541,79 @@ import { desktop, notify } from './desktop.js';
       out += '// 随机调制与随机函数在预览和实机中各自采样。\n';
       out += modulation.frames.join('\n') + '\n';
     }
-    return out;
+    if (objects.some(b => b.kind === 'soulYellow' && b.aimMode)) out += aimedShot;
+    out += boardGml(a, gmlNumber);
+    const dependencies = new Set();
+    for (const b of objects) {
+      if (b.kind === 'bullet' && b.gmlAsset && b.gmlAsset !== 'spr_default') dependencies.add(msg('精灵资源名') + ' ' + b.gmlAsset);
+      if (b.path_function && supportsPath(b)) dependencies.add(msg('路径函数') + ' ' + b.path_function);
+    }
+    return { body: out, total: timelineTotal(), board: a, media, dependencies: [...dependencies] };
   }
+
+  function buildExport() {
+    const stem = projectStem();
+    const scene = buildScene(stem);
+    const helper = scene.media.some(m => m.kind === 'texture')
+      ? '/// 贴图需要先从 .yymps 导入 ' + resourceNames(stem).texture + '。\n' : '';
+    return '/// UTEU-Bullet Editor · 640×480 · Step 片段\n' +
+      '/// 在 battle_turn 子对象中，先检查 start，再执行本段，最后执行 event_inherited()。\n' + helper + scene.body +
+      (hasShapes(scene.board) ? 'if (time >= ' + scene.total + ') { ' + restoreBoard + ' }\n' : '');
+  }
+
+  const packageDialog = $('package-dialog');
+  const stemInput = $('package-name');
+  const turnOption = $('package-turn');
+  let packageScene;
+  function updatePackageSummary() {
+    const valid = stemInput.checkValidity();
+    const hasTextures = packageScene.media.some(m => m.kind === 'texture');
+    $('package-script').disabled = !valid || hasTextures;
+    $('package-save').disabled = !valid;
+    if (!valid) {
+      $('package-files').textContent = msg('名称无效');
+      $('package-usage').textContent = msg('请输入 1 到 48 个英文字母、数字或下划线。');
+      return;
+    }
+    const { script, turn, texture } = resourceNames(stemInput.value);
+    const files = [msg('脚本  ') + script + '  ·  ' + packageScene.total + msg(' 帧')];
+    if (turnOption.checked) files.push(msg('对象  ') + turn + '  →  battle_turn');
+    if (hasTextures) files.push(msg('贴图对象  ') + texture);
+    $('package-files').textContent = files.join('\n');
+    $('package-usage').textContent = turnOption.checked
+      ? msg('导入后，替换敌人的用户事件 8（回合准备）中创建回合的语句。\ninstance_create_depth(0, 0, 0, ') + turn + ');'
+      : msg('将回合对象步事件（Step）中的 event_inherited() 替换为以下调用。\nif (') + script + '()) event_inherited();';
+    const assets = [...new Set(packageScene.media.map(m => (m.kind === 'texture' ? msg('贴图 ') : msg('声音 ')) + (m.name || msg('未命名'))))];
+    assets.push(...packageScene.dependencies);
+    $('package-media').hidden = !assets.length;
+    $('package-media').textContent = msg('以下素材按名称引用，请确保工程内已有同名资源。\n') + assets.join('、') +
+      (hasTextures ? msg('\n贴图需要辅助对象，请使用资源包导出。') : '');
+  }
+  $('quick-package').onclick = () => {
+    if (presetsView) { notify(msg('请先将预设放入场景，再导出回合。'), true); return; }
+    stemInput.value = projectStem();
+    try { packageScene = buildScene(stemInput.value); }
+    catch (error) { notify(error.message, true); return; }
+    updatePackageSummary();
+    packageDialog.showModal();
+    stemInput.select();
+  };
+  stemInput.oninput = turnOption.onchange = updatePackageSummary;
+  $('package-cancel').onclick = () => packageDialog.close();
+  packageDialog.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    if (!stemInput.reportValidity()) return;
+    try {
+      const stem = stemInput.value;
+      const pkg = createPackage(stem, buildScene(stem), turnOption.checked);
+      const scriptOnly = event.submitter?.value === 'script';
+      const filename = scriptOnly ? pkg.script + '.gml' : pkg.name + '.yymps';
+      const saved = scriptOnly
+        ? await desktop.exportFile(filename, new Blob([pkg.source], { type: 'text/plain;charset=utf-8' }))
+        : await desktop.exportPackage(pkg.name, pkg.files);
+      if (saved) { packageDialog.close(); notify(msg('已导出 ') + filename); }
+    } catch (error) { $('package-usage').textContent = msg('导出失败 · ') + error.message; }
+  };
 
   function downloadGml() {
     let text;
@@ -10760,8 +11628,8 @@ import { desktop, notify } from './desktop.js';
   async function downloadFile(blob, name) {
     if (desktop.available) {
       try {
-        if (await desktop.exportFile(name, blob)) notify('已导出 ' + name);
-      } catch (error) { notify('导出失败 · ' + error.message, true); }
+        if (await desktop.exportFile(name, blob)) notify(msg('已导出 ') + name);
+      } catch (error) { notify(msg('导出失败 · ') + error.message, true); }
       return;
     }
 
@@ -10778,10 +11646,10 @@ import { desktop, notify } from './desktop.js';
   async function saveLibraryFile(folder, name, data) {
     if (!desktop.available) {
       await downloadFile(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), name);
-      return '已开始下载 ' + name;
+      return msg('已开始下载 ') + name;
     }
     await desktop.saveJson(folder, name, data);
-    return '已保存到 ' + folder + '/' + name;
+    return msg('已保存到 ') + folder + '/' + name;
   }
 
   async function loadDiskLibrary() {
@@ -10789,7 +11657,7 @@ import { desktop, notify } from './desktop.js';
     let library;
     try { library = await desktop.listLibrary(); }
     catch (error) {
-      notify('项目库读取失败 · ' + error.message, true);
+      notify(msg('项目库读取失败 · ') + error.message, true);
       return;
     }
 
@@ -10820,8 +11688,8 @@ import { desktop, notify } from './desktop.js';
         invalidFiles.push(file.name);
       }
     }
-    const status = projectName ? '已打开 ' + projectName : '';
-    $('project-status').textContent = [status, invalidFiles.length ? '跳过无效文件：' + invalidFiles.join('、') : '']
+    const status = projectName ? msg('已打开 ') + projectName : '';
+    $('project-status').textContent = [status, invalidFiles.length ? msg('跳过无效文件：') + invalidFiles.join('、') : '']
       .filter(Boolean).join('。');
     renderAll();
     save();
@@ -10843,13 +11711,13 @@ import { desktop, notify } from './desktop.js';
       localStorage.setItem(SNAP_KEY, JSON.stringify(list));
       return true;
     } catch (error) {
-      alert('快照保存失败（本地存储空间不足）：' + error.message);
+      alert(msg('快照保存失败（本地存储空间不足）：') + error.message);
       return false;
     }
   }
 
   function snapLabel(snap) {
-    return snap.name + '（' + snap.bones + ' 骨头）';
+    return snap.name + '（' + snap.bones + msg(' 骨头）');
   }
 
   function renderSnapList(selectId) {
@@ -10866,7 +11734,7 @@ import { desktop, notify } from './desktop.js';
     const empty = !snaps.length;
     $('btn-snap-restore').disabled = empty;
     $('btn-snap-del').disabled = empty;
-    if (empty) sel.title = '暂无快照';
+    if (empty) sel.title = msg('暂无快照');
   }
 
   function saveSnapshot() {
@@ -10890,12 +11758,12 @@ import { desktop, notify } from './desktop.js';
     const id = Number($('snap-list').value);
     const snap = readSnaps().find((s) => s.id === id);
     if (!snap) return;
-    if (!confirm('恢复到快照「' + snap.name + '」？当前场景可以用撤销回退。')) return;
+    if (!confirm(msg('恢复到快照「') + snap.name + msg('」？当前场景可以用撤销回退。'))) return;
     try {
       openProjectJson(snap.data);
       flashStage('undo');
     } catch (error) {
-      alert('快照恢复失败：' + error.message);
+      alert(msg('快照恢复失败：') + error.message);
     }
   }
 
@@ -10904,7 +11772,7 @@ import { desktop, notify } from './desktop.js';
     const snaps = readSnaps();
     const snap = snaps.find((s) => s.id === id);
     if (!snap) return;
-    if (!confirm('删除快照「' + snap.name + '」？')) return;
+    if (!confirm(msg('删除快照「') + snap.name + '」？')) return;
     writeSnaps(snaps.filter((s) => s.id !== id));
     renderSnapList();
   }
@@ -10914,7 +11782,7 @@ import { desktop, notify } from './desktop.js';
     return {
       editor: 'BoneEditor_Animora',
       version: 1,
-      arena: sceneState.arena,
+      board: sceneState.board,
       camera: sceneState.camera,
       soulHidden: !!sceneState.soulHidden,
       timeUnit: timeUnit(),
@@ -10957,22 +11825,23 @@ import { desktop, notify } from './desktop.js';
   }
 
   function openProjectJson(data, recordUndo = true) {
-    if (!data || typeof data !== 'object' || !data.arena || !Array.isArray(data.bones) ||
+    readBoardSchema(data);
+    if (!data || typeof data !== 'object' || !data.board || !Array.isArray(data.bones) ||
       (data.presets !== undefined && !Array.isArray(data.presets)) ||
       (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 10 || data.total > 60000))) {
-      throw new Error('不是有效的项目文件。');
+      throw new Error(msg('不是有效的项目文件。'));
     }
     const [scene, ...presets] = parsePresetFile({
       format: presetFileFormat, version: 2, dependencies: [],
-      workspaces: [{ id: 0, name: '', arena: data.arena, camera: data.camera, soulHidden: data.soulHidden, bones: data.bones,
+      workspaces: [{ id: 0, name: '', board: data.board, camera: data.camera, soulHidden: data.soulHidden, bones: data.bones,
         markers: data.markers, tempos: data.tempos, trackNames: data.trackNames, total: data.total }, ...(data.presets || [])]
     }, true);
     const maxId = [scene, ...presets].reduce((max, workspace) =>
       workspace.bones.reduce((value, bone) => Math.max(value, bone.id), Math.max(max, workspace.id)), 0);
-    if (maxId >= Number.MAX_SAFE_INTEGER - 1) throw new Error('项目对象编号超出范围。');
+    if (maxId >= Number.MAX_SAFE_INTEGER - 1) throw new Error(msg('项目对象编号超出范围。'));
     if (recordUndo) pushUndo();
     restore(JSON.stringify({
-      arena: scene.arena, camera: scene.camera, soulHidden: scene.soulHidden, bones: scene.bones, presets,
+      board: scene.board, camera: scene.camera, soulHidden: scene.soulHidden, bones: scene.bones, presets,
       markers: scene.markers, tempos: scene.tempos, trackNames: scene.trackNames, timeUnit: data.timeUnit,
       nextId: Number.isSafeInteger(data.nextId) && data.nextId < Number.MAX_SAFE_INTEGER
         ? Math.max(data.nextId, maxId + 1) : maxId + 1,
@@ -11024,14 +11893,14 @@ import { desktop, notify } from './desktop.js';
     if (!Number.isSafeInteger(count) || count < 1 ||
         !Number.isSafeInteger(interval) || interval < 1 ||
         !Number.isSafeInteger(offset) || offset < 0) {
-      return { error: '请输入有效的整数帧数和组数。' };
+      return { error: msg('请输入有效的整数帧数和组数。') };
     }
     const size = count * batchSource.length;
-    if (size > 2000) return { error: '单次最多生成 2000 个对象，以保持时间轴可操作。' };
+    if (size > 2000) return { error: msg('单次最多生成 2000 个对象，以保持时间轴可操作。') };
     const lastOffset = offset + (count - 1) * interval;
     const start = Math.min(...batchSource.map(function (b) { return b.time; })) + offset;
     const end = Math.max(...batchSource.map(function (b) { return b.time; })) + lastOffset;
-    if (!Number.isSafeInteger(end)) return { error: '最后生成帧超出了整数范围。' };
+    if (!Number.isSafeInteger(end)) return { error: msg('最后生成帧超出了整数范围。') };
     return { count, interval, offset, size, start, end };
   }
 
@@ -11039,7 +11908,7 @@ import { desktop, notify } from './desktop.js';
     const plan = batchPlan();
     const preview = $('batch-preview');
     preview.classList.toggle('warn', !!plan.error);
-    preview.textContent = plan.error || ('新增 ' + plan.size + ' 个对象 · 生成帧 ' +
+    preview.textContent = plan.error || (msg('新增 ') + plan.size + msg(' 个对象 · 生成帧 ') +
       timeText(plan.start) + (plan.start === plan.end ? '' : '–' + timeText(plan.end)));
     $('batch-generate').disabled = !!plan.error;
   }
@@ -11080,7 +11949,7 @@ import { desktop, notify } from './desktop.js';
       }
     }
     selected = ids;
-    arenaSelected = false;
+    boardSelected = false;
     twSel = null;
     curTime = plan.start;
     openInspector('properties');
@@ -11131,30 +12000,35 @@ import { desktop, notify } from './desktop.js';
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
-      if (!confirm('打开项目会替换当前场景和预设（可以用撤销恢复），继续？')) return;
+      if (!confirm(msg('打开项目会替换当前场景和预设（可以用撤销恢复），继续？'))) return;
       openProjectJson(data);
       $('export-name').value = file.name.replace(/\.json$/i, '');
     } catch (error) {
-      alert('项目 JSON 读取失败：' + error.message);
+      alert(msg('项目 JSON 读取失败：') + error.message);
     }
   });
   $('btn-clear').addEventListener('click', function () {
-    const defaults = defaultWorkspaceArena(presetsView);
+    const defaults = defaultWorkspaceBoard(presetsView);
     const camera = defaultCamera();
-    if (!state.bones.length && JSON.stringify(state.arena) === JSON.stringify(defaults) &&
+    if (!state.bones.length && JSON.stringify(state.board) === JSON.stringify(defaults) &&
         JSON.stringify(state.camera) === JSON.stringify(camera) && !state.soulHidden) return;
-    if (!confirm('清空所有对象并恢复战斗框和摄像机的默认设置？')) return;
+    if (!confirm(msg('清空所有对象并恢复战斗框和摄像机的默认设置？'))) return;
     pushUndo();
     state.bones = [];
-    state.arena = defaults;
+    state.board = defaults;
     state.camera = camera;
     state.soulHidden = false;
     selected.clear();
-    arenaSelected = false;
+    boardSelected = false;
     renderAll();
     save();
   });
 
+  $('opt-hud').addEventListener('change', () => {
+    localStorage.setItem('uteu_hud', $('opt-hud').checked ? 'on' : 'off');
+    draw();
+  });
+  $('opt-hud').checked = localStorage.getItem('uteu_hud') !== 'off';
   $('opt-grid').addEventListener('change', function () {
     settings.grid = this.checked;
     draw();
@@ -11209,13 +12083,13 @@ import { desktop, notify } from './desktop.js';
   $('modal-close').addEventListener('click', function () { modal.style.display = 'none'; });
   $('modal-copy').addEventListener('click', async function () {
     const ok = await copyText($('code-text').value);
-    this.textContent = ok ? '已复制' : '复制失败';
-    setTimeout(() => { $('modal-copy').textContent = '复制'; }, 1200);
+    this.textContent = ok ? msg('已复制') : msg('复制失败');
+    setTimeout(() => { $('modal-copy').textContent = msg('复制'); }, 1200);
   });
   modal.addEventListener('click', function (e) { if (e.target === modal) modal.style.display = 'none'; });
 
   function setTimelineCut(bone, duration) {
-    if (['blaster', 'boneWall', 'circle'].includes(bone.kind)) bone.timelineCut = duration;
+    if (['blaster', 'boneWall', 'roundWall', 'circle'].includes(bone.kind)) bone.timelineCut = duration;
     else bone.duration = duration;
   }
 
@@ -11245,7 +12119,7 @@ import { desktop, notify } from './desktop.js';
     pushUndo();
     if (next) moveSoulCue(next, frame);
     else {
-      const red = makeBone(state.arena.x, state.arena.y, 'soulRed', nextId++);
+      const red = makeBone(state.board.x, state.board.y, 'soulRed', nextId++);
       red.time = frame;
       state.bones.push(red);
     }
@@ -11339,8 +12213,10 @@ import { desktop, notify } from './desktop.js';
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    if (playing && soulPreview && !mod && !e.altKey && (e.key.startsWith('Arrow') || e.key === 'Shift' || key === 'x')) {
-      soulKeys.add(key === 'x' ? key : e.key);
+    if (playing && !mod && !e.altKey && (e.key.startsWith('Arrow') || e.key === 'Shift' || ['x', 'z', 'enter'].includes(key))) {
+      const button = key === 'x' ? key : ['z', 'enter'].includes(key) ? 'fire' : e.key;
+      if (!e.repeat) soulPressed.add(button);
+      soulKeys.add(button);
       if (e.key !== 'Shift') e.preventDefault();
       return;
     }
@@ -11427,14 +12303,25 @@ import { desktop, notify } from './desktop.js';
     }
   });
   window.addEventListener('keyup', function (e) {
-    soulKeys.delete(e.key.toLowerCase() === 'x' ? 'x' : e.key);
+    const key = e.key.toLowerCase();
+    soulKeys.delete(key === 'x' ? key : ['z', 'enter'].includes(key) ? 'fire' : e.key);
     if (e.code !== 'AltLeft' || placement?.mode !== 'alt') return;
     e.preventDefault();
     finishPlacement(placementPoint);
   });
-  window.addEventListener('blur', () => soulKeys.clear());
+  window.addEventListener('blur', () => { soulKeys.clear(); soulPressed.clear(); });
 
   /* ---------------- 启动 ---------------- */
+  initLanguage($('opt-language'), [boneDefinitions, OBJECT_LABELS, RESOURCE_FOLDERS, BEZ_PRESETS,
+    curveLabels, TWQ_PROPS_BONE, TWQ_PROPS_BOARD, timeUnitLabels, MOD_LABELS, LOOP_PATTERN_FIELDS,
+    GB_TARGET_LABELS, GB_OFFSET_LABELS, gutterTips], () => {
+    delete $('bone-extra').dataset.kind;
+    formulaCache.clear();
+    $('tl-play').querySelector('span').textContent = playing ? msg('暂停') : msg('播放');
+    renderResources();
+    renderAll();
+    syncZoomUI();
+  });
   load();
   renderResources();
   reloadLibrary();
@@ -11460,6 +12347,8 @@ import { desktop, notify } from './desktop.js';
   if (!window.__TAURI_INTERNALS__) window.__tlDebug = {
     get state() { return state; },
     get soulPreview() { return soulPreview; },
+    get soulShots() { return soulShots; },
+    confineSoul, isRemoved: id => previewRemoved.has(id),
     get playing() { return playing; },
     rows: twRows,
     metrics: tlMetrics,
@@ -11470,17 +12359,17 @@ import { desktop, notify } from './desktop.js';
     select: function (key, index) { twSel = { key: key, index: index }; drawTimeline(); },
     open: function (key) { twOpenState[key] = true; drawTimeline(); },
     view: boneView,
-    arenaView: arenaView,
+    boardView: boardView,
     travel: travel,
     speedAt: speedAt,
     path: tweenPath,
     zoom: function () { return zoom; },
     export: buildExport,
     onlySel: function (v) { tlOnlySel = !!v; $('tl-only-sel').checked = !!v; drawTimeline(); return twRows().length; },
-    pick: function (ids, arena) {
+    pick: function (ids, board) {
       selected = new Set(ids || []);
-      arenaSelected = !!arena;
-      renderList(); renderTweenQueue(); draw(); drawTimeline();
+      boardSelected = !!board;
+      renderList(); syncInputs(); draw(); drawTimeline();
     },
     seek: function (t) { curTime = t; draw(); drawTimeline(); }
   };

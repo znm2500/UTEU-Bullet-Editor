@@ -1,0 +1,55 @@
+import english from './en.js';
+
+// Chinese source strings are the fallback. Keep saved names, enum values,
+// formulas and file contents independent of the selected display language.
+const locales = { 'zh-CN': {}, en: english };
+const preference = 'uteu_locale';
+let locale = 'zh-CN';
+export function msg(source) {
+  const key = source.trim();
+  const catalog = locales[locale];
+  if (!Object.hasOwn(catalog, key)) return source;
+  return source.replace(key, () => catalog[key]);
+}
+
+export function initLanguage(select, labels, refresh) {
+  const updates = [];
+  const register = (source, write) => {
+    if (Object.hasOwn(english, source.trim())) updates.push(() => write(msg(source)));
+  };
+  // Capture static controls before rendering project content. Dynamic controls
+  // call msg when rendered. Never rescan the user's scene for matching words.
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.parentElement.closest('script,style,textarea,[translate=no]')) continue;
+    register(node.data, value => { if (node.isConnected) node.data = value; });
+  }
+  for (const el of document.querySelectorAll('[title],[aria-label],[placeholder],[alt]')) {
+    for (const attr of ['title', 'aria-label', 'placeholder', 'alt']) {
+      if (el.hasAttribute(attr)) register(el.getAttribute(attr), value => el.setAttribute(attr, value));
+    }
+  }
+  const visited = new Set();
+  function collect(obj) {
+    if (!obj || typeof obj !== 'object' || visited.has(obj)) return;
+    visited.add(obj);
+    for (const [key, value] of Object.entries(obj)) {
+      if (typeof value === 'string') register(value, text => { obj[key] = text; });
+      else collect(value);
+    }
+  }
+  collect(labels);
+  function apply(code) {
+    locale = Object.hasOwn(locales, code) ? code : 'zh-CN';
+    document.documentElement.lang = locale;
+    select.value = locale;
+    for (const update of updates) update();
+  }
+  apply(localStorage.getItem(preference));
+  select.addEventListener('change', () => {
+    apply(select.value);
+    localStorage.setItem(preference, locale);
+    refresh();
+  });
+}
