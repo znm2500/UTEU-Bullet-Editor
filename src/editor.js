@@ -2050,7 +2050,8 @@ import { desktop, notify } from './desktop.js';
 
   function drawSoulExtras(p, b, color) {
     ctx.save();
-    if (b.kind === 'soulPurple') {
+    // The exported turn ends at total. A pause or an A/B stop before it keeps the rails.
+    if (b.kind === 'soulPurple' && curTime < timelineTotal()) {
       const { xs, ys } = p.rails || railsFor(b, p);
       clipToBoard(boardView());
       ctx.strokeStyle = '#400040'; ctx.lineWidth = 2; ctx.beginPath();

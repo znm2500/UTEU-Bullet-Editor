@@ -155,6 +155,32 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  await t.test('clears purple rails at the turn boundary and restores them on replay', async () => {
+    const page = await openPage(project([normal(1, { kind: 'soulPurple', x: 320, y: 320, duration: -1, railMode: 2 })]));
+    const hasRails = () => page.locator('#cv').evaluate(canvas => {
+      const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] === 64 && data[i + 1] === 0 && data[i + 2] === 64) return true;
+      }
+      return false;
+    });
+    try {
+      const play = page.locator('#tl-play');
+      await page.locator('#tl-loop').uncheck();
+      await page.evaluate(() => window.__tlDebug.seek(594));
+      assert.ok(await hasRails());
+      await play.click();
+      await page.waitForFunction(() => !window.__tlDebug.playing);
+      assert.equal(await page.evaluate(() => window.__tlDebug.soulPreview), null);
+      assert.equal(await hasRails(), false);
+      await play.click();
+      await page.waitForFunction(() => !!window.__tlDebug.soulPreview?.rails);
+      assert.ok(await hasRails());
+      await play.click();
+      assert.ok(await hasRails());
+    } finally { await page.close(); }
+  });
+
   await t.test('switches purple lanes in ten ticks, warps on aqua release and keeps orange moving', async () => {
     const page = await openPage(project([normal(1, { kind: 'soulPurple', x: 320, y: 320, duration: -1, railGap: 32 })]));
     try {
