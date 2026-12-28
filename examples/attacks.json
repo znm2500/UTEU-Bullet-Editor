@@ -1,0 +1,149 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 580,
+  "nextId": 5,
+  "board": {
+    "x": 320,
+    "y": 294,
+    "up": 78,
+    "down": 78,
+    "left": 96,
+    "right": 96,
+    "angle": 0,
+    "shape": "rect",
+    "tws": []
+  },
+  "markers": [
+    {
+      "frame": 45,
+      "label": "夹缝折返"
+    },
+    {
+      "frame": 202,
+      "label": "镜像刺骨"
+    },
+    {
+      "frame": 355,
+      "label": "锁定灵魂"
+    }
+  ],
+  "presets": [],
+  "bones": [
+    {
+      "kind": "soulRed",
+      "id": 1,
+      "time": 0,
+      "duration": -1,
+      "x": 320,
+      "y": 294,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "tws": [],
+      "resetPosition": 1
+    },
+    {
+      "kind": "attack",
+      "id": 2,
+      "time": 20,
+      "duration": 101,
+      "x": 320,
+      "y": 294,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "tws": [],
+      "attack": {
+        "mode": "gate",
+        "interval": 45,
+        "clock": "global",
+        "color": "white",
+        "side": "swap",
+        "series": [
+          -26,
+          26
+        ],
+        "count": 2,
+        "spacing": 16,
+        "gap": 58,
+        "speed": 4,
+        "life": 94,
+        "reverse": 36,
+        "brake": 12,
+        "shiftDelay": 10,
+        "shiftTime": 22
+      }
+    },
+    {
+      "kind": "attack",
+      "id": 3,
+      "time": 202,
+      "duration": 71,
+      "x": 320,
+      "y": 294,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "tws": [],
+      "attack": {
+        "mode": "spike",
+        "interval": 70,
+        "clock": "local",
+        "color": "swap",
+        "side": "both",
+        "series": [
+          24,
+          38,
+          56,
+          68,
+          56,
+          38
+        ],
+        "count": 11,
+        "spacing": 17,
+        "stagger": 3,
+        "rise": 8,
+        "hold": 15,
+        "fall": 8,
+        "curve": "CUBIC",
+        "order": "swap",
+        "sequence": "bone"
+      }
+    },
+    {
+      "kind": "attack",
+      "id": 4,
+      "time": 355,
+      "duration": 121,
+      "x": 320,
+      "y": 294,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "tws": [],
+      "attack": {
+        "mode": "gb",
+        "interval": 60,
+        "clock": "local",
+        "color": "white",
+        "side": "cross",
+        "series": [
+          0,
+          14,
+          -14
+        ],
+        "aim": "soul",
+        "margin": 48,
+        "move": 15,
+        "wait": 12,
+        "fire": 12,
+        "scale": 1
+      }
+    }
+  ]
+}

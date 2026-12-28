@@ -1,0 +1,91 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 150,
+  "nextId": 2,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "bones": [
+    {
+      "kind": "normal",
+      "id": 1,
+      "x": 320,
+      "y": 320,
+      "length": 60,
+      "angle": 90,
+      "type": 0,
+      "out": false,
+      "rotate": 0,
+      "auto_destroy": false,
+      "duration": 60,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 0,
+      "tws": [],
+      "disposable": 0,
+      "point": 0,
+      "point_at": 0,
+      "angle_offset": 180,
+      "follow": 0,
+      "follow_board": 0,
+      "follow_target": 0,
+      "follow_angle": 0,
+      "follow_x": 0,
+      "follow_y": 0,
+      "alpha": 1,
+      "repeatEffect": {
+        "sequence": {
+          "waves": 2,
+          "count": 12,
+          "interval": 80,
+          "spacingX": 20,
+          "spacingY": 0,
+          "angle": 0,
+          "columns": 3,
+          "radius": 50,
+          "startAngle": 0,
+          "sweep": 360,
+          "spawnStep": 0,
+          "tweenStep": 3,
+          "layout": "radial",
+          "orient": true,
+          "extend": true,
+          "rules": [
+            {
+              "key": "length",
+              "mode": "cycle",
+              "expr": "12, 24, 15"
+            },
+            {
+              "key": "type",
+              "mode": "cycle",
+              "expr": "1, 2"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "length",
+              "from": "",
+              "to": "30",
+              "dur": "20",
+              "delay": "0",
+              "type": "SINE",
+              "ease": "OUT"
+            }
+          ],
+          "index": 0
+        },
+        "loopCount": 24
+      }
+    }
+  ]
+}

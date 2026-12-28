@@ -1628,6 +1628,8 @@ boneDefinitions.guardArrow = editorObject('格挡箭矢', ['duration'], {
   arrowSpeed: numberField('接近速度', 2, 0), range: numberField('销毁距离', 500, 0)
 });
 specialKinds.add('guardArrow');
+boneDefinitions.attack = editorObject('攻击段', [], { duration: integerField('触发区间帧数', 181, 1) });
+specialKinds.add('attack');
 for (const [kind, definition] of Object.entries(boneDefinitions)) {
   if (specialKinds.has(kind) || !definition.parameters?.x || !Array.isArray(definition.tweenable)) continue;
   if (!definition.parameters.alpha) {

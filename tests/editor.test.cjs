@@ -72,6 +72,321 @@ test('editor workspace regressions and disk library', async (t) => {
   }
 
 
+  await t.test('batch design works with a mixed selection, preserving offsets, paths and native properties', async () => {
+    const path = { prop: 'x', from: 110, to: 140, delay: 3, dur: 10, type: 'LINEAR', ease: 'IN' };
+    const page = await openPage(project([normal(1, { x: 110, time: 10, tws: [path] }),
+      normal(2, { kind: 'bullet', x: 190, time: 13, gmlAsset: 'spr_pellet' })]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1,2]));
+      await page.keyboard.press('b');
+      assert.ok(await page.locator('#sequence').isVisible());
+      for (const [key, v] of Object.entries({ start: 24, waves: 2, count: 3, interval: 48, spacingX: 12, spawnStep: 2, tweenStep: 4 })) {
+        await page.locator('#sq-' + key).fill(String(v));
+      }
+      await page.locator('#sq-field').selectOption('hspeed');
+      await page.locator('#sq-rules input').fill('base + i + 2 * j - w');
+      await page.locator('#sq-tween').selectOption('y');
+      await page.locator('#sq-tweens [name=to]').fill('board.y - i * 12');
+      await page.locator('#sq-tweens [name=delay]').fill('w * 5');
+      await page.locator('#sq-apply').click();
+      const [objects, children, code] = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [d.state.bones, d.sequenceChildren, d.export()];
+      });
+      assert.equal(objects.length, 2);
+      assert.equal(children.length, 12);
+      assert.deepEqual(children.map(b => b.time), [24,26,28,72,74,76,27,29,31,75,77,79]);
+      assert.deepEqual(children[5].tws.map(t => [t.prop,t.from ?? null,t.to,t.delay]), [['x',134,164,11],['y',null,296,13]]);
+      assert.deepEqual([children[5].hspeed, children[11].hspeed,children[11].x], [1,3,214]);
+      assert.equal(code.split('Battle_MakeBone(').length - 1, 1);
+      assert.equal(code.split('asset_get_index("spr_pellet")').length - 1, 1);
+      assert.ok(code.includes('_params[') && !code.includes('@@'));
+      await page.reload(); await page.waitForFunction(() => window.__tlDebug?.sequenceChildren.length === 12);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()), code);
+      await page.evaluate(() => window.__tlDebug.pick([1,2])); await page.keyboard.press('b');
+      await page.locator('#sq-bake').click();
+      const items = await page.evaluate(() => window.__tlDebug.state.bones);
+      assert.equal(new Set(items.map(b => b.id)).size, 12);
+      assert.ok(items.every(b => !b.repeatEffect));
+      assert.deepEqual(items[5].tws, children[5].tws);
+      await page.locator('#btn-undo').click();
+      assert.equal(await page.evaluate(() => window.__tlDebug.sequenceChildren.length), 12);
+    } finally { await page.close(); }
+  });
+
+  await t.test('a new batch is editable and removable without destroying its original object', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.keyboard.press('b'); await page.locator('#sq-source').selectOption('bullet');
+      await page.locator('#sq-count').fill('6');
+      await page.locator('#sq-field').selectOption('scaleX');
+      await page.locator('#sq-rules input').fill('1 + i / n');
+      await page.locator('#sq-apply').click();
+      await page.locator('#seq-edit').click();
+      assert.equal(await page.locator('#sq-rules input').inputValue(), '1 + i / n');
+      await page.locator('#sq-count').fill('4'); await page.locator('#sq-apply').click();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.sequenceChildren.map(b => b.scaleX)), [1,1.25,1.5,1.75]);
+      await page.locator('#seq-edit').click(); await page.locator('#sq-remove').click();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map(b => [b.kind, !!b.repeatEffect])), [['bullet',false]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('invalid batch formulas and conflicting animation intervals cannot mutate the scene', async () => {
+    const page = await openPage(project([normal(1)]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1])); await page.keyboard.press('b');
+      await page.locator('#sq-field').selectOption('length');
+      for (const source of ['1 / (i - 2)', 'missing + i', '1 +', '0 - 20', 'x = 400']) {
+        await page.locator('#sq-rules input').fill(source);
+        assert.ok(await page.locator('#sq-apply').isDisabled(), source);
+        assert.ok(await page.locator('#sq-bake').isDisabled());
+      }
+      await page.locator('#sq-rules input').fill('base + 10 * i');
+      await page.locator('#sq-tween').selectOption('length'); await page.locator('#sq-tween').selectOption('length');
+      assert.ok(await page.locator('#sq-apply').isDisabled());
+      await page.locator('#sq-tweens [name=delay]').last().fill('20');
+      assert.ok(await page.locator('#sq-apply').isEnabled());
+      await page.locator('#sq-cancel').click();
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones[0].repeatEffect), undefined);
+    } finally { await page.close(); }
+  });
+
+  await t.test('numeric steps and comma-separated cycles vary by set or wave without formulas', async () => {
+    const page = await openPage(project([normal(1, { x: 200, y: 270 })]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1])); await page.keyboard.press('b');
+      await page.locator('#sq-waves').fill('2'); await page.locator('#sq-count').fill('3');
+      for (const [key, mode, value] of [['length','cycle','20，35'], ['type','waveCycle','1,2'], ['hspeed','step','2'], ['y','waveStep','15']]) {
+        await page.locator('#sq-field').selectOption(key);
+        const row = page.locator('#sq-rules .sq-rule').last();
+        await row.locator('select').selectOption(mode); await row.locator('input').fill(value);
+      }
+      await page.locator('#sq-apply').click();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.sequenceChildren.map(b => [b.length, b.type, b.hspeed, b.y])),
+        [[20,1,0,270],[35,1,2,270],[20,1,4,270],[20,2,0,285],[35,2,2,285],[20,2,4,285]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('grid and radial layouts reuse the same batch timing, support closed rings and include fan endpoints', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.keyboard.press('b'); await page.locator('#sq-source').selectOption('bullet');
+      await page.locator('#sq-count').fill('4'); await page.locator('#sq-layout').selectOption('grid');
+      await page.locator('#sq-columns').fill('0'); assert.ok(await page.locator('#sq-apply').isDisabled());
+      await page.locator('#sq-columns').fill('2'); await page.locator('#sq-spawnStep').fill('2');
+      await page.locator('#sq-apply').click();
+      const poses = () => page.evaluate(() => window.__tlDebug.sequenceChildren.map(b => [Math.round(b.x),Math.round(b.y),b.angle,b.time]));
+      assert.deepEqual(await poses(), [[310,310,0,0],[330,310,0,2],[310,330,0,4],[330,330,0,6]]);
+      await page.locator('#seq-edit').click(); await page.locator('#sq-layout').selectOption('radial');
+      await page.locator('#sq-orient').check(); await page.locator('#sq-apply').click();
+      assert.deepEqual(await poses(), [[360,310,0,0],[310,260,90,2],[260,310,180,4],[310,360,270,6]]);
+      await page.reload(); await page.waitForFunction(() => window.__tlDebug?.sequenceChildren.length === 4);
+      await page.evaluate(() => window.__tlDebug.pick([window.__tlDebug.state.bones[0].id])); await page.keyboard.press('b');
+      assert.equal(await page.locator('#sq-layout').inputValue(), 'radial');
+      await page.locator('#sq-sweep').fill('180'); await page.locator('#sq-count').fill('3');
+      await page.locator('#sq-apply').click();
+      assert.deepEqual(await poses(), [[360,310,0,0],[310,260,90,2],[260,310,180,4]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('selection rules vary existing objects in pick order without multiplying them or writing formulas', async () => {
+    const page = await openPage(project([normal(1), normal(2), normal(3)]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([3,1,2])); await page.keyboard.press('b');
+      assert.equal(await page.locator('#sq-count').inputValue(), '1');
+      await page.locator('#sq-field').selectOption('type');
+      for (const value of [1,2]) await page.locator('#sq-rules .sq-choices [data-value="' + value + '"]').click();
+      await page.locator('#sq-field').selectOption('hspeed');
+      const row = page.locator('#sq-rules .sq-rule').last();
+      await row.locator('select').selectOption('sourceStep'); await row.locator('input').fill('3');
+      await page.locator('#sq-apply').click();
+      const current = () => page.evaluate(() => window.__tlDebug.sequenceChildren.map(b => [b.type, b.hspeed]));
+      assert.deepEqual(await current(), [[2,3],[1,6],[1,0]]);
+      await page.evaluate(() => window.__tlDebug.pick([1,2,3])); await page.keyboard.press('b');
+      await page.locator('#sq-apply').click();
+      assert.deepEqual(await current(), [[2,3],[1,6],[1,0]]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('sequence project exports 54 generated items as three compact batches in YYMPS', async () => {
+    const page = await openPage(project([]));
+    try {
+      page.on('dialog', d => d.accept());
+      await page.locator('#project-file').setInputFiles(resolve(__dirname, '../examples/sequence.json'));
+      await page.waitForFunction(() => window.__tlDebug.sequenceChildren.length === 54);
+      await page.locator('#quick-package').click(); await page.locator('#package-save').click();
+      const files = (await (await page.waitForFunction(() => window.lastPackage)).jsonValue()).files;
+      const script = files['scripts/scr_uteu_sequence/scr_uteu_sequence.gml'];
+      assert.equal(script.split('// Batch #').length - 1, 3);
+      assert.equal(script.split('Battle_MakeBone(').length - 1, 2);
+      assert.equal(script.split('instance_create_depth(').length - 1, 1);
+      assert.ok(!script.includes('@@') && script.includes('time >= 370'));
+    } finally { await page.close(); }
+  });
+
+  await t.test('B edits one timed clip, previews two clocks and exports only the compact loop', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.keyboard.press('b'); await page.locator('#sq-examples').click();
+      const fill = (key, value) => page.locator('#wa-' + key).fill(String(value));
+      await fill('from', 98); await fill('to', 573); await fill('interval', 20);
+      assert.match(await page.locator('#wa-times').textContent(), /98 .*118 .*558$/);
+      await page.locator('#wa-clock').selectOption('global');
+      assert.match(await page.locator('#wa-times').textContent(), /100 .*120 .*560$/);
+      await fill('series', '-15，15'); await fill('shiftTime', 16); await fill('reverse', 32);
+      await page.locator('#wa-color').selectOption('swap');
+      await page.locator('#wa-next').click();
+      assert.equal(await page.locator('#wa-seek').inputValue(), '120');
+      const clipCode = await page.locator('#wa-code').textContent();
+      await page.locator('#wa-apply').click();
+      const [n, count, upper, lower, next, gap, speed, total, code] = await page.evaluate(() => {
+        const d = window.__tlDebug, bones = d.attackChildren;
+        d.seek(108);
+        return [d.state.bones.length, bones.length, bones[0], bones[1], bones[4],
+          130 - d.view(bones[0]).length - d.view(bones[1]).length - 20,
+          d.speedAt(bones[0], 'hspeed', 49), d.state.total, d.export()];
+      });
+      assert.deepEqual([n, count, upper.time, upper.angle, lower.angle, upper.type, next.type, gap, speed, total],
+        [1, 96, 100, 270, 90, 1, 2, 46, 4, 650]);
+      assert.equal(upper.hspeed, -next.hspeed);
+      assert.equal(upper.tws[0].to - upper.length, 30);
+      assert.equal(lower.tws[0].to - lower.length, -30);
+      assert.ok(code.includes(clipCode));
+      assert.equal(code.split('Battle_MakeBone(').length - 1, 2);
+      assert.match(code, /time >= 98 && time <= 573 && \(time mod 20\)/);
+      assert.ok(code.includes('_upper.processed = true;') && code.includes('_lower.alarm[0] = _lower.duration;'));
+      await page.locator('#wave-edit').click(); await fill('interval', 40); await page.locator('#wa-apply').click();
+      assert.deepEqual(await page.evaluate(() => [window.__tlDebug.state.bones.length, window.__tlDebug.attackChildren.length]), [1, 48]);
+      await page.locator('#btn-undo').click();
+      await page.reload(); await page.waitForFunction(() => window.__tlDebug?.attackChildren.length === 96);
+      await page.locator('#quick-package').click(); await page.locator('#package-name').fill('wave');
+      await page.locator('#package-save').click();
+      const files = (await (await page.waitForFunction(() => window.lastPackage)).jsonValue()).files;
+      const script = files['scripts/scr_uteu_wave/scr_uteu_wave.gml'];
+      assert.equal(script.split('Battle_MakeBone(').length - 1, 2);
+      assert.ok(script.includes('time mod 20') && script.includes('time >= 650'));
+    } finally { await page.close(); }
+  });
+
+  await t.test('mirrors staggered spikes with per-bone lengths and bakes independent animation tracks', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.evaluate(() => window.__tlDebug.seek(14)); await page.keyboard.press('i');
+      await page.evaluate(() => window.__tlDebug.seek(65)); await page.keyboard.press('o');
+      await page.keyboard.press('b'); await page.locator('#sq-examples').click(); await page.locator('#wa-ab').click();
+      assert.equal(await page.locator('#wa-to').inputValue(), '64');
+      await page.locator('[data-attack=spike]').click();
+      await page.locator('#wa-interval').fill('50'); await page.locator('#wa-count').fill('3');
+      await page.locator('#wa-series').fill('21,45'); await page.locator('#wa-sequence').selectOption('bone');
+      await page.locator('#wa-order').selectOption('swap'); await page.locator('#wa-apply').click();
+      const { bones, code } = await page.evaluate(() => ({ bones: window.__tlDebug.attackChildren, code: window.__tlDebug.export() }));
+      assert.equal(bones.length, 12);
+      assert.deepEqual(bones.slice(0, 3).map(b => [b.x, b.tws[0].to, b.tws[0].delay, b.tws[1].delay]),
+        [[306, 21, 0, 21], [320, 45, 3, 24], [334, 21, 6, 27]]);
+      assert.deepEqual([bones[3].x, bones[3].angle, bones[6].x, bones[6].time], [334, 270, 334, 64]);
+      assert.ok(code.includes('(time - 14) mod 50') && code.includes('_i * 3') && code.includes('_values[_i mod'));
+      assert.equal(code.split('Anim_Create(_spike').length - 1, 2);
+      await page.keyboard.press('b'); await page.locator('#wa-bake').click();
+      const independent = await page.evaluate(() => window.__tlDebug.state.bones);
+      assert.equal(independent.length, 12);
+      assert.equal(new Set(independent.map(b => b.id)).size, 12);
+      assert.ok(independent.every(b => b.kind === 'normal' && Number.isSafeInteger(b.id) && b.tws.length === 2 && !b.emissionRoot && !b.attackRoot));
+      await page.locator('#btn-undo').click();
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones[0].kind), 'attack');
+    } finally { await page.close(); }
+  });
+
+  await t.test('aims at the moving soul on entry, keeps the target during charge and resets on stop', async () => {
+    const page = await openPage(project([normal(1, { kind: 'soulRed', x: 320, y: 320, duration: -1 })]));
+    try {
+      await page.keyboard.press('b'); await page.locator('#sq-examples').click(); await page.locator('[data-attack=gb]').click();
+      await page.locator('#wa-from').fill('22'); await page.locator('#wa-to').fill('22');
+      await page.locator('#wa-side').selectOption('top'); await page.locator('#wa-apply').click();
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Battle_MakeGB\(battle_soul.x \+ _value/);
+      assert.equal(code.split('Battle_MakeGB(').length - 1, 1);
+      await page.evaluate(() => window.__tlDebug.seek(0));
+      await page.locator('#tl-play').click(); await page.keyboard.down('ArrowRight');
+      await page.waitForFunction(() => window.__tlDebug.soulPreview?.x > 374);
+      const target = await page.evaluate(() => window.__tlDebug.attackChildren[0].x);
+      assert.ok(target > 320 && target < 374, String(target));
+      await page.keyboard.up('ArrowRight'); await page.locator('#tl-play').click();
+      assert.equal(await page.evaluate(() => window.__tlDebug.attackChildren[0].x), 320);
+      await page.keyboard.press('b'); await page.locator('#wa-canvas').click({ position: { x: 250, y: 240 } });
+      await page.locator('#wa-bake').click();
+      const shot = await page.evaluate(() => window.__tlDebug.state.bones.find(b => b.kind === 'blaster'));
+      assert.ok(shot.x < 320 && !shot.aimAxis && shot.targetY === 160);
+    } finally { await page.close(); }
+  });
+
+  await t.test('rejects invalid series, oversize clips, empty timing windows and outliving tweens', async () => {
+    const page = await openPage(project([]));
+    try {
+      await page.keyboard.press('b'); await page.locator('#sq-examples').click();
+      const check = async (key, value, valid) => {
+        await page.locator('#wa-' + key).fill(String(value));
+        for (const id of ['apply', 'copy', 'bake']) assert.equal(await page.locator('#wa-' + id).isEnabled(), valid, key);
+      };
+      await check('series', '0,wrong', false); await check('series', '0,-14', true);
+      await check('reverse', 80, false); await check('reverse', 22, true);
+      await check('to', 59999, false); await check('to', 30, true);
+      await check('from', 8, true); await page.locator('#wa-clock').selectOption('global');
+      assert.ok(await page.locator('#wa-apply').isDisabled());
+      await check('interval', 15, true); await check('interval', 0, false);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones.length), 0);
+    } finally { await page.close(); }
+  });
+
+  await t.test('imports the full attack example and retains both templates and GML through reload', async () => {
+    const page = await openPage(project([]));
+    try {
+      page.on('dialog', d => d.accept());
+      await page.locator('#project-file').setInputFiles(resolve(__dirname, '../examples/attacks.json'));
+      await page.waitForFunction(() => window.__tlDebug.attackChildren.length === 58);
+      const before = await page.evaluate(() => window.__tlDebug.export());
+      await page.reload(); await page.waitForFunction(() => window.__tlDebug);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()), before);
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones.length), 4);
+    } finally { await page.close(); }
+  });
+
+  await t.test('stagger copies authored motion relative to each position, preserves other tracks and undoes in one step', async () => {
+    const slide = { prop: 'x', from: 100, to: 125, delay: 2, dur: 12, type: 'LINEAR', ease: 'IN' };
+    const rise = { ...slide, prop: 'length', from: 20, to: 55, delay: 16 };
+    const spin = { ...slide, prop: 'angle', from: 90, to: 180, delay: 0 };
+    const page = await openPage(project([normal(1, { tws: [slide, rise] }), normal(2, { x: 140, duration: 20, tws: [spin] }),
+      normal(3, { x: 120 }), normal(4, { x: 120, y: 180 })]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1,2,3,4]));
+      await page.locator('#props-stagger').click();
+      await page.locator('#stagger-source').selectOption('1');
+      await page.locator('#stagger-start').fill('5'); await page.locator('#stagger-step').fill('4');
+      await page.locator('#stagger-apply').click();
+      const bones = await page.evaluate(() => window.__tlDebug.state.bones);
+      assert.deepEqual(bones.map(b => b.tws.find(t => t.prop === 'x').delay), [5, 13, 9, 9]);
+      assert.equal(bones[1].tws[0].prop, 'angle');
+      assert.deepEqual(bones[1].tws.slice(1).map(t => [t.prop, t.from, t.to, t.delay]), [['x',140,165,13],['length',20,55,27]]);
+      assert.equal(bones[1].duration, 40);
+      await page.locator('#btn-undo').click();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map(b => b.tws.length)), [2, 1, 0, 0]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('stagger keeps custom bullet animations and can start at the center with matching delays', async () => {
+    const page = await openPage(project([1,2,3,4,5].map(id => normal(id, { kind: 'bullet', x: 10 * id,
+      tws: [{ prop: 'vspeed', from: 0, to: id, delay: id, dur: 10, type: 'SINE', ease: 'OUT' }] }))));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1,2,3,4,5]));
+      await page.keyboard.press('b'); await page.locator('#sq-stagger').click();
+      await page.locator('#stagger-order').selectOption('center');
+      await page.locator('#stagger-start').fill('0'); await page.locator('#stagger-step').fill('5');
+      await page.locator('#stagger-apply').click();
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.map(b => [b.tws[0].delay,b.tws[0].to])),
+        [[10,1],[5,2],[0,3],[5,4],[10,5]]);
+    } finally { await page.close(); }
+  });
+
   await t.test('switches all seven soul types in place and preserves position tweens and translations', async () => {
     const tws = [{ prop: 'x', from: 320, to: 356, dur: 40, delay: 0, type: 'LINEAR', ease: 'IN' }];
     const page = await openPage(project([normal(1, { kind: 'soulRed', x: 320, y: 320, duration: -1, tws })]));

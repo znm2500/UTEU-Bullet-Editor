@@ -1,0 +1,116 @@
+#wave {
+  width: min(1110px, calc(100vw - 24px)); height: min(830px, calc(100vh - 24px)); max-width: none; max-height: none;
+  color: white; padding: 16px; overflow: hidden; --wa-gap: 9px;
+}
+#wave::backdrop { background: #000c; }
+#wave [hidden], #wave-props[hidden] { display: none !important; }
+#wa-form { display: grid; height: 100%; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--wa-gap); }
+#wave :is(header,footer,.wa-title,.wa-transport) { display: flex; align-items: center; gap: 9px; }
+#wave .wa-space { flex: 1; }
+#wave header { border-bottom: 2px solid white; padding-bottom: var(--wa-gap); }
+#wave footer { border-top: 2px solid white; padding-top: var(--wa-gap); }
+#wa-title { font-size: 21px; margin: 0 12px 0 0; font-weight: normal; }
+#wave :is(.wa-title, #wa-summary, #wa-frame), #app #wave-description { color: #ff0; }
+#wave button { padding: 4px 10px; white-space: nowrap; }
+#wa-apply:enabled { border-color: #ff0 !important; color: #ff0 !important; }
+#wave .wa-body { display: grid; min-height: 0; grid-template-columns: 37% 1fr; gap: 18px; }
+#wave .wa-panel { display: flex; flex-direction: column; gap: var(--wa-gap); padding-right: 12px; border-right: 1px solid #555; overflow: auto; }
+#wave .wa-panel > .wa-title { justify-content: space-between; }
+#wa-heading { padding-top: var(--wa-gap); border-top: 1px solid #555; }
+#wa-times { line-height: 1.45; overflow-wrap: anywhere; color: #ddd; }
+#wave .wa-3, #wave .wa-2 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--wa-gap); }
+#wave .wa-2 { grid-template-columns: 1fr 1fr; }
+#wave label { font-size: 16px; color: #ddd; min-width: 0; }
+#wave :is(input,select):not([type=range],[type=checkbox]) { height: 32px; min-width: 0; border-color: #888; }
+#wave :is(input,select):focus { outline: 0; border-color: #ff0; }
+#wa-hint, #wa-tip { color: #bbb; line-height: 1.45; margin: 0; }
+#wa-hint { padding-bottom: 5px; }
+#wave .wa-right { display: grid; grid-template-rows: auto minmax(0,1fr) auto auto; min-width: 0; min-height: 0; gap: var(--wa-gap); }
+#wave .wa-view { min-height: 0; display: grid; overflow: hidden; border: 1px solid #666; }
+#wa-canvas { width: 100%; height: 100%; min-height: 0; min-width: 0; touch-action: none; background: #000; }
+#wa-code { margin: 0; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; overflow: auto; font: 15px/1.55 Consolas, FZXS, monospace; }
+#wa-seek { flex: 1; min-width: 64px; padding: 0; background: #777; }
+#wa-seek::-webkit-slider-thumb { background: #ff0; width: 8px; height: 16px; }
+#wa-frame { min-width: 105px; text-align: right; }
+#wa-summary[data-error] { color: #ff8787 !important; }
+#app #wave-props { margin-block: 10px; }
+#app #wave-description { line-height: 1.4; margin: 8px 0 0; }
+@media (max-height: 770px) {
+  #wave { padding: 10px; --wa-gap: 6px; }
+  #wave button { padding: 2px 8px; }
+  #wave :is(label, #wa-hint, #wa-tip) { font-size: 15px; }
+  #wave :is(input,select):not([type=range],[type=checkbox]) { height: 28px; padding: 2px 4px; }
+  #wave .wa-body { grid-template-columns: 39% 1fr; gap: 10px; }
+}
+#wave #wa-extend-row { display: flex; flex-direction: row; align-items: center; gap: 6px; }
+#wave button[aria-pressed=true] { color: #ff0; border-color: #ff0; }
+#wave #wa-extend { width: auto; height: auto; }
+#props.attack-properties .property-group:not(:has(#i-time)) { display: none; }
+#wave #wa-hint { font-size: 15px; }
+#wave #wa-fields select { padding-inline: 4px; }
+#props-stagger[hidden], #twq-stagger[hidden] { display: none !important; }
+#stagger-dialog { width: min(570px, 95vw); padding: 20px; color: #fff; }
+#stagger-dialog::backdrop { background: #000b; }
+#stagger-form { display: grid; gap: 12px; }
+#stagger-form h2, #stagger-form p { margin: 0; line-height: 1.45; }
+#stagger-form h2 { font-size: 21px; font-weight: normal; }
+#stagger-form .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+#stagger-form .grid2 label { display: grid; gap: 6px; min-width: 0; }
+#stagger-form .grid2 :is(input, select) { width: 100%; min-width: 0; }
+#stagger-form .stagger-check { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+#stagger-form .dialog-actions { display: flex; justify-content: end; gap: 10px; }
+#stagger-times, #stagger-apply:enabled { color: #ff0; border-color: #ff0; }
+#stagger-cut:empty { display: none; }
+#stagger-note { color: #ccc; }
+#sequence { width: min(1140px, 100vw - 24px); height: min(840px, 100vh - 24px); max-width: none; max-height: none; padding: 14px; color: white; --space: 10px; overflow: hidden; }
+#sequence::backdrop { background: #000c; }
+#sequence [hidden], #seq-edit[hidden] { display: none !important; }
+#sq-form { height: 100%; display: grid; grid-template-rows: auto minmax(0,1fr) auto; gap: var(--space); }
+#sq-form :is(header,footer,.sq-title,.sq-play,.sq-check,.sq-rule) { display: flex; flex-direction: row; align-items: center; gap: var(--space); }
+#sq-form header { padding-bottom: var(--space); border-bottom: 2px solid white; }
+#sq-form footer { padding-top: var(--space); border-top: 2px solid white; }
+#sq-title { font-weight: normal; font-size: 22px; margin: 0; white-space: nowrap; }
+#sq-form button { white-space: nowrap; padding: 4px 9px; }
+#sq-form :is(select,input):not([type=checkbox],[type=range]) { height: 33px; padding: 4px 6px; min-width: 0; border-color: #888; }
+#sq-form input:focus, #sq-form select:focus { border-color: #ff0 !important; }
+#sq-source, #sq-status, #sq-seek { flex: 1; min-width: 0; }
+#sq-form .sq-body { display: grid; grid-template-columns: 43% minmax(0,1fr); min-height: 0; gap: 15px; }
+#sq-form .sq-controls { min-height: 0; overflow-y: auto; padding-right: 12px; border-right: 1px solid #555; }
+#sq-form .sq-right { display: grid; grid-template-rows: auto minmax(0,1fr) auto auto; gap: var(--space); min-height: 0; }
+#sq-canvas { width: 100%; height: 100%; min-height: 0; min-width: 0; border: 1px solid #666; background: #000; }
+#sq-form .sq-title { justify-content: space-between; color: #ff0; min-height: 34px; }
+#sq-form .sq-title select { max-width: 65%; }
+#sq-form .sq-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--space); }
+#sq-form label { min-width: 0; font-size: 16px; color: #ddd; }
+#sq-form .sq-controls > .sq-title:not(:first-child) { border-top: 1px solid #555; padding-top: var(--space); }
+#sq-form .sq-controls > :not(:empty) { margin-bottom: var(--space); }
+#sq-help, #sq-note, #sq-sample { color: #bbb; line-height: 1.45; font-size: 16px; }
+#sq-help summary { color: #fff; cursor: pointer; }
+#sq-help code { user-select: text; color: #ff0; }
+#sq-form .sq-check input { width: auto; height: auto; }
+#sq-form .sq-rule { margin-bottom: 6px; }
+#sq-form .sq-rule input { flex: 1; }
+#sq-form .sq-rule span { max-width: 42%; }
+#sq-form .sq-tween { border: 1px solid #888; margin-block: 8px; padding: 8px; }
+#sq-form .sq-rule button { padding: 0px 6px; margin-left: auto; }
+#sq-status, #sq-frame, #sq-apply:enabled { color: #ff0; border-color: #ff0; }
+#sq-status[data-error] { color: #ff8585; }
+#sq-frames { font-size: 15px; color: #ddd; text-align: right; }
+#sq-seek { padding: 0; }
+#sq-seek::-webkit-slider-thumb { background: #ff0; width: 8px; height: 16px; }
+@media(max-height:770px), (max-width:1100px) {
+  #sequence { --space: 6px; padding: 9px; }
+  #sq-form button { padding: 2px 6px; font-size: 15px; }
+  #sq-form :is(select,input):not([type=checkbox],[type=range]) { height: 28px; font-size: 15px; }
+  #sq-form .sq-body { gap: 10px; }
+}
+#sequence #sq-apply:enabled, #stagger-dialog #stagger-apply:enabled { color: #ff0 !important; border-color: #ff0 !important; }
+#sq-form .sq-title .sq-check { white-space: nowrap; }
+#sq-form .sq-title label { margin: 0; }
+#sq-rules select { width: 29%; }
+#sq-rules .sq-rule { flex-wrap: wrap; row-gap: 4px; }
+#sq-rules .sq-choices { display: flex; flex-basis: 100%; flex-wrap: wrap; gap: 4px; }
+#sq-rules .sq-choices button { margin: 0; font-size: 14px; padding: 1px 5px; }
+#sq-rules .sq-rule span { font-size: 15px; max-width: 28%; }
+#sq-form .sq-rule input { font-family: Consolas, FZXS, monospace; }
+#sq-help code, #sq-form .sq-tween input { font-family: Consolas, FZXS, monospace; }

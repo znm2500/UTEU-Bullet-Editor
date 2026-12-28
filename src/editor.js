@@ -4,6 +4,11 @@ import { soulColors, soulHints, railsFor, stepRails, stepShield, arrowBlocked, s
 import { boneDefinitions, soulKinds, specialKinds, isSoul, isMediaObject, numberField, integerField } from './definitions.js';
 import { shapes, shapeAt, shapeView, readShapes, boardPathLocal, limitLocal, polygonForSoul, boardGml, hasShapes, restoreBoard } from './board.js';
 import { desktop, notify } from './desktop.js';
+import { attackPlan, attackGml, expandAttack, attackNames, readAttack, captureAim } from './attack.js';
+import { waveEditor } from './wave.js';
+import { staggerEditor } from './stagger.js';
+import { compileSequence, sequenceGml } from './sequence.js';
+import { composer } from './composer.js';
 
 /* =========================================================================
    UTEU-Bullet Editor · 桌面弹幕编辑器
@@ -86,7 +91,7 @@ import { desktop, notify } from './desktop.js';
     const key = name + '-' + clamp(Math.floor(frame), 0, frames - 1);
     if (!gmImages.has(key)) {
       const img = new Image();
-      img.onload = draw;
+      img.onload = () => { draw(); if ($('wave').open) wavePanel.paint(); if ($('sequence').open) sequencePanel.paint(); };
       gmImages.set(key, img);
       img.src = gmAssetRoot + key + '.png';
     }
@@ -127,7 +132,7 @@ import { desktop, notify } from './desktop.js';
   const DEFAULT_BOARD = { x: 320, y: 320, angle: 0, up: 65, down: 65, left: 65, right: 65, tws: [] };
 
   const cv = document.getElementById('cv');
-  const ctx = cv.getContext('2d');
+  let ctx = cv.getContext('2d');
 
   const DEFAULT_TIMELINE_TOTAL = 600;
   function defaultCamera() {
@@ -789,6 +794,10 @@ import { desktop, notify } from './desktop.js';
   /* ---------------- 时间轴 / 预览视图 ---------------- */
   function objectLifespan(b) {
     if (b === state.camera) return Infinity;
+    if (b.repeatEffect?.sequence && !emissionBuilding) {
+      emissionSchedule();
+      return loopSpans.get(b.id) ?? 1;
+    }
     if (b.kind === 'camera') return 1;
     if (Number.isSafeInteger(b.timelineCut)) return b.timelineCut;
     if (isSoul(b)) return Infinity;
@@ -1009,7 +1018,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function canBindObject(b) {
-    return Boolean(b && !['camera', 'roundWall', 'guardArrow'].includes(b.kind) && !isSoul(b));
+    return Boolean(b && !b.repeatEffect?.sequence && !['camera', 'roundWall', 'guardArrow', 'attack'].includes(b.kind) && !isSoul(b));
   }
 
   function isSceneParent(id) {
@@ -1126,7 +1135,10 @@ import { desktop, notify } from './desktop.js';
 
   /* 骨头在 curTime 时刻的显示状态；编辑时写回 b 的生成值 */
   function boneView(b) {
-    const dt = viewDt(b);
+    return boneViewAt(b, curTime);
+  }
+  function boneViewAt(b, frame) {
+    const dt = clamp(frame - b.time, 0, objectLifespan(b));
     return {
       id: b.id,
       ...worldObjectPose(b, b.time + dt, undefined, true),
@@ -1137,7 +1149,7 @@ import { desktop, notify } from './desktop.js';
       type: b.type,
       out: b.out,
       dt: dt,
-      active: curTime >= b.time && curTime - b.time < objectLifespan(b) && !previewRemoved.has(b.id),
+      active: frame >= b.time && frame - b.time < objectLifespan(b) && !previewRemoved.has(b.id),
       src: b
     };
   }
@@ -1493,7 +1505,7 @@ import { desktop, notify } from './desktop.js';
     ctx.fillRect(left, top, right - left, bottom - top);
 
     const previewOn = previewVisibility();
-    const visibleBones = state.bones.filter((b) => !b.repeatEffect && !isSoul(b) && previewOn(b));
+    const visibleBones = state.bones.filter((b) => b.kind !== 'attack' && !b.repeatEffect && !isSoul(b) && previewOn(b));
     const emittedBones = emissionSchedule().bones.filter((b) => {
       const source = boneById(b.loopRoot ?? b.emissionRoot);
       return !source || previewOn(source);
@@ -2048,18 +2060,18 @@ import { desktop, notify } from './desktop.js';
     }
   }
 
-  function drawSoulExtras(p, b, color) {
+  function drawSoulExtras(p, b, color, frame = curTime) {
     ctx.save();
     // The exported turn ends at total. A pause or an A/B stop before it keeps the rails.
-    if (b.kind === 'soulPurple' && curTime < timelineTotal()) {
+    if (b.kind === 'soulPurple' && frame < timelineTotal()) {
       const { xs, ys } = p.rails || railsFor(b, p);
-      clipToBoard(boardView());
+      clipToBoard(boardView(frame));
       ctx.strokeStyle = '#400040'; ctx.lineWidth = 2; ctx.beginPath();
       for (const x of xs) { ctx.moveTo(x - 1, -1000); ctx.lineTo(x - 1, 1480); }
       for (const y of ys) { ctx.moveTo(-1000, y - 1); ctx.lineTo(1640, y - 1); }
       ctx.stroke();
     } else if (b.kind === 'soulGreen' || b.kind === 'soulAqua' && b.aquaMode === 0) {
-      clipToBoard(boardView());
+      clipToBoard(boardView(frame));
       ctx.translate(p.x, p.y); ctx.strokeStyle = color; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.arc(0, 0, 30, 0, 2 * Math.PI); ctx.stroke();
       if (b.kind === 'soulGreen') {
@@ -2076,7 +2088,7 @@ import { desktop, notify } from './desktop.js';
       }
     } else if (b.kind === 'soulYellow' && b.aimMode) {
       const target = aimTarget || { x: p.x, y: p.y - 50 };
-      ctx.translate(target.x, target.y); ctx.rotate(-curTime * 5 * Math.PI / 180);
+      ctx.translate(target.x, target.y); ctx.rotate(-frame * 5 * Math.PI / 180);
       drawGmSprite('spr_battle_soul_yellow_target');
     }
     ctx.restore();
@@ -2546,7 +2558,7 @@ import { desktop, notify } from './desktop.js';
 
   function hitBoneTest(b, px, py) {
     b = boneCenter(b);
-    if (b.src.kind === 'soulGravity') return false;
+    if (b.src.kind === 'soulGravity' || b.src.kind === 'attack') return false;
     if (isEmitter(b.src) || ['presetInstance', 'parent', 'loop'].includes(b.src.kind)) return Math.hypot(px - b.x, py - b.y) <= S(12);
     if (b.src.kind === 'boneWall') {
       const pos = wallGeometry(b.src);
@@ -2645,7 +2657,10 @@ import { desktop, notify } from './desktop.js';
     if (e.button !== 0) return;
     canvasSnap = e.ctrlKey;
     if (placement) {
-      if (placement.mode === 'click') finishPlacement(toGame(e));
+      if (placement.mode === 'click') {
+        if (e.shiftKey) placeObject(toGame(e), placement.kind);
+        else finishPlacement(toGame(e));
+      }
       return;
     }
     if (playing && soulAtTime(curTime).kind === 'soulYellow' && soulAtTime(curTime).aimMode) {
@@ -3415,6 +3430,15 @@ import { desktop, notify } from './desktop.js';
         const loop = loopQueue.pop();
         const loopRoot = loop.loopRoot ?? loop.id;
         try {
+          if (loop.sequence) {
+            const make = compileSequence(loop.effectHost, loop.sequence, sequenceApi);
+            const count = loop.sequence.count * loop.sequence.waves;
+            if (steps + count > EMISSION_LIMIT) throw Error(msg('循环和发射事件合计超过 ') + EMISSION_LIMIT + msg(' 个。'));
+            steps += count;
+            const children = Array.from({ length: count }, (_, k) => ({ ...make(k), id: 'sq_' + loop.id + '_' + k, loopRoot }));
+            for (const child of children) onInstance(child);
+            continue;
+          }
           const formulas = validateLoop(loop);
           const pattern = loopPatternData(loop.loopPattern);
           const fields = formulas ? loopFormulaParameters(loop.loopTemplate) : null;
@@ -3696,7 +3720,19 @@ import { desktop, notify } from './desktop.js';
       const offset = roots.get(cue.emissionRoot)?.soulCueOffsets?.[cue.emissionPath];
       if (Number.isSafeInteger(offset)) cue.time = Math.max(0, cue.time + offset);
     }
-    emissionCache = { bones, shots, errors, presetInstances, soulCues };
+    const attacks = new Map();
+    for (const host of state.bones) {
+      if (host.kind !== 'attack') continue;
+      try {
+        const plan = attackPlan(host);
+        if (bones.length + plan.size > 20000) throw new Error(msg('场景展开超过 20000 个对象，请减少波次。'));
+        const children = expandAttack(host, attackApi, plan);
+        for (const b of children) if (liveAims.has(b.id)) captureAim(b, liveAims.get(b.id));
+        bones.push(...children);
+        attacks.set(host.id, plan);
+      } catch (error) { errors.set(host.id, error.message); }
+    }
+    emissionCache = { bones, shots, errors, presetInstances, soulCues, attacks, steps };
     return emissionCache;
   }
 
@@ -3766,7 +3802,7 @@ import { desktop, notify } from './desktop.js';
     if (playing) setPlaying(false);
     placement = { mode, kind: resourceKind };
     cv.classList.add('placing');
-    $('resource-message').textContent = mode === 'alt' ? msg('松开左 Alt 放置，Esc 取消。') : msg('在画布点击放置，Esc 取消。');
+    $('resource-message').textContent = mode === 'alt' ? msg('松开左 Alt 放置，Esc 取消。') : msg('点击放置，按住 Shift 连放，Esc 退出。');
     draw();
   }
 
@@ -4122,7 +4158,7 @@ import { desktop, notify } from './desktop.js';
       if (!e.dataTransfer?.types.includes(resourceDragType)) return;
       e.preventDefault();
       const kind = e.dataTransfer.getData(resourceDragType);
-      if (Object.hasOwn(OBJECT_LABELS, kind) && kind !== 'camera') apply(kind, e);
+      if (Object.hasOwn(OBJECT_LABELS, kind) && kind !== 'camera' && kind !== 'attack') apply(kind, e);
     });
     document.addEventListener('dragend', clear);
   }
@@ -4296,6 +4332,7 @@ import { desktop, notify } from './desktop.js';
   function pasteCopied() {
     if (copiedTweens.length) { pasteTweens(); return; }
     if (!clipboard.length) return;
+    if (presetsView && clipboard.some(b => b.kind === 'attack')) { notify(msg('请在场景时间轴上编辑攻击段。'), true); return; }
     pushUndo();
     const ids = [];
     const copiedIds = new Map(clipboard.map((bone) => [bone.id, nextId++]));
@@ -4895,6 +4932,11 @@ import { desktop, notify } from './desktop.js';
       Number.isSafeInteger(value) && value >= min && value <= max;
     const invalid = () => { throw new Error(project ? msg('项目包含无效的战斗框、对象、缓动或引用。') : msg('预设文件格式无效。')); };
     function readObjectMetadata(bone, entry) {
+      if (bone.kind === 'attack') {
+        if (!project || entry.parentBinding || entry.repeatEffect || entry.timelineCut != null) invalid();
+        bone.attack = readAttack(entry.attack);
+        attackPlan(bone);
+      }
       if (typeof entry.name === 'string') bone.name = entry.name;
       if (entry.parentBinding !== undefined) {
         const binding = entry.parentBinding;
@@ -4905,12 +4947,19 @@ import { desktop, notify } from './desktop.js';
       }
       if (entry.repeatEffect !== undefined) {
         const effect = entry.repeatEffect;
-        if (!canRepeatObject(bone) || !isObject(effect) || !isIntegerIn(effect.loopCount, 1, EMISSION_LIMIT)) invalid();
-        try {
-          const loopExpr = readLoopExpressions(effect.loopExpr);
-          bone.repeatEffect = { loopCount: effect.loopCount, loopExpr, loopPattern: loopPatternData(effect.loopPattern) };
-          validateLoop({ ...bone.repeatEffect, loopTemplate: bone });
-        } catch { invalid(); }
+        if (effect?.sequence) {
+          if (!sequenceKinds.includes(bone.kind) || entry.parentBinding || entry.follow_target > 0) invalid();
+          const sequence = effect.sequence;
+          compileSequence(bone, sequence, sequenceApi);
+          bone.repeatEffect = { sequence: structuredClone(sequence), loopCount: sequence.count * sequence.waves };
+        } else {
+          if (!canRepeatObject(bone) || !isObject(effect) || !isIntegerIn(effect.loopCount, 1, EMISSION_LIMIT)) invalid();
+          try {
+            const loopExpr = readLoopExpressions(effect.loopExpr);
+            bone.repeatEffect = { loopCount: effect.loopCount, loopExpr, loopPattern: loopPatternData(effect.loopPattern) };
+            validateLoop({ ...bone.repeatEffect, loopTemplate: bone });
+          } catch { invalid(); }
+        }
       }
       if (bone.kind === 'loop') {
         try { bone.loopPattern = loopPatternData(entry.loopPattern); } catch { invalid(); }
@@ -4975,6 +5024,7 @@ import { desktop, notify } from './desktop.js';
       if (!isObject(entry) || !isIntegerIn(entry.id, 1) ||
         !['x', 'y', 'angle', 'rotate', 'hspeed', 'vspeed'].every((key) => Number.isFinite(entry[key])) ||
         !isIntegerIn(entry.time, 0) || !isIntegerIn(entry.duration, Number.MIN_SAFE_INTEGER)) invalid();
+      if (entry.emitTarget === 'attack' || entry.loopTemplate?.kind === 'attack' || entry.loopTemplate?.repeatEffect?.sequence) invalid();
       if (entry.kind !== 'emitter') {
         if (!Object.hasOwn(BONE_MODES, entry.kind)) invalid();
         const bone = makeBone(entry.x, entry.y, entry.kind, entry.id);
@@ -5051,7 +5101,8 @@ import { desktop, notify } from './desktop.js';
 
     if (!Array.isArray(data.workspaces) || !data.workspaces.length ||
       !Array.isArray(data.dependencies)) invalid();
-    const workspaces = data.workspaces.map((entry) => {
+    const workspaces = data.workspaces.map((entry, index) => {
+      if (index && Array.isArray(entry?.bones) && entry.bones.some(b => b?.kind === 'attack')) invalid();
       if (!isObject(entry) || !isIntegerIn(entry.id, project ? 0 : 1) || typeof entry.name !== 'string' ||
         !Array.isArray(entry.bones) || !isObject(entry.board)) invalid();
       const board = { ...boardDefault };
@@ -5242,7 +5293,7 @@ import { desktop, notify } from './desktop.js';
     setVal('emitter-count', b.emitCount);
     const target = $('emitter-target');
     const items = Object.entries(OBJECT_LABELS).filter(([kind]) =>
-      !['emitter', 'texture', 'audio', 'camera', 'presetInstance', 'loop', 'parent'].includes(kind));
+      !['emitter', 'texture', 'audio', 'camera', 'presetInstance', 'loop', 'parent', 'attack'].includes(kind));
     const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
     for (const other of state.bones) {
       if (!isEmitter(other) || other === b || wouldCycle(b, 'emitter:' + other.id, project)) continue;
@@ -5893,6 +5944,7 @@ import { desktop, notify } from './desktop.js';
 
   function selectedLoopHost() {
     const host = selected.size === 1 ? primaryBone() : null;
+    if (host?.repeatEffect?.sequence) return null;
     return canRepeatObject(host) || host?.kind === 'loop' ? host : null;
   }
 
@@ -5983,6 +6035,15 @@ import { desktop, notify } from './desktop.js';
     }
 
     const b = primaryBone();
+    const attack = b?.kind === 'attack' && selected.size === 1;
+    $('wave-props').hidden = !attack;
+    $('seq-edit').hidden = !b?.repeatEffect?.sequence;
+    propsEl.classList.toggle('attack-properties', b?.kind === 'attack');
+    if (attack) {
+      const schedule = emissionSchedule(), plan = schedule.attacks.get(b.id);
+      $('wave-description').textContent = schedule.errors.get(b.id) ||
+        (b.time + '–' + plan.last + '  ·  ' + plan.frames.length + msg(' 波') + '  ·  ' + plan.size + msg(' 个对象'));
+    }
     syncParentControls();
     propsEl.classList.toggle('camera-properties', b === state.camera);
     if (b) boardSelected = false;
@@ -6099,7 +6160,7 @@ import { desktop, notify } from './desktop.js';
       if (b.kind === 'blaster' && GB_TARGET_LABELS[key]) text.nodeValue = GB_TARGET_LABELS[key];
       if (isEmitter(b) && key === 'rotate' && text?.nodeType === Node.TEXT_NODE) text.nodeValue = msg('角速度（°/帧）');
       input.disabled = unused.includes(key) || (b === state.camera && key === 'time');
-      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key) || isSoul(b) && unused.includes(key);
+      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key) || (isSoul(b) || b.kind === 'attack') && unused.includes(key);
       label.title = input.disabled ? msg('此骨头类型的生成方式固定了该属性') : '';
       if (isEmitter(b) && key === 'duration') label.title = msg('-1 为不限，发射次数仍有效');
       if (isNumberControl(input)) input.placeholder = input.disabled ? '—' : '';
@@ -6145,6 +6206,7 @@ import { desktop, notify } from './desktop.js';
 
     let hint = isSoul(b) ? msg('播放时用方向键移动，按住 X 或 Shift 慢走。') :
       isMediaObject(b) ? msg('导出时按 GameMaker 资源名引用。') : boneMode(b).fn || '';
+    if (b.kind === 'attack') hint = msg('双击时间轴上的攻击段可编辑每波参数。');
     if (b.kind === 'bullet') hint = msg('基础弹幕触发受击事件，默认不扣血或回血。自定义精灵和路径请在游戏中确认。');
     if (b.kind === 'guardArrow') hint = msg('切换到绿色灵魂，用护盾挡住箭矢。');
     if (b.kind === 'audio') {
@@ -6159,7 +6221,8 @@ import { desktop, notify } from './desktop.js';
     if (soulHints[b.kind]) hint = msg(soulHints[b.kind]);
     if (b.kind === 'soulBlue') hint = msg('播放时沿垂直于重力的方向移动，按反重力方向键跳跃。');
     if (b.kind === 'soulGravity') hint = msg('在生成帧向当前位置施加重力冲击。');
-    if (b.repeatEffect) hint = emissionSchedule().errors.get(b.id) || msg('重复 · ') + b.repeatEffect.loopCount + msg(' 份');
+    if (b.repeatEffect?.sequence) hint = emissionSchedule().errors.get(b.id) || msg('批量编排') + ' · ' + b.repeatEffect.sequence.waves + msg(' 波') + ' × ' + b.repeatEffect.sequence.count + msg(' 份');
+    else if (b.repeatEffect) hint = emissionSchedule().errors.get(b.id) || msg('重复 · ') + b.repeatEffect.loopCount + msg(' 份');
     if (pair && unlocked) hint += msg(' · 拖动蓝色内端手柄可单独调整长度');
     if (pair && !unlocked) hint += msg(' · 间隙位置偏移：正值向') + (pair[0] === 'x' ? msg('右') : msg('下')) + msg('移动');
     if (b.tws && b.tws.length) {
@@ -6575,6 +6638,7 @@ import { desktop, notify } from './desktop.js';
     $('twq-heading').hidden = isPresetObject;
     listEl.hidden = isPresetObject;
     $('btn-twq-add').disabled = !host || !twqProps().length;
+    $('props-stagger').hidden = $('twq-stagger').hidden = !staggerTargets().length;
     if (!host) {
       listEl.innerHTML = '';
       badge.textContent = '';
@@ -7286,7 +7350,7 @@ import { desktop, notify } from './desktop.js';
   }
 
   function objectLabel(b) {
-    return b.name?.trim() || (b.kind === 'presetInstance' && presetById(b.presetId)?.name) ||
+    return b.name?.trim() || (b.kind === 'attack' && msg(attackNames[b.attack?.mode] || '攻击段') + ' #' + b.id) || (b.kind === 'presetInstance' && presetById(b.presetId)?.name) ||
       b.assetName || (OBJECT_LABELS[b.kind] || msg('骨头')) + ' #' + b.id;
   }
 
@@ -7392,7 +7456,6 @@ import { desktop, notify } from './desktop.js';
     soulToggle.setAttribute('aria-pressed', String(soulVisible));
     $('btn-del').disabled = selected.size > 0 && !state.bones.some(isSelectedForDeletion) &&
       !emissionSchedule().soulCues.some(isSelectedForDeletion);
-    $('btn-batch').disabled = !selected.size;
     const objects = state.bones.filter(b => !isSoul(b) && b.kind !== 'camera');
     $('bone-count').textContent = '(' + objects.length + ')';
     let collapsed = collapsedObjectTracks.get(state);
@@ -7651,6 +7714,10 @@ import { desktop, notify } from './desktop.js';
   /* 轨道排版：手动指定的轨道优先落位，其余按开始帧自动装箱；同一轨道内不重叠 */
   function timelineBarDuration(b) {
     if (b.kind === 'camera') return 1;
+    if (b.repeatEffect?.sequence) {
+      const life = objectLifespan(b);
+      return Number.isFinite(life) ? life : -1;
+    }
     if (Number.isSafeInteger(b.timelineCut)) return b.timelineCut;
     if (b.kind === 'audio') return audioEndFrame(b) - b.time;
     if (b.kind === 'presetInstance' || b.kind === 'loop') {
@@ -8299,7 +8366,7 @@ import { desktop, notify } from './desktop.js';
 
   /* 单根骨头的轨道条 */
   function drawBoneBar(g, m, b, y, bh, soloRows, bulletTail, cueEnd) {
-    if (b.kind === 'blaster') {
+    if (b.kind === 'blaster' && !b.repeatEffect?.sequence) {
       drawBlasterBar(g, m, b, y, bh, b.hidden || (soloRows && !b.solo));
       return;
     }
@@ -8322,6 +8389,17 @@ import { desktop, notify } from './desktop.js';
       isEmitter(b) ? '#adadad' : isSoul(b) ? '#424242' : (TYPE_COLORS[b.type] || '#ffffff');
     tlRect(g, x0, y, w, bh);
     g.fill();
+    if (b.repeatEffect?.sequence && !emissionSchedule().errors.has(b.id)) {
+      const cfg = b.repeatEffect.sequence;
+      g.fillStyle = '#000';
+      for (let i = 0; i < cfg.waves && b.time + i * cfg.interval < t1; i++) g.fillRect(tlX(b.time + i * cfg.interval, m), y, 2, 5);
+    }
+    if (b.kind === 'attack') {
+      const plan = emissionSchedule().attacks.get(b.id);
+      g.fillStyle = plan ? '#000' : '#f00';
+      for (const t of plan?.frames || []) if (t < t1) g.fillRect(tlX(t, m), y, 2, 5);
+      if (!plan) g.fillRect(x0, y, w, 4);
+    }
     if (isSoul(b)) {
       // 用窄色条区分灵魂模式，轨道背景保持灰阶。
       g.fillStyle = soulColors[b.kind];
@@ -8366,7 +8444,7 @@ import { desktop, notify } from './desktop.js';
       g.textAlign = 'left';
       g.textBaseline = 'middle';
       const duration = timelineBarDuration(b);
-      const label = b.name || (b.kind === 'presetInstance' ? (presetById(b.presetId)?.name || OBJECT_LABELS[b.kind]) :
+      const label = b.name || (b.repeatEffect?.sequence ? objectLabel(b) + ' × ' + b.repeatEffect.loopCount : b.kind === 'attack' ? objectLabel(b) : b.kind === 'presetInstance' ? (presetById(b.presetId)?.name || OBJECT_LABELS[b.kind]) :
         isSoul(b) ? OBJECT_LABELS[b.kind] + (b.emissionRoot == null ? '' : msg(' · 预设/发射器')) : '#' + b.id +
         (duration >= 0 ? ' ' + timeText(duration, b.time) : ' ∞') + (n ? ' ⇢' + n : ''));
       g.fillText(label, x0 + 9, y + bh / 2, w - 14);
@@ -8897,7 +8975,7 @@ import { desktop, notify } from './desktop.js';
           if (Math.abs(p.x - tlX(b.time, m)) <= 7) return { type: 'bar', bone: b };
           continue;
         }
-        if (b.kind === 'blaster') {
+        if (b.kind === 'blaster' && !b.repeatEffect?.sequence) {
           const y = TL_RULER + lane * TL_LANE + 1.5;
           const marker = blasterMarkers(b, m).find((mark) => mark.anchor <= tlX(boneEnd(b), m) && Math.abs(p.x - mark.x) <= 6 &&
             p.y >= y && p.y <= y + TL_LANE - 3);
@@ -8921,7 +8999,7 @@ import { desktop, notify } from './desktop.js';
               min: row.items[index - 1].t + 1, max: Math.min(m.total, row.items[index + 1]?.t ?? m.total) - 1 };
           }
           const x0 = tlX(b.time, m), x1 = tlX(end, m);
-          if (!row.soul && !isEmitter(b) && b.kind !== 'presetInstance' && (x1 - x0 >= 14 || b.kind === 'audio' && duration >= 0)) {
+          if (!row.soul && !isEmitter(b) && !b.repeatEffect?.sequence && b.kind !== 'presetInstance' && (x1 - x0 >= 14 || b.kind === 'audio' && duration >= 0)) {
             const edge = Math.min(TL_EDGE, (x1 - x0) / 3);
             if (p.x - x0 <= edge) return { type: 'trimL', bone: b };
             if (x1 - p.x <= edge && (b.kind !== 'audio' || duration >= 0)) return { type: 'trimR', bone: b };
@@ -9504,7 +9582,21 @@ import { desktop, notify } from './desktop.js';
     }
   }
 
+  const liveAims = new Map();
+  function lockShots(objects, frame) {
+    for (const b of objects) {
+      if (!b.aimAxis || b.time !== frame || !soulPreview) continue;
+      const point = { x: soulPreview.x, y: soulPreview.y };
+      liveAims.set(b.id, point);
+      captureAim(b, point);
+    }
+  }
+  function resetAims() {
+    if (liveAims.size) emissionCache = null;
+    liveAims.clear();
+  }
   function setPlaying(v) {
+    resetAims();
     previewRemoved.clear();
     playing = !!v;
     $('tl-play').setAttribute('aria-pressed', String(playing));
@@ -9534,6 +9626,7 @@ import { desktop, notify } from './desktop.js';
     if (curTime >= r.b) {
       if ($('tl-loop').checked) {
         curTime = previous = r.a;
+        resetAims();
         previewRemoved.clear();
         clearSoulPreview();
         for (const id of playingAudio.keys()) stopPreviewAudio(id);
@@ -9545,7 +9638,7 @@ import { desktop, notify } from './desktop.js';
     }
     if (playing) {
       const previewOn = previewVisibility();
-      const visible = state.bones.filter(b => !b.repeatEffect).concat(emissionSchedule().bones).filter((b) =>
+      const visible = state.bones.filter(b => b.kind !== 'attack' && !b.repeatEffect).concat(emissionSchedule().bones).filter((b) =>
         previewOn(boneById(b.loopRoot ?? b.emissionRoot) || b) && !b.hidden);
       // Do not skip a short cue, a shield impact or a shot when a render spans
       // several game steps. Keep fractional time for smooth canvas playback.
@@ -9555,11 +9648,15 @@ import { desktop, notify } from './desktop.js';
         curTime = frame;
         const objects = active(frame);
         advanceSoulPreview(objects, 1);
+        lockShots(objects, frame);
         previewBulletEvents(objects);
       }
       curTime = target;
       const objects = active(target);
-      if (!soulPreview) advanceSoulPreview(objects, 0);
+      if (!soulPreview) {
+        advanceSoulPreview(objects, 0);
+        lockShots(objects, Math.floor(target));
+      }
       syncPreviewAudio(objects);
       syncGameEffects(visible);
     }
@@ -10502,6 +10599,10 @@ import { desktop, notify } from './desktop.js';
       return;
     }
     if (hit.type === 'bar' && hit.bone) {
+      if (hit.bone.repeatEffect?.sequence) { selectSingle(hit.bone.id); renderAll(); openComposer(); return; }
+      if (hit.bone.kind === 'attack') {
+        selectSingle(hit.bone.id); renderAll(); openAttackEditor(); return;
+      }
       if (!selected.has(hit.bone.id)) tlSelect(hit.bone, '');
       const key = twHostKey(hit.bone);
       twOpenState[key] = !twIsOpen(hit.bone);
@@ -10619,8 +10720,8 @@ import { desktop, notify } from './desktop.js';
     return boneMode(b).definition.parameters[prop]?.gmlInstanceProperty || prop;
   }
 
-  function boneCall(b) {
-    if (b.kind === 'bullet') return 'instance_create_depth(' + gmlNumber(b.x) + ', ' + gmlNumber(b.y) + ', 0, battle_bullet)';
+  function boneCall(b, number = gmlNumber) {
+    if (b.kind === 'bullet') return 'instance_create_depth(' + number(b.x) + ', ' + number(b.y) + ', 0, battle_bullet)';
     const mode = boneMode(b);
     const { gml } = mode.definition;
     const args = gml.arguments.slice(0, gml.editorExportCount).map(function (argument) {
@@ -10642,33 +10743,33 @@ import { desktop, notify } from './desktop.js';
       return value;
     });
     return mode.fn + '(' + args.map(function (value) {
-      return typeof value === 'number' ? gmlNumber(value) : String(value);
+      return typeof value === 'number' ? number(value) : String(value);
     }).join(', ') + ')';
   }
 
   // UTEU's ELASTIC.IN_OUT tests the wrong half after shifting t. Its separate
   // IN and OUT curves are valid. Two half-duration animations also work for odd lengths.
-  function nativeTween(target, prop, start, change, t) {
+  function nativeTween(target, prop, start, change, t, number = gmlNumber) {
     const call = (ease, from, delta, duration, delay) => 'Anim_Create(' + target + ', "' + prop + '", ANIM_TWEEN.' +
-      t.type + ', ANIM_EASE.' + ease + ', ' + from + ', ' + delta + ', ' + gmlNumber(duration) + ', ' + gmlNumber(delay) + ');';
+      t.type + ', ANIM_EASE.' + ease + ', ' + from + ', ' + delta + ', ' + number(duration) + ', ' + number(delay) + ');';
     if (t.type !== 'ELASTIC' || t.ease !== 'IN_OUT') return call(t.ease, start, change, t.dur, t.delay);
     const half = Math.max(1, t.dur) / 2, delta = '((' + change + ') / 2)';
     return call('IN', start, delta, half, t.delay) + ' ' +
       call('OUT', '(' + start + ' + ' + delta + ')', delta, half, (t.delay || 0) + half);
   }
 
-  function exportBoneAnimations(b, name) {
+  function exportBoneAnimations(b, name, number = gmlNumber) {
     const mode = boneMode(b);
     const exclusive = exclusiveProps(b);
     let code = '';
     const write = function (target, prop, start, change, t) {
-      code += '\t' + nativeTween(target, prop, start, change, t) + '\n';
+      code += '\t' + nativeTween(target, prop, start, change, t, number) + '\n';
     };
     if (b.kind === 'circle') {
-      code += '\t' + name + '.duration = ' + gmlNumber(b.duration) + ';\n';
-      code += '\t' + name + '.rott = ' + gmlNumber(boneParam(b, 'phase')) + ';\n';
+      code += '\t' + name + '.duration = ' + number(b.duration) + ';\n';
+      code += '\t' + name + '.rott = ' + number(boneParam(b, 'phase')) + ';\n';
       for (const prop of ['hspeed', 'vspeed']) {
-        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
       }
     }
     if (b.kind === 'bullet') {
@@ -10681,10 +10782,10 @@ import { desktop, notify } from './desktop.js';
         image_xscale: twBase(b, 'scaleX'), image_yscale: twBase(b, 'scaleY'),
         image_index: twBase(b, 'spriteFrame'), image_speed: twBase(b, 'spriteSpeed') };
       for (const [key, value] of Object.entries(fields)) {
-        code += '\t' + name + '.' + key + ' = ' + (key === 'sprite_index' ? value : gmlNumber(Number(value))) + ';\n';
+        code += '\t' + name + '.' + key + ' = ' + (key === 'sprite_index' ? value : number(Number(value))) + ';\n';
       }
       for (const prop of ['hspeed','vspeed']) {
-        if (!zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+        if (!zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
       }
     }
     if (['circle', 'solid'].includes(b.kind) && b.auto_destroy) code += '\t' + name + '.auto_destroy = true;\n';
@@ -10703,10 +10804,10 @@ import { desktop, notify } from './desktop.js';
     const targets = mode.pair ? [name + '[0]', name + '[1]'] : [name];
     for (const [index, target] of targets.entries()) {
       if (b.alpha !== undefined && b.alpha !== 1 && mode.definition.parameters.alpha) {
-        code += '\t' + target + '.image_alpha = ' + gmlNumber(clamp(b.alpha, 0, 1)) + ';\n';
+        code += '\t' + target + '.image_alpha = ' + number(clamp(b.alpha, 0, 1)) + ';\n';
       }
       if (b.angle_offset !== undefined && b.angle_offset !== 180) {
-        code += '\t' + target + '.angle_offset = ' + gmlNumber(b.angle_offset) + ';\n';
+        code += '\t' + target + '.angle_offset = ' + number(b.angle_offset) + ';\n';
       }
       if (b.path_function && supportsPath(b)) {
         if (!/^[A-Za-z_]\w*$/.test(b.path_function)) throw new Error(msg('精灵或函数名无效') + ' #' + b.id);
@@ -10714,17 +10815,17 @@ import { desktop, notify } from './desktop.js';
       }
       if (b.disposable && mode.definition.parameters.disposable) code += '\t' + target + '.disposable = true;\n';
       if ((mode.edge || mode.pair) && b.emissionAngle) {
-        code += '\t' + target + '.' + instanceField(b, 'angle') + ' += ' + gmlNumber(b.emissionAngle) + ';\n';
+        code += '\t' + target + '.' + instanceField(b, 'angle') + ' += ' + number(b.emissionAngle) + ';\n';
       }
       if (mode.pair) {
         const [axis] = mode.pair;
         const prop = axis === 'x' ? 'hspeed' : 'vspeed';
-        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + gmlNumber(b[prop]) + ' * global.delta_time_factor;\n';
+        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
         if (pairUsesAnchors(b)) {
           // Both edge constructors already place point=1 at the board boundary.
           if (b.gapLocked === false) {
             const key = PAIR_LENGTH_KEYS[index];
-            const length = b[key] === undefined ? 'max(0, ' + target + '.length)' : gmlNumber(twBase(b, key));
+            const length = b[key] === undefined ? 'max(0, ' + target + '.length)' : number(twBase(b, key));
             code += '\t' + target + '.length = ' + length + ';\n';
           }
         }
@@ -10732,7 +10833,7 @@ import { desktop, notify } from './desktop.js';
       if (b.follow) {
         for (const prop of ['hspeed', 'vspeed']) {
           // Create ran before the constructor assigned speed. Seed the local accumulator explicitly.
-          code += '\t' + target + '._' + prop + ' = ' + gmlNumber(zeroExportSpeed(b, prop) ? 0 : twBase(b, prop)) + ';\n';
+          code += '\t' + target + '._' + prop + ' = ' + number(zeroExportSpeed(b, prop) ? 0 : twBase(b, prop)) + ';\n';
           code += '\t' + target + '.' + prop + ' = 0;\n';
         }
       }
@@ -10740,15 +10841,15 @@ import { desktop, notify } from './desktop.js';
         if (!t || !supported.has(t.prop) || exclusive.has(t.prop) || zeroExportSpeed(b, t.prop)) continue;
         if (b.kind === 'texture' && t.prop === 'scale') {
           const start = twStart(b, t);
-          write(target, 'image_xscale', gmlNumber(start), gmlNumber(t.to - start), t);
-          write(target, 'image_yscale', gmlNumber(start), gmlNumber(t.to - start), t);
+          write(target, 'image_xscale', number(start), number(t.to - start), t);
+          write(target, 'image_yscale', number(start), number(t.to - start), t);
           continue;
         }
         if (t.prop === 'gapPosition') {
           const direction = index === 0 ? 1 : -1;
           const start = twStart(b, t);
-          const initial = target + '.length + (' + gmlNumber(direction * start) + ')';
-          write(target, 'length', '(' + initial + ')', gmlNumber(direction * (t.to - start)), t);
+          const initial = target + '.length + (' + number(direction * start) + ')';
+          write(target, 'length', '(' + initial + ')', number(direction * (t.to - start)), t);
           continue;
         }
         if (PAIR_LENGTH_KEYS.includes(t.prop)) {
@@ -10756,9 +10857,9 @@ import { desktop, notify } from './desktop.js';
           const start = twStart(b, t);
           if (typeof t.from !== 'number' && b[t.prop] === undefined) {
             const initial = target + '.length';
-            write(target, 'length', initial, '(' + gmlNumber(t.to) + ' - ' + initial + ')', t);
+            write(target, 'length', initial, '(' + number(t.to) + ' - ' + initial + ')', t);
           } else {
-            write(target, 'length', gmlNumber(start), gmlNumber(t.to - start), t);
+            write(target, 'length', number(start), number(t.to - start), t);
           }
           continue;
         }
@@ -10766,12 +10867,12 @@ import { desktop, notify } from './desktop.js';
         const start = twStart(b, t);
         if (mode.pair && ['x', 'y', 'angle'].includes(t.prop)) {
           const shift = start - twBase(b, t.prop);
-          write(target, prop, '(' + target + '.' + prop + ' + (' + gmlNumber(shift) + '))', gmlNumber(t.to - start), t);
+          write(target, prop, '(' + target + '.' + prop + ' + (' + number(shift) + '))', number(t.to - start), t);
         } else if (mode.edge?.[0] === t.prop && typeof t.from !== 'number') {
           const initial = target + '.' + prop;
-          write(target, prop, initial, '(' + gmlNumber(t.to) + ' - ' + initial + ')', t);
+          write(target, prop, initial, '(' + number(t.to) + ' - ' + initial + ')', t);
         } else {
-          write(target, prop, gmlNumber(start), gmlNumber(t.to - start), t);
+          write(target, prop, number(start), number(t.to - start), t);
         }
       }
     }
@@ -11416,9 +11517,25 @@ import { desktop, notify } from './desktop.js';
     }
     const a = state.board;
     const embedded = new Map(schedule.soulCues.map(cue => [cue.time, cue]));
-    const objects = state.bones.filter(b =>
-      !b.repeatEffect && !isEmitter(b) && !['presetInstance', 'parent', 'loop'].includes(b.kind) && (!isSoul(b) || !embedded.has(b.time)))
-      .concat(schedule.bones.filter(b => !isSoul(b)), [...embedded.values()], state.camera.cues || []);
+    const allObjects = state.bones.filter(b =>
+      !b.repeatEffect && !isEmitter(b) && !['presetInstance', 'parent', 'loop', 'attack'].includes(b.kind) && (!isSoul(b) || !embedded.has(b.time)))
+      .concat(schedule.bones.filter(b => !isSoul(b) && b.attackRoot == null), [...embedded.values()], state.camera.cues || []);
+    const compact = new Map(), batches = new Map();
+    for (const b of schedule.bones) {
+      if (b.loopRoot == null || !String(b.id).startsWith('sq_') || b.emissionRoot != null) continue;
+      if (!batches.has(b.loopRoot)) batches.set(b.loopRoot, []);
+      batches.get(b.loopRoot).push(b);
+    }
+    for (const [id, children] of batches) {
+      // Other kinds can involve linked handles, compound geometry or per-frame writes.
+      if (!Number.isSafeInteger(id) || children.length < 2 || children.some(b =>
+        !['normal', 'bullet', 'top', 'bottom', 'left', 'right'].includes(b.kind) || b.follow || b.timelineCut != null ||
+        b.path_function || b.mods?.length || b.templateMotion || hasPoseParent(b) || exclusiveProps(b).size)) continue;
+      const code = sequenceGml(id, children, (b, number) =>
+        '    var _shot = ' + boneCall(b, number) + ';\n' + exportBoneAnimations(b, '_shot', number).trimEnd(), gmlNumber);
+      if (code) compact.set(id, code);
+    }
+    const objects = allObjects.filter(b => !compact.has(b.loopRoot));
     const emitterIds = new Set(schedule.shots.map(shot => shot.emissionSource));
     validateMods(objects.concat(state.bones.filter(b => b.kind === 'presetInstance'),
       projectEmitters().filter(emitter => emitterIds.has(emitter.id))));
@@ -11544,8 +11661,12 @@ import { desktop, notify } from './desktop.js';
     }
     if (objects.some(b => b.kind === 'soulYellow' && b.aimMode)) out += aimedShot;
     out += boardGml(a, gmlNumber);
+    for (const code of compact.values()) out += '\n' + code;
+    for (const host of state.bones) {
+      if (host.kind === 'attack') out += '\n' + attackGml(host, schedule.attacks.get(host.id));
+    }
     const dependencies = new Set();
-    for (const b of objects) {
+    for (const b of allObjects) {
       if (b.kind === 'bullet' && b.gmlAsset && b.gmlAsset !== 'spr_default') dependencies.add(msg('精灵资源名') + ' ' + b.gmlAsset);
       if (b.path_function && supportsPath(b)) dependencies.add(msg('路径函数') + ' ' + b.path_function);
     }
@@ -11859,11 +11980,11 @@ import { desktop, notify } from './desktop.js';
       ta.value = text;
       ta.style.position = 'fixed';
       ta.style.left = '-9999px';
-      document.body.appendChild(ta);
+      (document.querySelector('dialog[open]') || document.body).appendChild(ta);
       ta.select();
       let ok = false;
       try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
-      document.body.removeChild(ta);
+      ta.remove();
       return ok;
     }
   }
@@ -11914,7 +12035,7 @@ import { desktop, notify } from './desktop.js';
     $('batch-generate').disabled = !!plan.error;
   }
 
-  $('btn-batch').addEventListener('click', function () {
+  function repeatByFrame() {
     batchSource = state.bones.filter(function (b) { return selected.has(b.id); });
     if (!batchSource.length) return;
     if (playing) setPlaying(false);
@@ -11923,7 +12044,167 @@ import { desktop, notify } from './desktop.js';
     configureTimeInput($('batch-offset'), NaN, at);
     updateBatchPreview();
     batchDialog.showModal();
+  }
+  function staggerTargets() {
+    if (boardSelected || selected.size < 2) return [];
+    const selectedObjects = new Map(state.bones.map(b => [b.id, b]));
+    const targets = [...selected].map(id => selectedObjects.get(id));
+    return targets.every(b => b && (!specialKinds.has(b.kind) || b.kind === 'platform') && !isEmitter(b)) &&
+      targets.some(b => b.tws?.length) ? targets : [];
+  }
+  const showStagger = staggerEditor({
+    base: twBase, label: objectLabel, life: objectLifespan,
+    accepts: (b, t) => twPropAllowed(b, t.prop) && (t.type !== 'CUSTOM' || customAllowed(b, t.prop)),
+    apply(edits) {
+      pushUndo();
+      for (const { b, tws, end, extend } of edits) {
+        b.tws = tws;
+        if (extend) setTimelineCut(b, end);
+      }
+      twSel = modSel = null;
+      openInspector('tweens'); renderAll(); save();
+    }
   });
+  function openStagger() {
+    const targets = staggerTargets();
+    if (!targets.length) return;
+    if (playing) setPlaying(false);
+    showStagger(targets);
+  }
+  $('props-stagger').onclick = $('twq-stagger').onclick = openStagger;
+  const attackApi = {
+    board: boardView, soul: t => sceneParentPose('soul', t),
+    make: (kind, id) => makeBone(0, 0, kind, id),
+    curves: curveLabels, copy: copyText, repeat: repeatByFrame, end: boneEnd, stagger: openStagger,
+    draw(target, bullets, frame, soul) {
+      const canvasContext = ctx;
+      ctx = target;
+      try {
+        ctx.imageSmoothingEnabled = false;
+        for (const b of bullets) {
+          if (frame < b.time || frame >= b.time + objectLifespan(b)) continue;
+          const v = boneViewAt(b, frame);
+          drawBoneContents(v, v.alpha);
+        }
+        const actor = soulAtTime(frame), color = soulColors[actor.kind] || '#ff0000';
+        drawSoulExtras(soul, actor, color, frame);
+        ctx.save(); ctx.translate(soul.x, soul.y); ctx.rotate(soulAngle(actor) * Math.PI / 180);
+        drawGmSprite('spr_battle_soul', 0, 1, 1, color); ctx.restore();
+      } finally { ctx = canvasContext; }
+    },
+    apply(host, clip, bullets, total) {
+      pushUndo();
+      if (bullets) {
+        const items = bullets.map(({ attackRoot, emissionRoot, aimAxis, aimShift, ...bone }) => ({
+          ...bone, id: nextId++, hidden: host?.hidden ?? false, solo: host?.solo ?? false
+        }));
+        if (host) state.bones.splice(state.bones.indexOf(host), 1, ...items);
+        else state.bones.push(...items);
+        selected = new Set(items.map(b => b.id));
+      } else {
+        if (host) Object.assign(host, { time: clip.time, duration: clip.duration, attack: clip.attack });
+        else state.bones.push({ ...clip, id: nextId++ });
+        selectSingle(host?.id ?? clip.id);
+      }
+      state.total = total;
+      boardSelected = false; twSel = modSel = null;
+      curTime = attackPlan(clip).first;
+      openInspector('properties');
+      renderAll(); save();
+    }
+  };
+  const wavePanel = waveEditor(attackApi);
+  function openAttackEditor() {
+    if (playing) setPlaying(false);
+    finishPlacement(null);
+    const hasSelection = state.bones.some(b => selected.has(b.id));
+    if (presetsView) {
+      if (hasSelection) repeatByFrame();
+      else notify(msg('请在场景时间轴上编辑攻击段。'), true);
+      return;
+    }
+    wavePanel.open({ frame: Math.round(curTime), total: timelineTotal(), nextId, hasSelection, canStagger: !!staggerTargets().length,
+      host: selected.size === 1 && primaryBone()?.kind === 'attack' ? primaryBone() : null,
+      ab: abA != null && abB > abA ? { a: abA, b: abB } : null });
+  }
+  const sequenceKinds = Object.keys(boneDefinitions).filter(k => !specialKinds.has(k) || ['platform','blaster','guardArrow','boneWall','roundWall'].includes(k));
+  function canSequence(b) {
+    return sequenceKinds.includes(b.kind) && !b.parentBinding && !(b.follow_target > 0) &&
+      (!b.repeatEffect || b.repeatEffect.sequence) && !state.bones.some(child => child.parentBinding?.id === b.id || followInstance(child) === b);
+  }
+  const sequenceApi = {
+    pattern: loopPatternData, place: loopPlacement,
+    ...attackApi, label: objectLabel, life: objectLifespan, props: boneTweenProps, shift: shiftTw,
+    base: twBase, random: loopFormulaRandom, evaluate: evalFormulaAst, examples: openAttackEditor,
+    fields(b) {
+      return Object.fromEntries(Object.entries(boneMode(b).definition.parameters).filter(([k, field]) =>
+        k !== 'time' && k !== 'follow_target' && field.editable !== false));
+    },
+    parse(expr, variables) {
+      if (typeof expr !== 'string' || !expr.trim() || expr.length > 512) throw Error(msg('请输入有效的公式。'));
+      const ast = parseFormulaSrc(expr);
+      validateFormulaAst(ast, variables);
+      function check(node) {
+        if (node.t === 'var' && !variables.includes(node.name)) throw Error(msg('未知变量 ') + node.name);
+        node.args?.forEach(check);
+        if (node.a) check(node.a);
+        if (node.b) check(node.b);
+      }
+      check(ast); return ast;
+    },
+    create(kind, time, id) {
+      const board = boardView(time);
+      const b = makeBone(board.x - 40, board.y, kind, id);
+      b.time = time;
+      if (!specialKinds.has(kind)) b.duration = 60;
+      return b;
+    },
+    remove(hosts) {
+      pushUndo();
+      for (const host of hosts) delete host.repeatEffect;
+      renderAll(); save();
+    },
+    commit({ hosts, children, existing, start, total }, bake) {
+      pushUndo();
+      const ids = new Set();
+      for (const [index, h] of hosts.entries()) {
+        const count = h.repeatEffect.loopCount;
+        const items = bake ? children.slice(index * count, (index + 1) * count) : [h];
+        const group = items.map((item, i) => {
+          const b = structuredClone(item);
+          if (i || !existing) b.id = nextId++;
+          if (i) delete b.track;
+          ids.add(b.id);
+          return b;
+        });
+        if (existing) state.bones.splice(state.bones.findIndex(b => b.id === h.id), 1, ...group);
+        else state.bones.push(...group);
+      }
+      selected = ids; twSel = modSel = null; boardSelected = false;
+      state.total = total; curTime = start;
+      openInspector('properties'); renderAll(); save();
+    }
+  };
+  const sequencePanel = composer(sequenceApi);
+  function openComposer() {
+    if (playing) setPlaying(false);
+    finishPlacement(null);
+    if (selected.size === 1 && primaryBone()?.kind === 'attack') { openAttackEditor(); return; }
+    const items = [...selected].map(boneById).filter(b => b && b !== state.camera);
+    const templates = items.filter(canSequence);
+    if (items.length && templates.length !== items.length) {
+      notify(msg('选区含绑定、旧重复效果或非弹幕对象，已打开按帧复制。'));
+      repeatByFrame(); return;
+    }
+    const used = emissionSchedule().steps - templates.reduce((sum, b) => sum + (b.repeatEffect?.loopCount || 0), 0);
+    sequencePanel.open({ selected: templates, kinds: sequenceKinds.map(k => [k, OBJECT_LABELS[k]]),
+      kind: sequenceKinds.includes(resourceKind) ? resourceKind : 'normal', used: Math.max(0, used), allUsed: emissionSchedule().steps,
+      frame: Math.min(59999, Math.round(curTime)), total: timelineTotal(), nextId,
+      hasSelection: !!items.length, canStagger: !!staggerTargets().length,
+      ab: abA != null && abB > abA ? { a: abA, b: abB } : null });
+  }
+  $('btn-batch').onclick = $('seq-edit').onclick = openComposer;
+  $('wave-edit').onclick = openAttackEditor;
   $('batch-cancel').addEventListener('click', function () { batchDialog.close(); });
   batchForm.addEventListener('input', updateBatchPreview);
   batchForm.addEventListener('submit', function (e) {
@@ -12142,7 +12423,7 @@ import { desktop, notify } from './desktop.js';
       if (fromLeft) item.delay = frame - twHostStart(host);
       item.dur = fromLeft ? e - frame : frame - s;
     } else {
-      const objects = state.bones.filter(bone => selected.has(bone.id) && !isSoul(bone) &&
+      const objects = state.bones.filter(bone => selected.has(bone.id) && !isSoul(bone) && !bone.repeatEffect?.sequence &&
         bone.time < frame && frame < timelineRangeEnd(bone));
       if (objects.length) {
         pushUndo();
@@ -12223,6 +12504,9 @@ import { desktop, notify } from './desktop.js';
     }
 
     if (!e.repeat && !drag && !tlDrag) {
+      if (!mod && !e.altKey && key === 'b' && modal.style.display !== 'flex') {
+        e.preventDefault(); $('btn-batch').click(); return;
+      }
       if (mod && key === 'b' && splitSelectedAudio()) { e.preventDefault(); return; }
       if (!mod && !e.altKey && (key === 'q' || key === 'e') && trimTimelineSelection(key === 'q')) {
         e.preventDefault();
@@ -12348,6 +12632,8 @@ import { desktop, notify } from './desktop.js';
   if (!window.__TAURI_INTERNALS__) window.__tlDebug = {
     get state() { return state; },
     get soulPreview() { return soulPreview; },
+    get sequenceChildren() { return emissionSchedule().bones.filter(b => String(b.id).startsWith('sq_')); },
+    get attackChildren() { return emissionSchedule().bones.filter(b => b.attackRoot != null); },
     get soulShots() { return soulShots; },
     confineSoul, isRemoved: id => previewRemoved.has(id),
     get playing() { return playing; },

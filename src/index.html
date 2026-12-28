@@ -8,6 +8,7 @@
 <link rel="preload" href="assets/fzxs.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="base.css">
 <link rel="stylesheet" href="pixel.css">
+<link rel="stylesheet" href="wave.css">
 </head>
 <body>
 <!-- Lucide 0.468.0
@@ -222,6 +223,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       </div>
       <fieldset id="props" disabled>
         <legend id="props-title">未选中</legend>
+        <button type="button" id="props-stagger" hidden>错开动画</button>
+        <button type="button" id="seq-edit" hidden>编辑编排 (B)</button>
+        <div id="wave-props" hidden><button type="button" id="wave-edit">编辑攻击段 (B)</button><p id="wave-description"></p></div>
         <label id="soul-choice" hidden>灵魂颜色<select id="soul-color"></select></label>
         <label id="parent-binding-panel" hidden>父物体<select id="parent-binding"></select></label>
         <div class="property-group">
@@ -320,6 +324,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <details id="twq-heading" open>
           <summary>缓动队列 <span id="twq-target"></span></summary>
           <button class="mini" id="btn-twq-add" type="button" title="添加一条缓动">+ 缓动</button>
+          <button class="mini" type="button" id="twq-stagger" hidden>错开动画</button>
           <div id="twq-list"></div>
         </details>
         <div class="hint" id="twq-hint"></div>
@@ -347,7 +352,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <button id="btn-add" class="primary" title="长按左 Alt 预览，松开放置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"/></svg><span>新建对象</span></button>
       <button id="btn-copy" title="复制 · 快捷键 Ctrl+C" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"/></svg><span>复制</span></button>
       <button id="btn-paste" title="粘贴 · 快捷键 Ctrl+V" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clipboard"/></svg><span>粘贴</span></button>
-      <button id="btn-batch" type="button" disabled title="按帧间隔重复选中的对象"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg><span>批量生成</span></button>
+      <button id="btn-batch" type="button" title="编排所选弹幕或新建一组弹幕 (B)" aria-keyshortcuts="B"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg><span>批量编排</span></button>
       <button id="btn-del" class="danger" title="删除 · 快捷键 Delete" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash-2"/></svg><span>删除</span></button>
       <div class="sep"></div>
       <button id="btn-undo" title="撤销 · 快捷键 Ctrl+Z" data-compact><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-undo-2"/></svg><span>撤销</span></button>
@@ -517,6 +522,118 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   </aside>
 </div>
 <div id="toast" role="status" hidden></div>
+
+<dialog id="sequence" aria-labelledby="sq-title">
+  <form id="sq-form" novalidate autocomplete="off">
+    <header><h2 id="sq-title">批量编排</h2><select id="sq-source" aria-label="编排对象"></select>
+      <button type="button" id="sq-stagger">错开动画</button>
+      <button type="button" id="sq-repeat">批量复制选区</button>
+      <button type="button" id="sq-examples">招式示例</button>
+    </header>
+    <div class="sq-body">
+      <div class="sq-controls">
+        <div class="sq-title"><span>时间与数量</span><button type="button" id="sq-ab">使用 A–B</button></div>
+        <div class="sq-grid">
+          <label>开始帧<input id="sq-start" type="number" min="0" max="59999" step="1"></label>
+          <label>波数<input id="sq-waves" type="number" min="1" max="5000" step="1"></label>
+          <label>波间隔<input id="sq-interval" type="number" min="1" max="60000" step="1"></label>
+          <label>每波份数<input id="sq-count" type="number" min="1" max="5000" step="1"></label>
+          <label>逐份晚生成<input id="sq-spawnStep" type="number" min="0" max="60000" step="1"></label>
+          <label>逐份晚播放<input id="sq-tweenStep" type="number" min="0" max="60000" step="1"></label>
+        </div>
+        <div class="sq-title"><span>排列</span><select id="sq-layout" aria-label="排列">
+          <option value="linear">线性</option><option value="grid">网格</option><option value="radial">环形或扇形</option>
+        </select></div>
+        <div class="sq-grid">
+          <label>水平间距<input id="sq-spacingX" type="number" step="any"></label>
+          <label>垂直间距<input id="sq-spacingY" type="number" step="any"></label>
+          <label hidden>列数<input id="sq-columns" type="number" min="1" max="5000"></label>
+          <label hidden>半径<input id="sq-radius" type="number" min="0" step="any"></label>
+          <label hidden>起始角<input id="sq-startAngle" type="number" step="any"></label>
+          <label hidden>张角<input id="sq-sweep" type="number" step="any"></label>
+          <label>角度增量<input id="sq-angle" type="number" step="any"></label>
+          <label hidden class="sq-check"><input type="checkbox" id="sq-orient">旋转跟随径向</label>
+        </div>
+        <div class="sq-title"><span>属性规则</span><select id="sq-field" aria-label="添加属性规则"></select></div>
+        <div id="sq-rules"></div>
+        <div class="sq-title"><span>缓动</span><select id="sq-tween" aria-label="添加缓动"></select></div>
+        <div id="sq-tweens"></div>
+        <p id="sq-note"></p>
+        <label class="sq-check"><input type="checkbox" id="sq-extend"> 延长对象和回合至动画结束</label>
+        <details id="sq-help"><summary>公式写法与变量</summary>
+          <p>按选区递增和循环使用首次编排的选中顺序。每波 1 份、共 1 波时，只调整现有对象。</p>
+          <p>i 是波内编号，n 是每波份数，w 是波次，j 是选中对象编号。编号从 0 开始。base 是加上间距后的属性值，time 是生成帧。</p>
+          <p>可用 board.x、board.y、sin、cos、lerp 等。属性值、缓动起点、终点、延迟和时长都能填算式。</p>
+          <code>base + 10 * i<br>board.y + 30 * sin(w * pi / 2)<br>base + (j * 2 - 1) * 20</code>
+        </details>
+      </div>
+      <div class="sq-right">
+        <div class="sq-title"><span>预览</span><output id="sq-frames"></output><label class="sq-check"><input id="sq-zoom" type="checkbox" checked> 放大战斗框</label></div>
+        <canvas id="sq-canvas" width="640" height="480" aria-label="编排预览"></canvas>
+        <div class="sq-play"><button type="button" id="sq-play">播放</button><input id="sq-seek" type="range" min="0" max="600" aria-label="预览帧"><output id="sq-frame"></output></div>
+        <div id="sq-sample"></div>
+      </div>
+    </div>
+    <footer><output id="sq-status" aria-live="polite"></output><button type="button" id="sq-remove">移除编排</button><button type="button" id="sq-bake">拆成独立对象</button><button type="button" id="sq-cancel">取消</button><button type="submit" id="sq-apply">应用编排</button></footer>
+  </form>
+</dialog>
+
+<dialog id="wave" aria-labelledby="wa-title">
+  <form id="wa-form" novalidate>
+    <header>
+      <h2 id="wa-title">攻击段</h2>
+      <button type="button" data-attack="gate">夹缝骨</button>
+      <button type="button" data-attack="spike">逐根刺出</button>
+      <button type="button" data-attack="gb">定点龙骨炮</button>
+      <div class="wa-space"></div>
+      <button type="button" id="wa-stagger-selection" hidden>错开动画</button>
+      <button type="button" id="wa-new">新建另一段</button>
+      <button type="button" id="wa-repeat">批量复制选区</button>
+    </header>
+    <div class="wa-body">
+      <div class="wa-panel">
+        <div class="wa-title"><span>触发区间（帧）</span><button id="wa-ab" type="button">使用 A–B</button></div>
+        <div class="wa-3"><label>开始<input type="number" id="wa-from" value="0" min="0" max="59999" step="1"></label><label>结束（含）<input type="number" id="wa-to" value="180" min="0" max="59999" step="1"></label><label>每隔<input type="number" id="wa-interval" value="45" min="1" max="60000" step="1"></label></div>
+        <label>计时基准<select id="wa-clock"><option value="local">从开始帧计时</option><option value="global">对齐回合第 0 帧</option></select></label>
+        <div id="wa-times"></div>
+        <label id="wa-extend-row" hidden><input type="checkbox" id="wa-extend"> 延长回合至动画结束</label>
+        <div class="wa-title" id="wa-heading"></div>
+        <div class="wa-2"><label>出招方向<select id="wa-side"></select></label><label>伤害类型<select id="wa-color"><option value="white">白色</option><option value="blue">蓝色</option><option value="orange">橙色</option><option value="swap">蓝橙交替</option></select></label></div>
+        <label><span id="wa-series-title"></span><input type="text" id="wa-series" spellcheck="false"></label>
+        <div id="wa-fields" class="wa-3"></div>
+        <p id="wa-hint"></p>
+      </div>
+      <div class="wa-right">
+        <div class="wa-title"><button type="button" id="wa-preview">预览</button><button type="button" id="wa-gml">GML</button><div class="wa-space"></div><button id="wa-copy" type="button">复制本段代码</button></div>
+        <div class="wa-view"><canvas id="wa-canvas" width="640" height="480" aria-label="攻击段预览"></canvas><pre id="wa-code" tabindex="0" hidden></pre></div>
+        <div class="wa-transport"><button type="button" id="wa-play">播放</button><button type="button" id="wa-prev" title="上一波">◀</button><input type="range" min="0" max="600" value="0" id="wa-seek" aria-label="预览帧"><button type="button" id="wa-next" title="下一波">▶</button><output id="wa-frame"></output></div>
+        <div id="wa-tip"></div>
+      </div>
+    </div>
+    <footer><output id="wa-summary" aria-live="polite"></output><div class="wa-space"></div><button type="button" id="wa-bake" title="按预览位置展开为可单独编辑的对象，瞄准位置将固定">拆成独立对象</button><button id="wa-cancel" type="button">取消</button><button id="wa-apply" type="submit">加入时间轴</button></footer>
+  </form>
+</dialog>
+
+<dialog id="stagger-dialog" aria-labelledby="stagger-title">
+  <form id="stagger-form" novalidate>
+    <h2 id="stagger-title">错开动画</h2>
+    <div class="grid2">
+      <label>动画来源<select id="stagger-source"></select></label>
+      <label>排列顺序<select id="stagger-order">
+        <option value="right">从左往右</option><option value="left">从右往左</option>
+        <option value="down">从上往下</option><option value="up">从下往上</option>
+        <option value="center">从中间向两侧</option><option value="selection">按选中顺序</option>
+      </select></label>
+      <label>首个延迟（帧）<input id="stagger-start" type="number" min="0" max="60000" step="1" value="0"></label>
+      <label>依次增加（帧）<input id="stagger-step" type="number" min="0" max="60000" step="1" value="3"></label>
+    </div>
+    <label class="stagger-check"><input type="checkbox" id="stagger-group" checked> 同位置或等距时同步</label>
+    <label class="stagger-check"><input type="checkbox" id="stagger-extend" checked> 让对象存活至缓动结束</label>
+    <p id="stagger-note"></p>
+    <output id="stagger-times" aria-live="polite"></output><output id="stagger-cut"></output>
+    <div class="dialog-actions"><button id="stagger-cancel" type="button">取消</button><button id="stagger-apply" type="submit">应用动画</button></div>
+  </form>
+</dialog>
 
 <dialog id="batch-dialog" aria-labelledby="batch-title">
   <form id="batch-form">
