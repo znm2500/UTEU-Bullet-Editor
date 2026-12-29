@@ -15,6 +15,16 @@ fn valid_file(path: &str) -> bool {
             && name.len() <= 96
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     };
+    let guid = |value: &str| {
+        value.len() == 36
+            && value.bytes().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            })
+    };
     match parts.as_slice() {
         ["metadata.json"] => true,
         [file] => file
@@ -25,6 +35,14 @@ fn valid_file(path: &str) -> bool {
                 && file
                     .rsplit_once('.')
                     .is_some_and(|(stem, ext)| safe(stem) && matches!(ext, "yy" | "gml"))
+        }
+        ["sprites", dir, file] => {
+            safe(dir)
+                && (file.strip_suffix(".yy") == Some(*dir)
+                    || file.strip_suffix(".png").is_some_and(guid))
+        }
+        ["sprites", dir, "layers", frame, file] => {
+            safe(dir) && guid(frame) && file.strip_suffix(".png").is_some_and(guid)
         }
         _ => false,
     }
@@ -37,26 +55,41 @@ pub fn create(name: &str, files: Files) -> Result<Vec<u8>, String> {
         || !files.contains_key("metadata.json")
         || !files.contains_key(&format!("{name}.yyp"))
         || !files.contains_key(&format!("scripts/scr_{name}/scr_{name}.gml"))
-        || files.len() > 32
+        || files.len() > 4096
         || !files.keys().all(|p| valid_file(p))
     {
         return Err("无效的 GameMaker 资源清单".into());
     }
-    if files.values().map(String::len).sum::<usize>() > MAX_BYTES {
+    // Sprite PNGs arrive as base64 through the same text-only Tauri command.
+    if files.values().map(String::len).sum::<usize>() > MAX_BYTES.div_ceil(3) * 4 {
         return Err("资源包超过 32 MiB".into());
     }
+    let mut total = 0;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut manifest = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<files>\r\n");
     // Match the file checksums and Windows path separators in ProjectTool's yymanifest.xml.
     for (path, text) in files {
-        let digest = md5::compute(text.as_bytes());
+        let body = if path.ends_with(".png") {
+            let png = crate::library::decode(&text)?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("无效的弹幕贴图".into());
+            }
+            png
+        } else {
+            text.into_bytes()
+        };
+        total += body.len();
+        if total > MAX_BYTES {
+            return Err("资源包超过 32 MiB".into());
+        }
+        let digest = md5::compute(&body);
         manifest.push_str(&format!(
             "\t<file md5=\"{digest:X}\">{}</file>\r\n",
             path.replace('/', "\\")
         ));
         zip.start_file(path, opts).map_err(|e| e.to_string())?;
-        zip.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        zip.write_all(&body).map_err(|e| e.to_string())?;
     }
     manifest.push_str("</files>");
     zip.start_file("yymanifest.xml", opts)
@@ -112,11 +145,66 @@ mod tests {
         }
     }
     #[test]
+    fn archives_binary_sprite_and_layer_with_matching_checksums() {
+        const FRAME: &str = "0cedfeb8-d128-44c5-83c8-389836bba816";
+        const LAYER: &str = "c35c34e5-141a-4e6f-a637-6a0caf3a0429";
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let png = crate::library::decode(data).unwrap();
+        let paths = [
+            format!("sprites/spr_orb/{FRAME}.png"),
+            format!("sprites/spr_orb/layers/{FRAME}/{LAYER}.png"),
+        ];
+        let mut files = sample();
+        files.insert("sprites/spr_orb/spr_orb.yy".into(), "{}".into());
+        for path in &paths {
+            files.insert(path.clone(), data.into());
+        }
+        let bytes = create("uteu_wave", files).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut manifest = String::new();
+        zip.by_name("yymanifest.xml")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert!(zip.by_name("sprites/spr_orb/spr_orb.yy").is_ok());
+        for path in paths {
+            let mut actual = Vec::new();
+            zip.by_name(&path)
+                .unwrap()
+                .read_to_end(&mut actual)
+                .unwrap();
+            assert_eq!(actual, png);
+            assert!(manifest.contains(&format!(
+                "md5=\"{:X}\">{}</file>",
+                md5::compute(&png),
+                path.replace('/', "\\")
+            )));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_sprite_data() {
+        for bad in ["!", "", "bm90IGEgcG5n"] {
+            let mut files = sample();
+            files.insert(
+                "sprites/spr_x/0cedfeb8-d128-44c5-83c8-389836bba816.png".into(),
+                bad.into(),
+            );
+            assert!(create("uteu_wave", files).is_err());
+        }
+    }
+
+    #[test]
     fn reject_incomplete_or_unsafe_paths() {
         for p in [
             "../escape.gml",
             "scripts/../x.gml",
             "objects/aa/bb/cc.yy",
+            "sprites/spr_x/spr_y.yy",
+            "sprites/spr_x/preview.png",
+            "sprites/spr_x/0cedfeb8-d128-44c5-83c8-389836bba81z.png",
+            "sprites/spr_x/layers/../0cedfeb8-d128-44c5-83c8-389836bba816.png",
+            "sprites/spr_x/layers/0cedfeb8-d128-44c5-83c8-389836bba816/preview.png",
             "arbitrary.exe",
             "scripts/xx/a&b.yy",
             "C:\\outside.gml",

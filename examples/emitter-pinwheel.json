@@ -1,0 +1,152 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 85,
+    "down": 85,
+    "left": 85,
+    "right": 85,
+    "tws": []
+  },
+  "bones": [
+    {
+      "id": 1,
+      "kind": "emitter",
+      "x": 320,
+      "y": 320,
+      "length": 0,
+      "angle": 0,
+      "type": 0,
+      "out": false,
+      "rotate": 1.25,
+      "auto_destroy": false,
+      "duration": 91,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 0,
+      "tws": [],
+      "emitCount": 6,
+      "emitInterval": 18,
+      "emitOffset": 0,
+      "emitPhase": 0,
+      "emitOrientationVersion": 1,
+      "emitTarget": "preset:10"
+    }
+  ],
+  "presets": [
+    {
+      "id": 10,
+      "name": "Cross",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 85,
+        "down": 85,
+        "left": 85,
+        "right": 85,
+        "tws": []
+      },
+      "bones": [
+        {
+          "id": 11,
+          "kind": "normal",
+          "x": 26,
+          "y": 0,
+          "length": 16,
+          "angle": 0,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 44,
+          "hspeed": 2,
+          "vspeed": 0,
+          "time": 0,
+          "tws": []
+        },
+        {
+          "id": 12,
+          "kind": "normal",
+          "x": 0,
+          "y": -26,
+          "length": 16,
+          "angle": 90,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 44,
+          "hspeed": 0,
+          "vspeed": -2,
+          "time": 0,
+          "tws": []
+        },
+        {
+          "id": 13,
+          "kind": "normal",
+          "x": -26,
+          "y": 0,
+          "length": 16,
+          "angle": 180,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 44,
+          "hspeed": -2,
+          "vspeed": 0,
+          "time": 0,
+          "tws": []
+        },
+        {
+          "id": 14,
+          "kind": "normal",
+          "x": 0,
+          "y": 26,
+          "length": 16,
+          "angle": 270,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 44,
+          "hspeed": 0,
+          "vspeed": 2,
+          "time": 0,
+          "tws": []
+        }
+      ],
+      "total": 44
+    }
+  ],
+  "nextId": 100,
+  "total": 144,
+  "timeUnit": "frames",
+  "soulHidden": false,
+  "markers": [
+    {
+      "frame": 0,
+      "label": "0 deg"
+    },
+    {
+      "frame": 18,
+      "label": "22.5 deg"
+    },
+    {
+      "frame": 36,
+      "label": "45 deg"
+    },
+    {
+      "frame": 90,
+      "label": "112.5 deg"
+    },
+    {
+      "frame": 134,
+      "label": "Clear"
+    }
+  ]
+}

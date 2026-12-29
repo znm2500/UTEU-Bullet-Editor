@@ -1,9 +1,15 @@
 import english from './en.js';
+import japanese from './ja.js';
+import russian from './ru.js';
+import korean from './ko.js';
 
 // Chinese source strings are the fallback. Keep saved names, enum values,
 // formulas and file contents independent of the selected display language.
-const locales = { 'zh-CN': {}, en: english };
+const locales = { en: english, 'zh-CN': {}, ja: japanese, ru: russian, ko: korean };
 const preference = 'uteu_locale';
+const defaultLocale = 'en';
+// Controls created before initLanguage must retain their source keys until
+// the initial DOM scan registers them for subsequent language changes.
 let locale = 'zh-CN';
 export function msg(source) {
   const key = source.trim();
@@ -41,7 +47,7 @@ export function initLanguage(select, labels, refresh) {
   }
   collect(labels);
   function apply(code) {
-    locale = Object.hasOwn(locales, code) ? code : 'zh-CN';
+    locale = Object.hasOwn(locales, code) ? code : defaultLocale;
     document.documentElement.lang = locale;
     select.value = locale;
     for (const update of updates) update();

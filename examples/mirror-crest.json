@@ -1,0 +1,95 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 72,
+  "nextId": 2,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T0 +350"
+    },
+    {
+      "frame": 12,
+      "label": "i=6"
+    },
+    {
+      "frame": 20,
+      "label": "i=0 / 12"
+    },
+    {
+      "frame": 37,
+      "label": "Y=285"
+    },
+    {
+      "frame": 62,
+      "label": "Y=200"
+    }
+  ],
+  "bones": [
+    {
+      "kind": "normal",
+      "x": 260,
+      "y": 200,
+      "length": 90,
+      "angle": 90,
+      "duration": 63,
+      "time": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "rotate": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [],
+      "id": 1,
+      "repeatEffect": {
+        "sequence": {
+          "index": 0,
+          "waves": 1,
+          "count": 13,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": 10,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [],
+          "tweens": [
+            {
+              "prop": "y",
+              "from": "",
+              "to": "265 + 20 * max(0, 1 - abs(i - 6))",
+              "delay": "2 * min(i, 12 - i)",
+              "dur": "20 + 5 * max(0, 1 - abs(i - 6))",
+              "type": "QUAD",
+              "ease": "OUT"
+            },
+            {
+              "prop": "y",
+              "from": "265 + 20 * max(0, 1 - abs(i - 6))",
+              "to": "base",
+              "delay": "2 * min(i, 12 - i) + 20 + 5 * max(0, 1 - abs(i - 6))",
+              "dur": "20 + 5 * max(0, 1 - abs(i - 6))",
+              "type": "QUAD",
+              "ease": "IN"
+            }
+          ]
+        },
+        "loopCount": 13
+      }
+    }
+  ]
+}

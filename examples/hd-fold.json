@@ -1,0 +1,465 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "nextId": 5,
+  "total": 136,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T4 +10 / A B"
+    },
+    {
+      "frame": 10,
+      "label": "R=60"
+    },
+    {
+      "frame": 25,
+      "label": "A B turning"
+    },
+    {
+      "frame": 50,
+      "label": "C D spawn"
+    },
+    {
+      "frame": 65,
+      "label": "Two pairs"
+    },
+    {
+      "frame": 100,
+      "label": "C D vertical"
+    },
+    {
+      "frame": 120,
+      "label": "Exit"
+    }
+  ],
+  "bones": [
+    {
+      "id": 1,
+      "kind": "circle",
+      "x": 328,
+      "y": 312,
+      "length": 110,
+      "angle": 135,
+      "time": 0,
+      "duration": 131,
+      "count": 1,
+      "radiusX": 150,
+      "radiusY": 150,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 0,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "angle",
+          "from": 135,
+          "to": 90,
+          "dur": 40,
+          "delay": 10,
+          "type": "QUAD",
+          "ease": "IN_OUT"
+        },
+        {
+          "prop": "hspeed",
+          "from": 0,
+          "to": 4,
+          "dur": 20,
+          "delay": 50,
+          "type": "SINE",
+          "ease": "OUT"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 3,
+        "sequence": {
+          "waves": 1,
+          "count": 3,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": -8,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [
+            {
+              "key": "y",
+              "mode": "formula",
+              "expr": "base + 8 * i * (1 - 2 * floor(j / 2))"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "x",
+              "from": "",
+              "to": "280 + 100 * min(j, 3 - j) - 10 * i",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            },
+            {
+              "prop": "y",
+              "from": "",
+              "to": "320",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            }
+          ],
+          "index": 0
+        }
+      }
+    },
+    {
+      "id": 2,
+      "kind": "circle",
+      "x": 328,
+      "y": 312,
+      "length": 110,
+      "angle": -45,
+      "time": 0,
+      "duration": 131,
+      "count": 1,
+      "radiusX": 150,
+      "radiusY": 150,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 0,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "angle",
+          "from": -45,
+          "to": -90,
+          "dur": 40,
+          "delay": 10,
+          "type": "QUAD",
+          "ease": "IN_OUT"
+        },
+        {
+          "prop": "hspeed",
+          "from": 0,
+          "to": -4,
+          "dur": 20,
+          "delay": 50,
+          "type": "SINE",
+          "ease": "OUT"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 3,
+        "sequence": {
+          "waves": 1,
+          "count": 3,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": -8,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [
+            {
+              "key": "y",
+              "mode": "formula",
+              "expr": "base + 8 * i * (1 - 2 * floor(j / 2))"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "x",
+              "from": "",
+              "to": "280 + 100 * min(j, 3 - j) - 10 * i",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            },
+            {
+              "prop": "y",
+              "from": "",
+              "to": "320",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            }
+          ],
+          "index": 1
+        }
+      }
+    },
+    {
+      "id": 3,
+      "kind": "circle",
+      "x": 328,
+      "y": 328,
+      "length": 110,
+      "angle": 45,
+      "time": 50,
+      "duration": 81,
+      "count": 1,
+      "radiusX": 150,
+      "radiusY": 150,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 0,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "angle",
+          "from": 45,
+          "to": 90,
+          "dur": 40,
+          "delay": 10,
+          "type": "QUAD",
+          "ease": "IN_OUT"
+        },
+        {
+          "prop": "hspeed",
+          "from": 0,
+          "to": -4,
+          "dur": 20,
+          "delay": 50,
+          "type": "SINE",
+          "ease": "OUT"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 3,
+        "sequence": {
+          "waves": 1,
+          "count": 3,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": -8,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [
+            {
+              "key": "y",
+              "mode": "formula",
+              "expr": "base + 8 * i * (1 - 2 * floor(j / 2))"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "x",
+              "from": "",
+              "to": "280 + 100 * min(j, 3 - j) - 10 * i",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            },
+            {
+              "prop": "y",
+              "from": "",
+              "to": "320",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            }
+          ],
+          "index": 2
+        }
+      }
+    },
+    {
+      "id": 4,
+      "kind": "circle",
+      "x": 328,
+      "y": 328,
+      "length": 110,
+      "angle": -135,
+      "time": 50,
+      "duration": 81,
+      "count": 1,
+      "radiusX": 150,
+      "radiusY": 150,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 0,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 150,
+          "to": 60,
+          "dur": 10,
+          "delay": 0,
+          "type": "QUAD",
+          "ease": "IN"
+        },
+        {
+          "prop": "angle",
+          "from": -135,
+          "to": -90,
+          "dur": 40,
+          "delay": 10,
+          "type": "QUAD",
+          "ease": "IN_OUT"
+        },
+        {
+          "prop": "hspeed",
+          "from": 0,
+          "to": 4,
+          "dur": 20,
+          "delay": 50,
+          "type": "SINE",
+          "ease": "OUT"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 3,
+        "sequence": {
+          "waves": 1,
+          "count": 3,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": -8,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [
+            {
+              "key": "y",
+              "mode": "formula",
+              "expr": "base + 8 * i * (1 - 2 * floor(j / 2))"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "x",
+              "from": "",
+              "to": "280 + 100 * min(j, 3 - j) - 10 * i",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            },
+            {
+              "prop": "y",
+              "from": "",
+              "to": "320",
+              "dur": "40",
+              "delay": "10",
+              "type": "QUAD",
+              "ease": "IN_OUT"
+            }
+          ],
+          "index": 3
+        }
+      }
+    }
+  ]
+}

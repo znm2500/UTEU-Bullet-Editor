@@ -1,0 +1,106 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "nextId": 2,
+  "total": 310,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T8 +55"
+    },
+    {
+      "frame": 10,
+      "label": "Length start"
+    },
+    {
+      "frame": 50,
+      "label": "Length=150"
+    },
+    {
+      "frame": 260,
+      "label": "Shorten"
+    },
+    {
+      "frame": 280,
+      "label": "Length=120"
+    },
+    {
+      "frame": 300,
+      "label": "Length=90"
+    }
+  ],
+  "bones": [
+    {
+      "id": 1,
+      "kind": "circle",
+      "x": 320,
+      "y": 320,
+      "length": 0,
+      "angle": 0,
+      "time": 0,
+      "duration": 301,
+      "count": 1,
+      "radiusX": 100,
+      "radiusY": 100,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 5,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "length",
+          "from": 0,
+          "to": 150,
+          "dur": 40,
+          "delay": 10,
+          "type": "EXPO",
+          "ease": "OUT"
+        },
+        {
+          "prop": "length",
+          "from": 150,
+          "to": 90,
+          "dur": 40,
+          "delay": 260,
+          "type": "SINE",
+          "ease": "IN_OUT"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 8,
+        "sequence": {
+          "index": 0,
+          "waves": 1,
+          "count": 8,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": 0,
+          "spacingY": 0,
+          "angle": 45,
+          "rules": [],
+          "tweens": []
+        }
+      }
+    }
+  ]
+}

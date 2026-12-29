@@ -1,0 +1,111 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 90,
+  "nextId": 2,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T0 +265"
+    },
+    {
+      "frame": 25,
+      "label": "i=0"
+    },
+    {
+      "frame": 40,
+      "label": "i=1"
+    },
+    {
+      "frame": 55,
+      "label": "i=2"
+    },
+    {
+      "frame": 80,
+      "label": "Y=420"
+    }
+  ],
+  "bones": [
+    {
+      "kind": "normal",
+      "x": 370,
+      "y": 420,
+      "length": 25,
+      "angle": 0,
+      "duration": 81,
+      "time": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "rotate": 5,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "y",
+          "from": 420,
+          "to": 320,
+          "delay": 0,
+          "dur": 25,
+          "type": "QUAD",
+          "ease": "OUT"
+        },
+        {
+          "prop": "y",
+          "from": 320,
+          "to": 420,
+          "delay": 25,
+          "dur": 25,
+          "type": "QUAD",
+          "ease": "IN"
+        }
+      ],
+      "id": 1,
+      "repeatEffect": {
+        "sequence": {
+          "index": 0,
+          "waves": 1,
+          "count": 3,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 15,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": 0,
+          "spacingY": 0,
+          "angle": 20,
+          "rules": [
+            {
+              "key": "type",
+              "mode": "cycle",
+              "expr": "2, 1, 0"
+            }
+          ],
+          "tweens": [
+            {
+              "prop": "x",
+              "from": "",
+              "to": "base - 100",
+              "dur": "50",
+              "delay": "0",
+              "type": "LINEAR",
+              "ease": "IN"
+            }
+          ]
+        },
+        "loopCount": 3
+      }
+    }
+  ]
+}

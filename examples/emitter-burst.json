@@ -1,0 +1,151 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 85,
+    "down": 85,
+    "left": 85,
+    "right": 85,
+    "tws": []
+  },
+  "bones": [
+    {
+      "id": 1,
+      "kind": "emitter",
+      "x": 420,
+      "y": 320,
+      "length": 0,
+      "angle": 0,
+      "type": 0,
+      "out": false,
+      "rotate": 0,
+      "auto_destroy": false,
+      "duration": 145,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 0,
+      "tws": [],
+      "emitCount": 3,
+      "emitInterval": 72,
+      "emitOffset": 0,
+      "emitPhase": 0,
+      "emitOrientationVersion": 1,
+      "emitTarget": "preset:10"
+    }
+  ],
+  "presets": [
+    {
+      "id": 10,
+      "name": "Burst x3",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 85,
+        "down": 85,
+        "left": 85,
+        "right": 85,
+        "tws": []
+      },
+      "bones": [
+        {
+          "id": 11,
+          "kind": "emitter",
+          "x": 0,
+          "y": 0,
+          "length": 0,
+          "angle": 0,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 21,
+          "hspeed": 0,
+          "vspeed": 0,
+          "time": 0,
+          "tws": [],
+          "emitCount": 3,
+          "emitInterval": 10,
+          "emitOffset": 0,
+          "emitPhase": 0,
+          "emitOrientationVersion": 1,
+          "emitTarget": "preset:20"
+        }
+      ],
+      "total": 21
+    },
+    {
+      "id": 20,
+      "name": "Shot",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 85,
+        "down": 85,
+        "left": 85,
+        "right": 85,
+        "tws": []
+      },
+      "bones": [
+        {
+          "id": 21,
+          "kind": "normal",
+          "x": 0,
+          "y": 0,
+          "length": 24,
+          "angle": 90,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 66,
+          "hspeed": -3,
+          "vspeed": 0,
+          "time": 0,
+          "tws": [
+            {
+              "prop": "length",
+              "from": 0,
+              "to": 24,
+              "dur": 5,
+              "delay": 0,
+              "type": "QUAD",
+              "ease": "OUT"
+            }
+          ]
+        }
+      ],
+      "total": 66
+    }
+  ],
+  "nextId": 100,
+  "total": 240,
+  "timeUnit": "frames",
+  "soulHidden": false,
+  "markers": [
+    {
+      "frame": 0,
+      "label": "Burst 1"
+    },
+    {
+      "frame": 20,
+      "label": "Shot 3"
+    },
+    {
+      "frame": 72,
+      "label": "Burst 2"
+    },
+    {
+      "frame": 144,
+      "label": "Burst 3"
+    },
+    {
+      "frame": 230,
+      "label": "Clear"
+    }
+  ]
+}

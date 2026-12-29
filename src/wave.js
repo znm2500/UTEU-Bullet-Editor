@@ -1,5 +1,6 @@
 import { attackNames, attackPlan, attackGml, expandAttack, defaults, limits, sides } from './attack.js';
 import { boardPathLocal } from './board.js';
+import { drawRegion } from './board-layers.js';
 import { msg } from './i18n.js';
 
 const $ = id => document.getElementById('wa-' + id);
@@ -118,7 +119,7 @@ export function waveEditor(api) {
   }
   function paint() {
     if (!plan || !dialog.open) return;
-    const t = +$('seek').value, b = api.board(t), soul = scene.test || api.soul(t);
+    const t = +$('seek').value, b = api.playableBoard(t), soul = scene.test || api.soul(t);
     $('frame').textContent = t + ' / ' + $('seek').max;
     if ($('canvas').hidden) return;
     const w = g.canvas.clientWidth, h = g.canvas.clientHeight;
@@ -134,11 +135,14 @@ export function waveEditor(api) {
     for (let i = Math.floor(-x / z / 20); i <= (w - x) / z / 20 && z > 0.2; i++) {
       for (let j = Math.floor(-y / z / 20); j <= (h - y) / z / 20; j++) g.fillRect(i*20, j*20, 1/z, 1/z);
     }
-    g.save(); g.translate(b.x,b.y); g.rotate(-b.angle * Math.PI / 180); g.translate(-b.x,-b.y);
-    boardPathLocal(g,b); g.restore();
-    g.strokeStyle = '#fff'; g.lineWidth = 8; g.stroke(); g.fillStyle = '#090909'; g.fill();
-    g.save(); if (mode !== 'gb') g.clip();
-    api.draw(g, bullets, t, soul); g.restore();
+    if (b.region) drawRegion(g,b.region,'#090909');
+    else {
+      g.save(); g.translate(b.x,b.y); g.rotate(-b.angle * Math.PI / 180); g.translate(-b.x,-b.y);
+      boardPathLocal(g,b); g.restore();
+      g.strokeStyle = '#fff'; g.lineWidth = 8; g.stroke(); g.fillStyle = '#090909'; g.fill();
+    }
+    g.save();
+    api.draw(g, bullets, t, soul, b, mode !== 'gb'); g.restore();
   }
   function showCode(enabled) {
     stop(); $('canvas').hidden = enabled; $('code').hidden = !enabled;

@@ -2,12 +2,46 @@
 // symmetric radii, leaving the original side tweens intact for a return to rect.
 export const shapes = { rect: '矩形', circle: '圆形', ellipse: '椭圆形', round: '圆角方框',
   diamond: '菱形', triangle: '三角形', polygon: '多边形' };
+
+// Store points in units of the two radii so animated sizes scale the edited
+// outline. Both soul confinement and layer clipping require a convex contour.
+export function validPolygon(points, sides) {
+  if (!Array.isArray(points) || points.length !== sides ||
+      !points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return false;
+  return points.every(([x, y], i) => {
+    const next = (i + 1) % sides, [u, v] = points[next];
+    return points.every(([px, py], j) => j === i || j === next ||
+      (u - x) * (py - y) - (v - y) * (px - x) > 1e-5);
+  });
+}
+
+export function moveVertex(view, index, local) {
+  const points = view.vertices.map(([x, y]) => [x / view.left, y / view.up]);
+  const [x, y] = points[index], dx = local.x / view.left - x, dy = local.y / view.up - y;
+  const at = t => [x + dx * t, y + dy * t];
+  // Stop at the last convex position even if the pointer crosses an edge
+  // between events. Each edge test varies linearly with a single vertex.
+  points[index] = at(1);
+  if (!validPolygon(points, points.length)) {
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 24; i++) {
+      const mid = (lo + hi) / 2;
+      points[index] = at(mid);
+      if (validPolygon(points, points.length)) lo = mid;
+      else hi = mid;
+    }
+    points[index] = at(lo);
+  }
+  return points;
+}
+
 export function readShapes(board, invalid) {
   function read(value) {
     const { shape = 'rect', corner = 18, sides = 6 } = value;
     if (!Object.hasOwn(shapes, shape) || !Number.isFinite(corner) || corner < 1 ||
         !Number.isInteger(sides) || sides < 3 || sides > 32) invalid();
-    return { shape, corner, sides };
+    if (value.polygonPoints !== undefined && (shape !== 'polygon' || !validPolygon(value.polygonPoints, sides))) invalid();
+    return { shape, corner, sides, ...(value.polygonPoints && { polygonPoints: value.polygonPoints }) };
   }
   const keys = board.shapeKeys ?? [];
   if (!Array.isArray(keys)) invalid();
@@ -21,17 +55,21 @@ export function readShapes(board, invalid) {
 }
 export function shapeAt(board, time) {
   const value = board.shapeKeys?.findLast(key => key.time <= time) ?? board;
-  return { shape: value.shape ?? 'rect', corner: value.corner ?? 18, sides: value.sides ?? 6 };
+  const result = { shape: value.shape ?? 'rect', corner: value.corner ?? 18, sides: value.sides ?? 6 };
+  if (value.polygonPoints) result.polygonPoints = value.polygonPoints;
+  return result;
 }
-export function shapeView(board, dimensions, time) {
+export function shapeView(board, dimensions, time, minRadius = 10) {
   const a = Object.assign(dimensions, shapeAt(board, time));
   if (a.shape === 'rect') return a;
-  let rx = Math.max(10, (a.left + a.right) / 2), ry = Math.max(10, (a.up + a.down) / 2);
+  let rx = Math.max(minRadius, (a.left + a.right) / 2), ry = Math.max(minRadius, (a.up + a.down) / 2);
   if (a.shape === 'circle' || a.shape === 'round') rx = ry = Math.min(rx, ry);
   a.left = a.right = rx;
   a.up = a.down = ry;
-  a.corner = Math.min(a.corner, rx - 1, ry - 1);
-  if (['polygon', 'diamond', 'triangle'].includes(a.shape)) {
+  a.corner = Math.max(0.5, Math.min(a.corner, rx - 1, ry - 1));
+  if (a.shape === 'polygon' && a.polygonPoints) {
+    a.vertices = a.polygonPoints.map(([x, y]) => [rx * x, ry * y]);
+  } else if (['polygon', 'diamond', 'triangle'].includes(a.shape)) {
     const n = a.shape === 'diamond' ? 4 : a.shape === 'triangle' ? 3 : a.sides;
     a.vertices = Array.from({ length: n }, (_, i) => {
       const t = Math.PI * 2 * i / n;
@@ -42,6 +80,9 @@ export function shapeView(board, dimensions, time) {
 }
 export function boardPathLocal(ctx, a) {
   ctx.beginPath();
+  appendBoardShape(ctx, a);
+}
+function appendBoardShape(ctx, a) {
   if (a.vertices) {
     for (const [i, [x, y]] of a.vertices.entries()) {
       if (i) ctx.lineTo(a.x + x, a.y + y);
@@ -51,6 +92,17 @@ export function boardPathLocal(ctx, a) {
   else if (a.shape === 'ellipse' || a.shape === 'circle') ctx.ellipse(a.x, a.y, a.left, a.up, 0, 0, 2 * Math.PI);
   else ctx.rect(a.x - a.left, a.y - a.up, a.left + a.right, a.up + a.down);
   ctx.closePath();
+}
+// The combined region is already in room coordinates. Apply the same rotation
+// to a single board before using its path as a mask for the whole frame.
+export function boardArea(a) {
+  if (a.region) return a.region.area;
+  const local = new Path2D();
+  appendBoardShape(local, a);
+  if (!a.angle) return local;
+  const area = new Path2D();
+  area.addPath(local, new DOMMatrix().translate(a.x, a.y).rotate(-a.angle).translate(-a.x, -a.y));
+  return area;
 }
 // Project a single test point as battle_soul Step_2 does. Ellipse.limit uses
 // a radial projection, Points.limit chooses the nearest edge segment.
@@ -121,8 +173,13 @@ const resizeMain = `if (_uteu_shape != "rect") {
                 _uteu_ry = _ry;
                 _main.listVertex = [];
                 for (var _v = 0; _v < _uteu_sides; _v++) {
-                    var _rad = _v * 360 / _uteu_sides;
-                    array_push(_main.listVertex, [_rx * dsin(_rad), -_ry * dcos(_rad)]);
+                    if (array_length(_uteu_points)) {
+                        var _pt = _uteu_points[_v];
+                        array_push(_main.listVertex, [_rx * _pt[0], _ry * _pt[1]]);
+                    } else {
+                        var _rad = _v * 360 / _uteu_sides;
+                        array_push(_main.listVertex, [_rx * dsin(_rad), -_ry * dcos(_rad)]);
+                    }
                 }
                 _main.updateDivide();
             }
@@ -132,11 +189,12 @@ export const restoreBoard = 'if (instance_exists(battle_board) && variable_insta
 export function boardGml(board, number) {
   if (!hasShapes(board)) return '';
   let out = '\nif (time == 0) {\n' + replaceMain.replace(/^/gm, '    ') + '\n}\n';
-  for (const { time, shape, sides, corner } of [{ time: 0, ...shapeAt(board, 0) }, ...(board.shapeKeys || [])]) {
+  for (const { time, shape, sides, corner, polygonPoints } of [{ time: 0, ...shapeAt(board, 0) }, ...(board.shapeKeys || [])]) {
     const count = shape === 'diamond' ? 4 : shape === 'triangle' ? 3 : sides;
     out += 'if (time == ' + number(time) + ') {\n' +
       '    _uteu_shape = "' + (Object.hasOwn(shapes, shape) ? shape : 'rect') + '";\n' +
       '    _uteu_sides = ' + number(count) + '; _uteu_corner = ' + number(corner) + ';\n' +
+      '    _uteu_points = [' + (polygonPoints || []).map(([x, y]) => '[' + number(x) + ', ' + number(y) + ']').join(', ') + '];\n' +
       '    _uteu_rx = -1; _uteu_ry = -1;\n' +
       '    _uteu_replace_board(_uteu_shape);\n}\n';
   }

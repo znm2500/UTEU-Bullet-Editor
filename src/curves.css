@@ -1,0 +1,52 @@
+/* The compact graph uses the same path as the full editor. */
+.twq-row .curve-edit { grid-column: 1 / -1; }
+#sq-form .curve-edit { width: 100%; margin-top: 8px; }
+.curve-edit { display: flex; align-items: center; justify-content: center; gap: 12px; min-width: 0; }
+.curve-edit svg { width: 66px; height: 26px; flex-shrink: 1; }
+.twq-row :is(input,select) { min-width: 0; }
+#tw-pop { width: min(852px, 96vw); max-height: calc(100vh - 20px); padding: 16px 20px; overflow: auto; }
+#tw-pop::backdrop { background: #000b; }
+#tw-pop [hidden] { display: none !important; }
+#curve-form { display: grid; gap: 14px; }
+#curve-form :is(header,footer,.curve-transport) { display: flex; align-items: center; gap: 12px; }
+#curve-form header { border-bottom: 2px solid white; padding-bottom: 10px; }
+#curve-heading { font-size: 22px; font-weight: 400; margin: 0; white-space: nowrap; }
+#tw-pop-title { color: #ff0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#tw-pop-fields { display: grid; grid-template-columns: 1.4fr repeat(4, 1fr); gap: 10px; }
+#curve-form label { color: #ddd; font-size: 16px; min-width: 0; }
+#curve-form :is(select,input:not([type=range])) { width: 100%; min-width: 0; height: 32px; border-color: #888; }
+#curve-form :is(select,input:not([type=range])):focus { border-color: #ff0; }
+.curve-body { display: grid; grid-template-columns: minmax(0, 1fr) 244px; gap: 18px; }
+.curve-view { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+#bez-preview { display: block; width: 100%; background: #080808; outline: 1px solid #555; touch-action: none; }
+#bez-preview:is([data-mode="POINTS"],[data-mode="CUSTOM"]) { cursor: crosshair; }
+#curve-grid { font: 15px var(--digits); fill: #ccc; }
+#curve-handles [data-handle] { cursor: grab; }
+#bez-preview.dragging, #bez-preview.dragging [data-handle] { cursor: grabbing; }
+#curve-handles [data-handle]:hover .knob { stroke: #ff0; }
+.curve-tools { display: grid; gap: 10px; align-content: start; min-width: 0; }
+.curve-coordinates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+#tw-pop-bez { position: relative; max-height: 122px; overflow-y: auto; overscroll-behavior: contain; }
+#tw-pop-bez label { line-height: 21px; }
+#curve-form label.active { color: #ff0; }
+#curve-form label.active input { border-color: #ff0; }
+#curve-help { color: #bbb; font-size: 15px; line-height: 1.45; margin: 0; }
+#curve-motion { position: relative; margin: 2px 8px; height: 12px; }
+#curve-motion::before { content: ''; position: absolute; left: 0; right: 0; top: 5px; height: 2px; background: #444; }
+#curve-motion span { position: absolute; border-inline: 2px solid white; height: 100%; }
+#curve-motion i { position: absolute; left: 0; width: 10px; height: 10px; margin: 1px -5px; background: #ff0; }
+#curve-seek { flex: 1; min-width: 40px; padding: 0; border: 0; background: #666; }
+#curve-seek::-webkit-slider-thumb { background: #ff0; height: 16px; }
+#curve-sample { color: #ff0; font-family: var(--digits); text-align: right; min-width: 140px; }
+#curve-form footer { border-top: 2px solid white; padding-top: 12px; }
+#tw-pop-close { margin-left: auto; }
+#curve-apply { min-width: 94px; color: #ff0 !important; border-color: #ff0 !important; }
+#curve-form button { padding: 4px 10px; }
+#curve-actions button { padding-inline: 3px; }
+@media (max-height: 740px) {
+  #tw-pop { width: min(790px, 96vw); padding: 10px 14px; }
+  #curve-form, .curve-tools, .curve-coordinates { gap: 7px; }
+  #tw-pop-bez { max-height: 119px; }
+  #curve-form header { padding-bottom: 6px; }
+  #curve-form footer { padding-top: 8px; }
+}

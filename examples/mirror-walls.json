@@ -1,0 +1,149 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 75,
+  "nextId": 3,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T3 +530"
+    },
+    {
+      "frame": 20,
+      "label": "i=0"
+    },
+    {
+      "frame": 32,
+      "label": "i=6"
+    },
+    {
+      "frame": 44,
+      "label": "i=12"
+    },
+    {
+      "frame": 64,
+      "label": "X=200 / 440"
+    }
+  ],
+  "bones": [
+    {
+      "kind": "normal",
+      "x": 200,
+      "y": 260,
+      "length": 90,
+      "angle": 0,
+      "duration": 65,
+      "time": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "rotate": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "x",
+          "from": 200,
+          "to": 260,
+          "delay": 0,
+          "dur": 20,
+          "type": "QUAD",
+          "ease": "OUT"
+        },
+        {
+          "prop": "x",
+          "from": 260,
+          "to": 200,
+          "delay": 20,
+          "dur": 20,
+          "type": "QUAD",
+          "ease": "IN"
+        }
+      ],
+      "id": 1,
+      "repeatEffect": {
+        "sequence": {
+          "index": 0,
+          "waves": 1,
+          "count": 13,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 2,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": 0,
+          "spacingY": 10,
+          "angle": 0,
+          "rules": [],
+          "tweens": []
+        },
+        "loopCount": 13
+      }
+    },
+    {
+      "kind": "normal",
+      "x": 440,
+      "y": 260,
+      "length": 90,
+      "angle": 0,
+      "duration": 65,
+      "time": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "rotate": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "x",
+          "from": 440,
+          "to": 380,
+          "delay": 0,
+          "dur": 20,
+          "type": "QUAD",
+          "ease": "OUT"
+        },
+        {
+          "prop": "x",
+          "from": 380,
+          "to": 440,
+          "delay": 20,
+          "dur": 20,
+          "type": "QUAD",
+          "ease": "IN"
+        }
+      ],
+      "id": 2,
+      "repeatEffect": {
+        "sequence": {
+          "index": 1,
+          "waves": 1,
+          "count": 13,
+          "interval": 60,
+          "spawnStep": 0,
+          "tweenStep": 2,
+          "extend": true,
+          "layout": "linear",
+          "spacingX": 0,
+          "spacingY": 10,
+          "angle": 0,
+          "rules": [],
+          "tweens": []
+        },
+        "loopCount": 13
+      }
+    }
+  ]
+}

@@ -1,0 +1,153 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 360,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "angle": 0,
+    "shape": "rect",
+    "tws": []
+  },
+  "markers": [
+    {
+      "frame": 0,
+      "label": "① 右侧加框展开"
+    },
+    {
+      "frame": 60,
+      "label": "② 旋转减框"
+    },
+    {
+      "frame": 150,
+      "label": "③ 加框打通缺口"
+    },
+    {
+      "frame": 240,
+      "label": "④ 缺口关闭"
+    },
+    {
+      "frame": 285,
+      "label": "⑤ 移除减框"
+    },
+    {
+      "frame": 330,
+      "label": "⑥ 恢复主框"
+    }
+  ],
+  "trackNames": {
+    "0": "圆形加框",
+    "1": "矩形减框",
+    "2": "回填通道",
+    "3": "遮罩测试"
+  },
+  "bones": [
+    {
+      "id": 1,
+      "name": "右侧圆形",
+      "kind": "boardAdd",
+      "boardShape": 1,
+      "boardDepth": -1,
+      "x": 421,
+      "y": 307,
+      "radiusX": 42,
+      "radiusY": 42,
+      "corner": 10,
+      "sides": 6,
+      "time": 0,
+      "duration": 330,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "track": 0,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "to": 62,
+          "delay": 0,
+          "dur": 45,
+          "type": "SINE",
+          "ease": "IN_OUT"
+        },
+        {
+          "prop": "radiusX",
+          "to": 42,
+          "delay": 284,
+          "dur": 45,
+          "type": "SINE",
+          "ease": "IN_OUT",
+          "from": 62
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "旋转矩形",
+      "kind": "boardCut",
+      "boardShape": 0,
+      "boardDepth": -2,
+      "x": 289,
+      "y": 320,
+      "radiusX": 15,
+      "radiusY": 23,
+      "corner": 10,
+      "sides": 6,
+      "time": 60,
+      "duration": 225,
+      "angle": -18,
+      "rotate": 0.3,
+      "hspeed": 0,
+      "vspeed": 0,
+      "track": 1,
+      "tws": []
+    },
+    {
+      "id": 3,
+      "name": "水平通道",
+      "kind": "boardAdd",
+      "boardShape": 0,
+      "boardDepth": -3,
+      "x": 289,
+      "y": 320,
+      "radiusX": 40,
+      "radiusY": 12,
+      "corner": 10,
+      "sides": 6,
+      "time": 150,
+      "duration": 90,
+      "angle": 0,
+      "rotate": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "track": 2,
+      "tws": []
+    },
+    {
+      "id": 4,
+      "kind": "normal",
+      "name": "蓝骨 · 静止安全",
+      "x": 347,
+      "y": 320,
+      "angle": 0,
+      "hspeed": 0,
+      "vspeed": 0,
+      "rotate": 0,
+      "time": 0,
+      "duration": 330,
+      "length": 332,
+      "type": 1,
+      "out": false,
+      "auto_destroy": false,
+      "point": 0,
+      "tws": [],
+      "track": 3
+    }
+  ],
+  "presets": [],
+  "nextId": 5
+}

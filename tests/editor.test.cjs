@@ -8,6 +8,8 @@ const { chromium } = require('playwright');
 const board = { x: 320, y: 320, up: 65, down: 65, left: 65, right: 65, tws: [] };
 const normal = (id, extra = {}) => ({ id, kind: 'normal', x: 100, y: 100, angle: 90, rotate: 0,
   hspeed: 0, vspeed: 0, time: 0, duration: 60, length: 60, type: 0, out: false, tws: [], ...extra });
+const layer = (id, extra = {}) => normal(id, { kind: 'boardAdd', x: 385, y: 320, angle: 0,
+  boardShape: 0, radiusX: 45, radiusY: 45, sides: 6, corner: 10, boardDepth: -id, duration: -1, ...extra });
 const emitter = (id, target, extra = {}) => ({ ...normal(id), kind: 'emitter', angle: 0,
   emitCount: 1, emitInterval: 5, emitOffset: 0, emitPhase: 0, emitOrientationVersion: 1,
   emitTarget: target, ...extra });
@@ -40,6 +42,178 @@ async function openPresetEditor(page) {
 
 const { startServer, connectLibrary } = require('./harness.cjs');
 
+function assertBezierExport(code, bez) {
+  assert.equal(code.match(/Bezier_CreateStruct\(/g)?.length, 1);
+  assert.match(code, /_uteu_bezier_0 = Bezier_CreateStruct\(0, 0, 1, 1\);/);
+  const calls = [...code.matchAll(/Bezier_AddPoint\(_uteu_bezier_0, ([^,]+), ([^)]+)\);/g)];
+  assert.deepEqual(calls.flatMap(([, x, y]) => [+x, +y]), bez);
+  assert.match(code, /ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/);
+  assert.doesNotMatch(code, /ANIM_TWEEN\.(CUSTOM|POINTS)|undefined|NaN/);
+}
+
+test('soul mask clears exact tangencies and tests rotated shafts and anchored end caps', async () => {
+  const { boneMask, touchesSoul } = await import('../src/collision.js');
+  const shaft = boneMask({ x: 0, y: 0, angle: 0, length: 60 });
+  assert.equal(touchesSoul(shaft, { x: 0, y: 8 }), false);
+  assert.equal(touchesSoul(shaft, { x: 0, y: 7.999 }), true);
+  const diagonal = boneMask({ x: 0, y: 0, angle: 45, length: 60 });
+  assert.equal(touchesSoul(diagonal, { x: -8, y: 8 }), false);
+  assert.equal(touchesSoul(diagonal, { x: -7, y: 7 }), true);
+  const anchored = boneMask({ x: 0, y: 0, angle: -90, length: 20, anchored: true });
+  assert.equal(touchesSoul(anchored, { x: 0, y: -1 }), false);
+  assert.equal(touchesSoul(anchored, { x: 0, y: -2 }), true);
+  assert.equal(touchesSoul(anchored, { x: 0, y: -29 }), false);
+});
+
+test('color rules use soul motion and GB damage ends before its visible beam fades', async () => {
+  const { beamAt, harmful } = await import('../src/collision.js');
+  assert.deepEqual([0,1,2,3,4].map(type => harmful(type, false)), [true,false,true,false,true]);
+  assert.deepEqual([0,1,2,3,4].map(type => harmful(type, true)), [true,true,false,false,true]);
+  const beam = t => beamAt(t, 10, 29, 1, 1);
+  assert.equal(beam(9), null);
+  assert.equal(beam(10).active, true);
+  assert.equal(beamAt(10, 10, 29, 1, 0.25).active, false);
+  assert.equal(beam(32).active, true);
+  assert.equal(beam(33).active, false);
+  assert.equal(beam(48), null);
+});
+
+test('periodic emitters have exclusive ends and retire overlapping shots before reusing their slots', async () => {
+  const { emissionCount, periodicGml } = await import('../src/emitter.js');
+  const host = emitter(1, 'normal', { time: 2, emitPhase: 3, duration: 18, emitCount: -1 });
+  assert.equal(emissionCount(host, 3, 50), 3);
+  assert.equal(emissionCount(host, 3, 5), 0);
+  assert.equal(emissionCount({ ...host, duration: -1 }, 3, 60000), 11999);
+  assert.equal(emissionCount({ ...host, duration: -1, emitCount: 2 }, 3, 60000), 2);
+  for (const life of [1, 5, 8, 10, 12, 20]) {
+    const plan = { start: 5, period: 5, count: 3, skip: new Set(), linear: true, emitter: host,
+      key: '1_0', expire: life, make: i => ({ bone: { x: 100 + 10 * i } }) };
+    const code = periodicGml(plan, (b, name, num) => 'var ' + name + ' = spawn(' + num(b.x) + ');', String, 50);
+    const made = [], destroyed = [];
+    // Translate the integer division of nonnegative frame counts for a Step simulation.
+    const js = code.replace(/([a-z0-9_]+) div (\d+)/g, 'Math.floor($1 / $2)');
+    const run = new Function('array_create', 'noone', 'spawn', 'instance_destroy', 'instance_exists',
+      'let _emit_1_0_pool; for (let time = 0; time < 50; time++) {' + js + '}');
+    run((n, v) => Array(n).fill(v), null, x => { made.push(x); return x; }, x => destroyed.push(x), x => x !== null);
+    assert.deepEqual(made, [100,110,120]);
+    assert.deepEqual(destroyed, made);
+  }
+});
+
+test('Bézier curves invert X and evaluate all controls at every degree', async () => {
+  const { twEaseValue, curveData } = await import('../src/curves.js');
+  const normalize = bez => curveData({ type: 'CUSTOM', bez }).bez;
+  assert.deepEqual(normalize([0.9, -1, 0.1, 2]), [0.9, -1, 0.1, 2]);
+  assert.deepEqual(normalize([1.2, 2, -1, -2, 0.5, 0.3]), [0, -2, 0.5, 0.3, 1, 2]);
+  assert.deepEqual(normalize([0.2, 0.6, 0.8]), normalize(undefined));
+  for (const bez of [[], [0.5, 0], [0.9, -1, 0.1, 2], [0, 1, 0, 1.8, 0.7, 1.3],
+    [0.1, -0.4, 0.3, 2, 0.3, 0.25, 0.8, -1, 1, 2]]) {
+    const tw = { type: 'CUSTOM', bez: normalize(bez) };
+    // Independent Bernstein polynomial reference at known parameter values.
+    const n = bez.length / 2 + 1;
+    for (let j = 0; j <= 100; j++) {
+      const t = j / 100;
+      let x = t ** n, y = x, coeff = 1;
+      for (let k = 1; k < n; k++) {
+        coeff *= (n - k + 1) / k;
+        const weight = coeff * t ** k * (1 - t) ** (n - k);
+        x += weight * bez[2 * k - 2];
+        y += weight * bez[2 * k - 1];
+      }
+      assert.ok(Math.abs(twEaseValue(tw, x) - y) < 1e-6);
+    }
+    assert.equal(twEaseValue(tw, -0.5), 0);
+    assert.equal(twEaseValue(tw, 1.5), 1);
+  }
+});
+
+test('point curves stay within each segment and their GML agrees with playback', async () => {
+  const { twEaseValue, pointCurveGml, validPoints } = await import('../src/curves.js');
+  const points = [[0.13, -0.2], [0.4, 0.8], [0.5, 0.8], [0.81, 1.3]];
+  assert.equal(validPoints([[0.4, 1], [0.4, 2]]), false);
+  assert.equal(validPoints([[0.2, null]]), false);
+  assert.equal(validPoints([[0, 0]]), false);
+  for (const smooth of [true, false]) {
+    for (const keys of [points, []]) {
+      const tw = { type: 'POINTS', points: keys, smooth };
+      // These arithmetic statements have the same syntax in JavaScript and GML.
+      const evaluate = new Function('p', pointCurveGml(tw, 'p', String).join('\n') + '\nreturn p;');
+      const path = [[0, 0], ...keys, [1, 1]];
+      for (let i = 1; i < path.length; i++) {
+        const [x, y] = path[i - 1], [end, to] = path[i];
+        assert.equal(twEaseValue(tw, end), to);
+        for (let j = 0; j <= 100; j++) {
+          const t = x + (end - x) * j / 100;
+          const v = twEaseValue(tw, t);
+          assert.ok(v >= Math.min(y, to) - 1e-10 && v <= Math.max(y, to) + 1e-10);
+          assert.ok(Math.abs(v - evaluate(t)) < 1e-10);
+        }
+      }
+    }
+  }
+});
+
+test('layer boundaries drop interior seams and keep four soul probes out of narrow gaps', async () => {
+  const { combineBoards, confineToRegion } = await import('../src/board-layers.js');
+  const main = { ...board, angle: 0, shape: 'rect' };
+  const add = { ...main, x: 385, left: 45, right: 45, up: 45, down: 45, time: 0, depth: -1 };
+  const cut = { ...add, x: 289, left: 20, right: 20, up: 20, down: 20, cut: true, depth: -2 };
+  const r = combineBoards(main, [add,cut]).region;
+  assert.equal(r.edges.some(e => e.a[0] === 385 && e.b[0] === 385 && (e.a[1]+e.b[1])/2 === 320), false);
+  assert.deepEqual(confineToRegion({x:385,y:320}, r), {x:385,y:320});
+  assert.ok(Math.abs(confineToRegion({x:320,y:320},r).x - 322) < 0.001);
+  assert.ok(Math.abs(confineToRegion({x:500,y:320},r).x - 422) < 0.001);
+  for (const angle of [0, 30, 45, 89.5]) {
+    const region = combineBoards(main,[{ ...add,shape:'circle' },{ ...cut,angle }]).region;
+    for (const x of [250,260,289,320,460]) for (const y of [280,300,320,350,390]) {
+      const p = confineToRegion({x,y},region);
+      for (const [u,v] of [[-8,0],[8,0],[0,-8],[0,8]]) assert.ok(region.contains(p.x+u,p.y+v));
+      assert.deepEqual(confineToRegion(p,region),p);
+    }
+  }
+  const refill = { ...cut, cut:false };
+  assert.equal(combineBoards(main,[cut,refill]).region.contains(289,320), true);
+  assert.equal(combineBoards(main,[refill,cut]).region.contains(289,320), false);
+  assert.equal(combineBoards(main,[{...cut, depth:1}]).region.contains(289,320), true);
+  assert.equal(combineBoards(main,[{...cut,time:5},refill]).region.contains(289,320), false);
+});
+
+test('shaker preview and generated Step agree on holds, decay and the last sample', async () => {
+  const { shakerOffset, shakerGml } = await import('../src/shaker.js');
+  const sample = index => index % 2 ? -0.5 : 0.25;
+  for (const [distance, wait, decay, random, expected] of [
+    [2, 1, 1, false, [2, 2, -1, -1, 1, 1, 0, 0]],
+    [2.5, 0, 1, false, [2.5, -1.5, 1.5, -0.5, 0.5, 0, 0]],
+    [3, 1, 1, true, [0.75, 0.75, -1, -1, 0.25, 0, 0]],
+    [3, 0, 0, false, [3, -3, 3, -3, 3, -3]],
+    [4, 2, 0, true, [1, 1, 1, -2, -2, -2, 1]],
+    [0, 2, 0, false, [0, 0, 0]]
+  ]) {
+    const mod = { shake_distance: distance, shake_speed: wait, shake_decrease: decay, shake_random: random, delay: 2 };
+    const frames = [0, 0, ...expected];
+    assert.deepEqual(frames.map((_, t) => shakerOffset(mod, t - 2, sample)), frames);
+    const lines = shakerGml(mod, '_r', 'dt', 'value', String);
+    const run = new Function('max', 'floor', 'ceil', 'random_range',
+      'let _r_i=-1, _r_t=0, result=[]; for(let dt=0;dt<' + frames.length + ';dt++){let value=dt;\n' +
+      lines.join('\n') + '\nresult.push(value-dt); } return result;');
+    let i = 0;
+    assert.deepEqual(run(Math.max, Math.floor, Math.ceil, (low, high) => high * sample(i++)), frames);
+  }
+});
+
+test('translations cover the English catalog and preserve placeholders', async () => {
+  const { default: en } = await import('../src/en.js');
+  const placeholders = s => (s.match(/{w+}/g) || []).sort();
+  for (const code of ['ja', 'ru', 'ko']) {
+    const { default: catalog } = await import('../src/' + code + '.js');
+    assert.deepEqual(Object.keys(catalog).sort(), Object.keys(en).sort());
+    for (const [key, value] of Object.entries(catalog)) {
+      assert.ok(value.trim(), code + ' ' + key);
+      assert.deepEqual(placeholders(value), placeholders(key), code + ' ' + key);
+    }
+  }
+});
+
 test('editor workspace regressions and disk library', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'uteu-test-'));
   const source = resolve(__dirname, '../src');
@@ -54,11 +228,15 @@ test('editor workspace regressions and disk library', async (t) => {
   await Promise.all(['projects', 'presets'].map((folder) => mkdir(join(root, folder))));
   browser = await chromium.launch({ channel: 'chrome' });
 
-  async function openPage(initial, options = {}) {
+  async function openPage(initial, options = {}, language = 'zh-CN') {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, ...options });
 
     page.setDefaultTimeout(5500);
     await connectLibrary(page, root);
+    // Existing workspace tests use Chinese control names. Respect changes on reload.
+    if (language) await page.addInitScript(code => {
+      if (!localStorage.getItem('uteu_locale')) localStorage.setItem('uteu_locale', code);
+    }, language);
     page.on('pageerror', error => console.error(error));
     if (initial) {
       await page.addInitScript((data) => {
@@ -71,6 +249,422 @@ test('editor workspace regressions and disk library', async (t) => {
     return page;
   }
 
+
+  async function dragHandle(page, index, dx, dy) {
+    const rect = await page.locator('#curve-handles [data-handle="' + index + '"]').boundingBox();
+    const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 5 });
+    await page.mouse.up();
+  }
+
+  await t.test('edits a shaker at the playhead and exports one native call in GML and YYMPS', async () => {
+    const page = await openPage(project([normal(1, { time: 4 })]));
+    try {
+      await page.evaluate(() => { window.__tlDebug.seek(7); window.__tlDebug.pick([1]); });
+      await page.locator('[data-inspector=mods]').click();
+      await page.locator('[data-mod-add=shaker]').click();
+      const form = page.locator('#mod-form');
+      const mod = () => page.evaluate(() => window.__tlDebug.state.bones[0].mods[0]);
+      await form.locator('[name=prop]').selectOption('y');
+      await form.locator('[name=shake_distance]').fill('2');
+      await form.locator('button[type=submit]').click();
+      const saved = await mod();
+      assert.deepEqual(saved, { id: 1, kind: 'shaker', prop: 'y', delay: 3, shake_distance: 2,
+        shake_speed: 1, shake_random: false, shake_decrease: 1 });
+      assert.equal(await form.locator('[name=dur]').isVisible(), false);
+      assert.match(await form.locator('#shaker-info').textContent(), /每 2 帧换值.*6帧/);
+      const pos = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [6,7,8,9,10,11,12,13,9].map(frame => { d.seek(frame); return d.view(d.state.bones[0]).y; });
+      });
+      assert.deepEqual(pos, [100,102,102,99,99,101,101,100,99]);
+      const check = code => {
+        assert.equal(code.match(/Shake_Create\(/g)?.length, 1);
+        assert.match(code, /if \(_mod_dt_b1 == 0\) with \(Shake_Create\(_bone_1, "y", 2, 1, false, 1, 3\)\) event_perform\(ev_step, ev_step_normal\);/);
+        assert.doesNotMatch(code, /_bone_1\.y =|NaN|undefined/);
+      };
+      check(await page.evaluate(() => window.__tlDebug.export()));
+      await page.locator('#quick-package').click();
+      await page.locator('#package-name').fill('shake');
+      await page.locator('#package-save').click();
+      const { files } = await (await page.waitForFunction(() => window.lastPackage)).jsonValue();
+      check(files['scripts/scr_uteu_shake/scr_uteu_shake.gml']);
+      await form.locator('[name=shake_random]').selectOption('true');
+      assert.equal((await mod()).shake_random, true);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      assert.deepEqual(await mod(), { ...saved, shake_random: true });
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('[data-inspector=mods]').click();
+      await page.locator('[data-mod-add=formula]').click();
+      assert.equal(await form.locator('[name=expr]').isEnabled(), true);
+      assert.equal(await form.locator('[name=shake_distance]').isEnabled(), false);
+      await page.locator('[data-mod-add=random]').click();
+      assert.equal(await form.locator('[name=dist]').isVisible(), true);
+      assert.equal(await form.locator('[name=expr]').isVisible(), false);
+    } finally { await page.close(); }
+  });
+
+  await t.test('the shaker example supports timeline drags, live delay updates and undo', async () => {
+    const page = await openPage(project([]));
+    try {
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles(resolve(__dirname, '../examples/shaker.json'));
+      await page.waitForFunction(() => window.__tlDebug.state.bones.length === 4);
+      await page.evaluate(() => window.__tlDebug.pick([2]));
+      await page.locator('[data-inspector=mods]').click();
+      await page.locator('#modq-list summary').click();
+      const pos = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.open('b2');
+        const m = d.metrics(), row = d.rows().findIndex(r => r.kind === 'mod' && r.host.id === 2);
+        return { x: d.x(38, m), y: d.ruler + (row + 0.5) * d.lane, dx: 15 * m.ppf };
+      });
+      const canvas = await page.locator('#tl-cv').boundingBox();
+      await page.mouse.move(canvas.x + pos.x, canvas.y + pos.y);
+      await page.keyboard.down('Alt');
+      await page.mouse.down();
+      await page.mouse.move(canvas.x + pos.x + pos.dx, canvas.y + pos.y, {steps: 5});
+      await page.mouse.up();
+      await page.keyboard.up('Alt');
+      assert.equal(await page.locator('#mod-form [name=delay]').inputValue(), '27');
+      assert.match(await page.locator('#shaker-info').textContent(), /69帧/);
+      await page.keyboard.press('Control+z');
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones[1].mods[0].delay), 12);
+    } finally { await page.close(); }
+  });
+
+  await t.test('shakers compose with motion, tweens, camera, board and other modifiers after import', async () => {
+    const page = await openPage(project([]));
+    try {
+      const shake = { kind: 'shaker', prop: 'x', shake_distance: 4, shake_speed: 1, shake_decrease: 2 };
+      const incoming = project([
+        normal(1, { hspeed: 3, mods: [shake] }),
+        normal(2, { tws: [{prop:'x',from:100,to:130,dur:10,delay:0,type:'LINEAR',ease:'IN'}], mods: [shake] }),
+        normal(3, { mods: [{ ...shake, shake_random: true }] }),
+        normal(4, { mods: [shake, {kind:'formula', prop:'x', expr:'t'}] }),
+        normal(5, { follow: true, follow_board: true, mods: [shake] })
+      ], { board: { ...board, mods:[shake] }, camera: { mods:[{...shake, prop:'angle', shake_decrease:0}] } });
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({ name: 'shaker.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(incoming)) });
+      await page.waitForFunction(() => window.__tlDebug.state.bones.length === 5);
+      const values = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [0,1,2,4,6,2].map(frame => {
+          d.seek(frame);
+          return [d.boardView().x, ...d.state.bones.slice(0,4).map(b => d.view(b).x)];
+        });
+      });
+      assert.deepEqual(values.map(([b,x,y,,z]) => [b,x,y,z]), [
+        [324,104,104,104], [324,107,107,105], [318,104,104,100], [322,114,114,106],
+        [320,118,118,106], [318,104,104,100]
+      ]);
+      assert.equal(values[0][3], values[1][3]);
+      assert.equal(values[2][3], values[5][3]);
+      assert.equal(values[3][3], 100);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Shake_Create\(_bone_5, "_x", 4, 1, false, 2, 0\)/);
+      assert.equal(code.match(/Shake_Create\(/g)?.length, 1);
+      assert.match(code, /_mod_b1_x_acc \+=/);
+      assert.match(code, /_mod_b2_x_value \+=/);
+      assert.match(code, /_rb3_1_t = random_range\(-_rb3_1_amp, _rb3_1_amp\)/);
+      assert.match(code, /camera.angle = _mod_bcamera_angle_value/);
+      assert.match(code, /battle_board.x = _mod_ar_x_value/);
+      assert.doesNotMatch(code, /NaN|undefined|Infinity/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('edits a multi-point curve, previews the exact tween, commits once and round-trips JSON', async () => {
+    const original = { prop: 'x', from: 100, to: 200, delay: 4, dur: 40, type: 'SINE', ease: 'OUT' };
+    const page = await openPage(project([normal(1, { tws: [original] })]));
+    try {
+      const tween = () => page.evaluate(() => window.__tlDebug.state.bones[0].tws[0]);
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('[data-inspector=tweens]').click();
+      const edit = page.locator('#twq-list .curve-edit');
+      await edit.click();
+      await page.locator('#curve-convert').click();
+      assert.equal(await page.locator('#curve-index option').count(), 15);
+      await page.locator('#curve-reset').click();
+      const graph = page.locator('#bez-preview');
+      await graph.click({ position: { x: 250, y: 100 } });
+      assert.equal(await page.locator('#curve-index option').count(), 3);
+      await dragHandle(page, 1, 70, 25);
+      assert.ok(+await page.locator('#curve-x').inputValue() > 0.5);
+      await graph.press('Delete');
+      assert.equal(await page.locator('#curve-index option').count(), 2);
+      await page.locator('#curve-add').click();
+      await page.locator('#curve-y').fill('1.2');
+      await page.locator('#curve-mode').selectOption('linear');
+      await page.locator('#curve-seek').fill('500');
+      assert.match(await page.locator('#curve-sample').textContent(), /20.*220/);
+      assert.deepEqual(await tween(), original);
+      await page.locator('#curve-apply').click();
+      const edited = await tween();
+      assert.deepEqual(edited.points, [[0.25,0.1],[0.5,1.2],[0.75,0.9]]);
+      assert.equal(edited.smooth, false);
+      assert.equal(edited.type, 'POINTS');
+      const values = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [0,4,14,19,24,34,44,48].map(frame => { d.seek(frame); return d.view(d.state.bones[0]).x; });
+      });
+      assert.deepEqual(values, [100,100,110,165,220,190,200,200]);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /_mod_b1_x_p <= 0\.5/);
+      assert.doesNotMatch(code, /ANIM_TWEEN\.(CUSTOM|POINTS)|undefined|NaN/);
+      await edit.click();
+      await page.locator('#curve-reset').click();
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await tween(), edited);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual(await tween(), original);
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({
+        name: 'curve.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(project([normal(1, { tws: [edited] })])))
+      });
+      await page.waitForFunction(() => window.__tlDebug.state.bones[0].tws[0].type === 'POINTS');
+      assert.deepEqual(await tween(), edited);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      assert.deepEqual(await tween(), edited);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()), code);
+    } finally { await page.close(); }
+  });
+
+  await t.test('drags Bézier controls from the timeline and preserves overshoot on the board', async () => {
+    const tw = { prop: 'right', from: 65, to: 165, delay: 0, dur: 60, type: 'CUSTOM', ease: 'IN', bez: [0,0,1,1] };
+    const page = await openPage(project([], { board: { ...board, tws: [tw] } }), { viewport: { width: 1024, height: 650 } });
+    try {
+      const pos = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.pick([], true); d.open('board');
+        return { x: d.x(30, d.metrics()), y: d.ruler + (d.rows().findIndex(r => r.kind === 'tw') + 0.5) * d.lane };
+      });
+      await page.locator('#tl-cv').dblclick({ position: pos });
+      assert.ok(await page.locator('#tw-pop').isVisible());
+      assert.ok(await page.locator('#tw-pop').evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth));
+      await page.locator('#bez-preset').selectOption('6');
+      await dragHandle(page, 0, -240, 36);
+      const control = name => page.locator('#tw-pop-bez [aria-label="' + name + '"]');
+      assert.equal(await control('x1').inputValue(), '0');
+      assert.ok(+await control('y1').inputValue() > 1);
+      assert.equal(await page.locator('#bez-preset').inputValue(), '');
+      await dragHandle(page, 1, 52, -16);
+      assert.ok(+await control('x2').inputValue() > 0.64);
+      for (const [key, value] of Object.entries({ x1: 0.25, y1: 1.5, x2: 0.75, y2: 1.5 })) await control(key).fill(String(value));
+      await page.locator('#curve-play').click();
+      await page.waitForFunction(() => document.querySelector('#curve-seek').valueAsNumber > 0);
+      await page.locator('#curve-seek').fill('500');
+      assert.match(await page.locator('#curve-sample').textContent(), /30.*190/);
+      await page.locator('#curve-apply').click();
+      const [saved, value, code] = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.seek(30);
+        return [d.state.board.tws[0], d.boardView().right, d.export()];
+      });
+      assert.deepEqual(saved.bez, [0.25,1.5,0.75,1.5]);
+      assert.ok(Math.abs(value - 190) < 0.001);
+      assertBezierExport(code, saved.bez);
+      assert.match(code, /Anim_Create\(battle_board, "right", ANIM_TWEEN\.BEZIER,/);
+      await page.locator('#twq-list .twq-bez').click();
+      assert.equal(await control('y2').inputValue(), '1.5');
+      await page.locator('#tw-pop-close').click();
+    } finally { await page.close(); }
+  });
+
+  await t.test('adds, drags, removes and reloads Bézier controls without converting the tween', async () => {
+    const tw = { type: 'CUSTOM', prop: 'x', from: 100, to: 200, dur: 40, delay: 0,
+      ease: 'IN', bez: [0.25, 0, 0.75, 1] };
+    const page = await openPage(project([normal(1, { tws: [tw] })]), { viewport: { width: 1024, height: 650 } });
+    try {
+      const state = () => page.evaluate(() => window.__tlDebug.state.bones[0].tws[0]);
+      const graph = page.locator('#bez-preview'), index = page.locator('#curve-index');
+      const ctrl = name => page.locator('#tw-pop-bez [aria-label="' + name + '"]');
+      const edit = page.locator('#twq-list .curve-edit');
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('[data-inspector=tweens]').click();
+      await edit.click();
+      const click = await graph.evaluate(el => {
+        const p = new DOMPoint(276, 90).matrixTransform(el.getScreenCTM());
+        return [p.x, p.y];
+      });
+      await page.mouse.click(...click);
+      assert.equal(await index.inputValue(), '1');
+      assert.equal(await page.locator('#curve-handles [data-handle]').count(), 3);
+      assert.match(await page.locator('#curve-line').getAttribute('d'), /L/);
+      await dragHandle(page, 1, 170, -20);
+      assert.equal(await ctrl('x2').inputValue(), '0.75');
+      await graph.press('ArrowLeft');
+      assert.equal(await ctrl('x2').inputValue(), '0.74');
+      await ctrl('x2').fill('0.5');
+      await ctrl('y2').fill('2');
+      await page.locator('#curve-add').click();
+      assert.equal(await index.locator('option').count(), 4);
+      await graph.press('Delete');
+      await index.selectOption('2');
+      assert.ok(await ctrl('y3').evaluate(el => el.getBoundingClientRect().bottom <=
+        el.closest('#tw-pop-bez').getBoundingClientRect().bottom + 1));
+      assert.ok(await page.locator('#tw-pop').evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth));
+      await page.locator('#curve-seek').fill('500');
+      assert.match(await page.locator('#curve-sample').textContent(), /20.*206\.25/);
+      assert.deepEqual(await state(), tw);
+      await page.locator('#curve-apply').click();
+      const saved = { ...tw, bez: [0.25,0,0.5,2,0.75,1] };
+      assert.deepEqual(await state(), saved);
+      assertBezierExport(await page.evaluate(() => window.__tlDebug.export()), saved.bez);
+      await edit.click();
+      await page.locator('#curve-remove').click();
+      await page.locator('#curve-remove').click();
+      assert.match(await page.locator('#curve-line').getAttribute('d'), /Q/);
+      await page.locator('#curve-remove').click();
+      assert.ok(await page.locator('#curve-remove').isDisabled());
+      await page.locator('#curve-add').click();
+      assert.equal(await ctrl('x1').inputValue(), '0.5');
+      await page.locator('#bez-preset').selectOption('6');
+      assert.equal(await index.locator('option').count(), 2);
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await state(), saved);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual(await state(), tw);
+      page.on('dialog', dialog => dialog.accept());
+      const data = project([normal(1, { tws: [saved] }),
+        normal(2, { tws: [saved], mods: [{ prop: 'x', kind: 'formula', expr: 't', dur: 50 }] })]);
+      await page.locator('#project-file').setInputFiles({
+        name: 'bezier.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data))
+      });
+      await page.waitForFunction(() => window.__tlDebug.state.bones.length === 2);
+      assert.deepEqual(await state(), saved);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      assert.deepEqual(await state(), saved);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assertBezierExport(code, saved.bez);
+      assert.match(code, /Anim_GetValue\(ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/);
+      assert.match(code, /Anim_Create\(_bone_1, "x", ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('keeps custom and Bézier curves through batch edits, reload and baking', async () => {
+    const page = await openPage(project([normal(1)]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.keyboard.press('b');
+      for (const [prop, type] of [['length','POINTS'], ['y','CUSTOM']]) {
+        await page.locator('#sq-tween').selectOption(prop);
+        const row = page.locator('#sq-tweens .sq-tween').last();
+        await row.locator('[name=type]').selectOption(type);
+        assert.ok(await row.locator('[name=ease]').isDisabled());
+        await row.locator('.curve-edit').click();
+        if (type === 'POINTS') await page.locator('#curve-y').fill('0.7');
+        else {
+          await page.locator('#bez-preset').selectOption('6');
+          await page.locator('#curve-add').click();
+          await page.locator('#tw-pop-bez [aria-label=y3]').fill('0.75');
+        }
+        await page.locator('#curve-apply').click();
+      }
+      await page.locator('#sq-apply').click();
+      const inspect = () => page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.seek(5);
+        return [d.sequenceChildren.map(b => d.view(b).length), d.sequenceChildren[0].tws[1].bez, d.export()];
+      });
+      const before = await inspect();
+      assert.deepEqual(before[0], [74,74,74,74,74]);
+      assert.deepEqual(before[1], [0.34,1.56,0.64,1,0.82,0.75]);
+      assertBezierExport(before[2], before[1]);
+      assert.equal(before[2].match(/ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/g).length, 5);
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug?.sequenceChildren.length === 5);
+      assert.deepEqual(await inspect(), before);
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.keyboard.press('b');
+      await page.locator('#sq-tweens .curve-edit').first().click();
+      assert.equal(await page.locator('#curve-y').inputValue(), '0.7');
+      await page.keyboard.press('Escape');
+      await page.locator('#sq-bake').click();
+      assert.ok(await page.evaluate(() => window.__tlDebug.state.bones.every(b =>
+        b.tws[0].points[0][1] === 0.7 && b.tws[1].bez[5] === 0.75)));
+    } finally { await page.close(); }
+  });
+
+  await t.test('applies curve settings only across selected tweens, including custom speed integration', async () => {
+    const original = { prop: 'hspeed', from: 0, to: 10, delay: 0, dur: 4, type: 'LINEAR', ease: 'IN' };
+    const page = await openPage(project([normal(1, { tws: [original] }),
+      normal(2, { tws: [{ ...original, to: 20, delay: 3 }] })]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1,2]));
+      await page.locator('[data-inspector=tweens]').click();
+      await page.locator('#twq-list .curve-edit').click();
+      assert.equal(await page.locator('#tw-pop-fields').isVisible(), false);
+      await page.locator('#tw-pop-type').selectOption('POINTS');
+      await page.locator('#curve-y').fill('0.3');
+      await page.locator('#curve-apply').click();
+      const [curves, distance, code] = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [d.state.bones.map(b => b.tws[0]), d.travel(d.state.bones[0], 'hspeed', 2), d.export()];
+      });
+      assert.deepEqual(curves.map(t => [t.to,t.delay,t.points[0][1]]), [[10,0,0.3],[20,3,0.3]]);
+      assert.equal(distance, 3);
+      assert.doesNotMatch(code, /ANIM_TWEEN\.POINTS/);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones[0].tws[0]), original);
+    } finally { await page.close(); }
+  });
+
+  await t.test('edits shot curves inside the emission dialog and exports rotated template curves', async () => {
+    const move = { prop: 'x', to: 125, delay: 0, dur: 20, type: 'LINEAR', ease: 'IN' };
+    const grow = { ...move, prop: 'length', type: 'POINTS', points: [[0.5, 0.8]], smooth: true };
+    const page = await openPage(project([emitter(1, 'normal'), emitter(2, 'preset:12', { angle: 45 })],
+      { presets: [{ ...preset, bones: [normal(13, { tws: [move, grow] })] }] }));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('#edit-emissions').click();
+      await page.locator('#emission-twq-add').click();
+      await page.locator('#emission-twq-list .twq-type').selectOption('CUSTOM');
+      await page.locator('#emission-twq-list .curve-edit').click();
+      await page.locator('#bez-preset').selectOption('3');
+      await page.locator('#curve-apply').click();
+      await page.locator('#emission-form [type=submit]').click();
+      const [tw, code] = await page.evaluate(() => [
+        window.__tlDebug.state.bones[0].emitOverrides[0].tws[0], window.__tlDebug.export()
+      ]);
+      assert.deepEqual(tw.bez, [0.42,0,0.58,1]);
+      assert.match(code, /_length_p <= 0\.5/);
+      assertBezierExport(code, tw.bez);
+    } finally { await page.close(); }
+  });
+
+  await t.test('imports the curve comparison example and packages both curves in YYMPS', async () => {
+    const page = await openPage(project([]));
+    try {
+      page.on('dialog', d => d.accept());
+      await page.locator('#project-file').setInputFiles(resolve(__dirname, '../examples/curves.json'));
+      await page.waitForFunction(() => window.__tlDebug.state.bones.length === 3);
+      const positions = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [10,34,52,70,130].map(frame => {
+          d.seek(frame);
+          return d.state.bones.slice(1).map(b => d.view(b).x);
+        });
+      });
+      assert.deepEqual(positions[0], [210,210]);
+      assert.equal(positions[1][0], positions[2][0]);
+      assert.ok(positions[3][0] < positions[2][0] && positions[3][1] > 430);
+      assert.deepEqual(positions[4], [430,430]);
+      await page.locator('#quick-package').click();
+      await page.locator('#package-save').click();
+      const files = (await (await page.waitForFunction(() => window.lastPackage)).jsonValue()).files;
+      const code = files['scripts/scr_uteu_curves/scr_uteu_curves.gml'];
+      assert.match(code, /_mod_b2_x_p <= 0\.35/);
+      assertBezierExport(code, [0.16,-0.3,0.36,1.57,0.64,1.43,0.84,0.9]);
+      assert.match(code, /Anim_Create\(_bone_3, "x", ANIM_TWEEN\.BEZIER,/);
+    } finally { await page.close(); }
+  });
 
   await t.test('batch design works with a mixed selection, preserving offsets, paths and native properties', async () => {
     const path = { prop: 'x', from: 110, to: 140, delay: 3, dur: 10, type: 'LINEAR', ease: 'IN' };
@@ -409,6 +1003,79 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  await t.test('camera tracks a moving soul or a timed instance with independent zoom and rotation', async () => {
+    const page = await openPage(project([normal(1, { time: 80, duration: 40, hspeed: 3 }), layer(2)]));
+    try {
+      await page.locator('#scene-board').click();
+      await page.locator('#scene-camera').click();
+      assert.equal(await page.locator('#scene-camera').getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('#scene-board').getAttribute('aria-pressed'), 'false');
+      assert.ok(await page.locator('#camera-target-row').isVisible());
+      for (const selector of ['#i-x', '#i-y', '#i-angle', '#bone-extra [data-key=scale]']) {
+        assert.ok(await page.locator(selector).isEditable(), selector);
+      }
+      await page.locator('#scene-board').click();
+      const timeline = await page.locator('#tl-cv').boundingBox();
+      const y = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return d.ruler + (d.rows().findIndex(r => r.kind === 'camera') + 0.5) * d.lane;
+      });
+      await page.mouse.click(timeline.x + 40, timeline.y + y);
+      const picker = page.locator('#camera-target-row .object-picker');
+      const choose = async value => {
+        await picker.locator('summary').first().click();
+        if (typeof value === 'number') await picker.locator('.object-track > summary').first().click();
+        await picker.locator('[data-value="' + value + '"]').click();
+      };
+      for (const [selector, value] of [['#i-angle','15'], ['#bone-extra [data-key=scale]','1.5']]) {
+        await page.locator(selector).fill(value);
+        await page.locator(selector).press('Tab');
+      }
+      const code = () => page.evaluate(() => window.__tlDebug.export());
+      await choose('board');
+      assert.ok((await code()).includes('camera.target = battle_board;'));
+      await choose('soul');
+      assert.ok((await code()).includes('camera.target = battle_soul;'));
+      await page.locator('#tl-play').click();
+      await page.keyboard.down('ArrowRight');
+      await page.waitForFunction(() => window.__tlDebug.soulPreview?.x > 330);
+      await page.keyboard.up('ArrowRight');
+      const center = () => page.evaluate(() => {
+        const cv = document.getElementById('cv');
+        const matrix = cv.getContext('2d').getTransform();
+        const p = matrix.inverse().transformPoint({ x: cv.width / 2, y: cv.height / 2 });
+        const soul = window.__tlDebug.soulPreview;
+        return [p.x - soul.x, p.y - soul.y];
+      });
+      assert.ok((await center()).every(delta => Math.abs(delta) < 1));
+      await page.locator('#tl-play').click();
+      assert.equal(await picker.locator('[data-value="2"]').count(), 0);
+      await choose(1);
+      const saved = await code();
+      assert.ok(saved.includes('camera.angle = 15;') && saved.includes('camera.scale_x = 1.5;'));
+      assert.ok(saved.includes('camera.target = instance_exists(_bone_1) ? _bone_1 : noone;'));
+      await page.locator('#tl-play').click();
+      const positions = await page.evaluate(() => {
+        const cv = document.getElementById('cv');
+        return [79, 90, 120].map(t => {
+          window.__tlDebug.seek(t);
+          const matrix = cv.getContext('2d').getTransform();
+          const p = matrix.inverse().transformPoint({x: cv.width / 2, y: cv.height / 2});
+          return [Math.round(p.x), Math.round(p.y)];
+        });
+      });
+      assert.deepEqual(positions, [[320,240], [130,100], [320,240]]);
+      await page.locator('#tl-play').click();
+      await page.reload(); await page.waitForFunction(() => window.__tlDebug?.state.camera.target === 1);
+      assert.equal(await code(), saved);
+      await page.locator('#bone-list [data-id="1"] .main').click();
+      await page.keyboard.press('Delete');
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.camera.target), '');
+      await page.keyboard.press('Control+z');
+      assert.equal(await code(), saved);
+    } finally { await page.close(); }
+  });
+
   await t.test('edits, reloads and removes board shape switches and restores the main board in YYMPS', async () => {
     const page = await openPage(project([]));
     try {
@@ -437,6 +1104,206 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.equal(await page.locator('#a-shape').inputValue(), 'polygon');
       await page.locator('#a-del-shape').click();
       assert.equal(await page.locator('#a-shape').inputValue(), 'circle');
+    } finally { await page.close(); }
+  });
+
+  await t.test('drags board resources onto the canvas, reverses, undoes and reloads layers at the playhead', async () => {
+    const page = await openPage(project([]));
+    try {
+      const layers = () => page.evaluate(() => window.__tlDebug.state.bones.filter(b=>b.kind.startsWith('board')));
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      const drop = (kind, x, y) => page.locator('#resource-tree [data-kind=' + kind + ']').dragTo(page.locator('#cv'),
+        { targetPosition: { x: x * zoom, y: y * zoom } });
+      await drop('boardAdd', 390, 312);
+      const extra = key => page.locator('#bone-extra [data-key='+key+']');
+      await extra('boardShape').selectOption('1');
+      assert.equal(await extra('radiusY').isVisible(),false);
+      await extra('radiusX').fill('52'); await extra('radiusX').press('Tab');
+      await page.locator('#tl-goto').fill('20'); await page.locator('#tl-goto').press('Enter');
+      await drop('boardCut', 288, 320);
+      await extra('boardShape').selectOption('6');
+      await extra('sides').fill('8'); await extra('sides').press('Tab');
+      await page.locator('#i-duration').fill('50'); await page.locator('#i-duration').press('Tab');
+      const saved = await layers();
+      for (const [i, [x,y]] of [[390,312],[288,320]].entries()) {
+        assert.ok(Math.abs(saved[i].x - x) <= 2 && Math.abs(saved[i].y - y) <= 2);
+      }
+      assert.deepEqual(saved.map(b=>[b.kind,b.time,b.duration,b.boardDepth,b.boardShape,b.radiusX,b.sides]),
+        [['boardAdd',0,-1,-1,1,52,6],['boardCut',20,50,-2,6,20,8]]);
+      await page.locator('#layer-mode [data-layer=boardAdd]').click();
+      assert.equal((await layers())[1].kind,'boardAdd');
+      await page.keyboard.press('Control+z');
+      assert.deepEqual(await layers(),saved);
+      await page.reload(); await page.waitForFunction(()=>window.__tlDebug?.state.bones.length>=2);
+      assert.deepEqual(await layers(),saved);
+      assert.deepEqual(await page.evaluate(()=>[19,20,69,70].map(t=>window.__tlDebug.playableBoard(t).region.contains(288,320))),
+        [true,false,false,true]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('drags individual polygon vertices on a shape key and a rotated layer, then imports the saved contours', async () => {
+    const page = await openPage(project([layer(1, { x: 460, angle: 90, boardShape: 6, sides: 4,
+      tws: [{ prop: 'radiusY', from: 45, to: 90, dur: 20, delay: 20, type: 'LINEAR', ease: 'OUT' }] })],
+      { board: { ...board, shape: 'polygon', sides: 4 } }));
+    try {
+      const cv = await page.locator('#cv').boundingBox();
+      const zoom = await page.evaluate(() => window.__tlDebug.zoom());
+      const drag = async (x, y, u, v) => {
+        await page.mouse.move(cv.x + x * zoom, cv.y + y * zoom);
+        await page.mouse.down();
+        await page.mouse.move(cv.x + u * zoom, cv.y + v * zoom, { steps: 5 });
+        await page.mouse.up();
+      };
+      await page.locator('#scene-board').click();
+      await page.evaluate(() => window.__tlDebug.seek(10));
+      await drag(320, 255, 333, 229);
+      const vertices = () => page.evaluate(() => [9, 10].map(t => window.__tlDebug.boardView(t).vertices));
+      const [regular, edited] = await vertices();
+      assert.deepEqual(regular[0], [0, -65]);
+      assert.deepEqual(edited[0], [13, -91]);
+      assert.deepEqual(edited.slice(1), regular.slice(1));
+      await drag(333, 229, 320, 400);
+      assert.ok((await vertices())[1][0][1] < 0);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual((await vertices())[1], edited);
+      await page.locator('#bone-list [data-id="1"] .main').click();
+      await drag(415, 320, 397, 311);
+      const saved = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return { board: d.state.board, bones: d.state.bones, code: d.export(),
+          contains: [10, 40].map(t => d.playableBoard(t).region.contains(395, 311)) };
+      });
+      const [px, py] = saved.bones[0].polygonPoints[0];
+      assert.ok(Math.abs(px - 0.2) < 1e-8 && Math.abs(py + 1.4) < 1e-8);
+      assert.deepEqual(saved.contains, [false, true]);
+      assert.ok(saved.code.includes('_uteu_points = [[0.2, -1.4]') && saved.code.includes('_bone_1.radiusY) * (-1.4)'));
+      await page.locator('#bone-extra [data-key=sides]').fill('5');
+      await page.locator('#bone-extra [data-key=sides]').press('Tab');
+      assert.equal(await page.evaluate(() => window.__tlDebug.state.bones[0].polygonPoints), undefined);
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({ name: 'polygons.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(project(saved.bones, { board: saved.board }))) });
+      await page.waitForFunction(() => !!window.__tlDebug.state.bones[0].polygonPoints);
+      assert.deepEqual((await vertices())[1], edited);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()), saved.code);
+    } finally { await page.close(); }
+  });
+
+  await t.test('clips only inside bullets through added, cut and reopened regions', async () => {
+    const page = await openPage(project([
+      layer(1,{boardShape:1}),layer(2,{kind:'boardCut',x:289,radiusX:20,radiusY:20}),
+      layer(3,{x:289,radiusX:34,radiusY:22,time:10,duration:10}),
+      normal(4,{x:340,y:310,angle:0,length:320,type:1}),normal(5,{x:340,y:330,angle:0,length:320,type:2,out:true})
+    ]));
+    try {
+      await page.locator('#timeline-settings > summary').click();
+      await page.locator('#tl-ghosts').uncheck(); await page.locator('#tl-board-mask').check();
+      await page.evaluate(async ()=>{const img=new Image();img.src='spr_bone.png';await img.decode();});
+      const sample = t => page.evaluate(t=>{
+        const d=window.__tlDebug, cv=document.querySelector('#cv'), g=cv.getContext('2d');
+        d.seek(t);
+        const r=d.playableBoard(t).region, ctx=document.createElement('canvas').getContext('2d');
+        const rgb=(x,y)=>[...g.getImageData(x*cv.width/640,y*cv.height/480,1,1).data].slice(0,3).join(',');
+        return [289,370,410,450].map(x=>[r.contains(x,310),ctx.isPointInPath(r.area,x,310),
+          rgb(x,310)==='20,196,255',rgb(x,330)==='248,148,29']);
+      },t);
+      for (const t of [0,10,19,20]) {
+        const expected = [t>=10 && t<20,true,true,false];
+        assert.deepEqual(await sample(t),expected.map(v=>[v,v,v,true]));
+      }
+    } finally { await page.close(); }
+  });
+
+  await t.test('drags a layer, resizes along its rotated axes and keeps hidden tracks intact', async () => {
+    const track={prop:'radiusY',from:25,to:35,dur:20,delay:0,type:'LINEAR',ease:'OUT'};
+    const page=await openPage(project([layer(1,{radiusY:25,tws:[track]})]));
+    try {
+      await page.evaluate(()=>window.__tlDebug.pick([1]));
+      const cv=await page.locator('#cv').boundingBox();
+      const zoom=await page.evaluate(()=>window.__tlDebug.zoom());
+      const drag=async (x,y,u,v)=>{
+        await page.mouse.move(cv.x+x*zoom,cv.y+y*zoom); await page.mouse.down();
+        await page.mouse.move(cv.x+u*zoom,cv.y+v*zoom,{steps:6}); await page.mouse.up();
+      };
+      await drag(385,320,405,310);
+      const reach=25+22/zoom;
+      await drag(405,310-reach,405+reach,310);
+      await drag(405+25,310,405+35,310);
+      const item=()=>page.evaluate(()=>window.__tlDebug.state.bones.find(b=>b.id===1));
+      const b=await item();
+      assert.deepEqual([b.x,b.y,b.angle,b.radiusX,b.radiusY],[405,310,-90,45,35]);
+      assert.deepEqual(b.tws,[{...track,from:35,to:45}]);
+      await page.locator('#bone-extra [data-key=boardShape]').selectOption('1');
+      await page.locator('[data-inspector=tweens]').click();
+      assert.equal(await page.locator('#twq-list .twq-prop').inputValue(),'radiusY');
+      await page.locator('[data-inspector=properties]').click();
+      await page.locator('#bone-extra [data-key=boardShape]').selectOption('2');
+      assert.deepEqual((await item()).tws,b.tws);
+      assert.equal(await page.evaluate(()=>!!window.__tlDebug.playableBoard(600).region),false);
+    } finally { await page.close(); }
+  });
+
+  await t.test('imports the layer example and reopens the moving cut only during its timed passage', async () => {
+    const page=await openPage(project([]));
+    try {
+      page.on('dialog',dialog=>dialog.accept());
+      await page.locator('#project-file').setInputFiles(resolve(__dirname,'../examples/board-layers.json'));
+      await page.waitForFunction(()=>window.__tlDebug.state.total===360);
+      const results=await page.evaluate(()=>{
+        const d=window.__tlDebug;
+        return [0,45,60,149,150,239,240,285,329,330].map(t=>{
+          const r=d.playableBoard(t).region;
+          return r?[r.contains(289,320),r.contains(478,307)]:null;
+        });
+      });
+      assert.deepEqual(results,[[true,false],[true,true],[false,true],[false,true],[true,true],[true,true],
+        [false,true],[true,true],[true,false],null]);
+    } finally { await page.close(); }
+  });
+
+  await t.test('allows red soul to cross the seam and blue soul to land on a cut', async () => {
+    const page = await openPage(project([layer(1),
+      layer(2,{kind:'boardCut',x:320,y:352,radiusX:24,radiusY:10}),
+      normal(3,{kind:'soulRed',duration:-1,x:320,y:320}),
+      normal(4,{kind:'soulBlue',duration:-1,x:320,y:300,time:160,resetPosition:1,gravityDir:270})
+    ]));
+    try {
+      await page.locator('#tl-play').click(); await page.keyboard.down('ArrowRight');
+      await page.waitForFunction(()=>window.__tlDebug.soulPreview?.x>421.99);
+      await page.keyboard.up('ArrowRight');
+      await page.waitForFunction(()=>window.__tlDebug.soulPreview?.id===4 && window.__tlDebug.soulPreview.y>328.99);
+      assert.ok(Math.abs(await page.evaluate(()=>window.__tlDebug.soulPreview.y)-329)<0.001);
+      assert.equal(await page.evaluate(()=>window.__tlDebug.contacts.count),0);
+    } finally { await page.close(); }
+  });
+
+  await t.test('exports UTEU board structs, motion, depth and cleanup in Step and YYMPS', async () => {
+    const tws = [{prop:'radiusX',from:45,to:65,delay:0,dur:25,type:'SINE',ease:'IN_OUT'}];
+    const page = await openPage(project([
+      layer(1,{kind:'boardCut',time:10,duration:30,rotate:2,hspeed:1,tws}),layer(2,{boardShape:1}),
+      layer(3,{boardShape:2,angle:25,mods:[{kind:'formula',prop:'radiusY',expr:'t*2'}]}),
+      layer(4,{boardShape:3,tws}),layer(5,{boardShape:4}),layer(6,{boardShape:5}),layer(7,{boardShape:6,sides:9,tws}),
+      layer(8,{duration:0})
+    ]));
+    try {
+      const code=await page.evaluate(()=>window.__tlDebug.export());
+      assert.match(code,/Battle_CreateBoardRect\(_bone_1.x, 320, 45, 45, max\(1, _bone_1.radiusX\).* -1, _bone_1.angle, 0, 1\)/);
+      assert.match(code,/Battle_CreateBoardCircle\(385, 320, 45, -2, 0\)/);
+      assert.match(code,/Battle_CreateBoardEllipse\(385, 320, 45, max\(1, _bone_3.radiusY\), -3, 25, 0, 0\)/);
+      assert.match(code,/Battle_CreateBoardRoundrect\(/); assert.match(code,/_bone_4.board.hrect.update\(\)/);
+      for (const [id,n] of [[5,4],[6,3],[7,9]]) {
+        assert.ok(code.includes('_vertex_'+id+' < '+n+';') && code.includes('_bone_'+id+'.board.updateDivide();'));
+      }
+      assert.match(code,/if \(time == 40\)\s*\{\s*if \(is_struct\(_bone_1\).*_bone_1.board.destroy\(\)/);
+      assert.match(code,/_mod_b1_angle_acc \+=/); assert.match(code,/_bone_1.board.left = max/);
+      assert.match(code,/if \(time >= 600\) \{[\s\S]*_bone_2.board.destroy\(\)/);
+      assert.doesNotMatch(code,/instance_(exists|destroy)\(_bone_|Anim_Create\(_bone_|_bone_8|NaN|undefined/);
+      await page.locator('#quick-package').click(); await page.locator('#package-name').fill('layers');
+      await page.locator('#package-save').click();
+      const files=(await (await page.waitForFunction(()=>window.lastPackage)).jsonValue()).files;
+      for (const key of ['scripts/scr_uteu_layers/scr_uteu_layers.gml','objects/turn_uteu_layers/CleanUp_0.gml']) {
+        assert.match(files[key],/variable_instance_exists\(id, "_bone_4"\).*_bone_4.board.destroy\(\)/);
+      }
     } finally { await page.close(); }
   });
 
@@ -586,6 +1453,7 @@ test('editor workspace regressions and disk library', async (t) => {
       await page.locator('#quick-code').click();
       const source = await page.locator('#code-text').inputValue();
       assert.match(source, /Battle_MakeBone/);
+      assert.match(source, /_uteu_time_accum \+= max\(0, global\.delta_time_factor\);[\s\S]+event_inherited\(\);/);
       await page.locator('#modal-close').click();
       await page.locator('#export-name').fill('新弹幕');
       await page.locator('#quick-export').click();
@@ -607,6 +1475,17 @@ test('editor workspace regressions and disk library', async (t) => {
         return [...cv.getContext('2d').getImageData(280 * cv.width / 640, 408 * cv.height / 480, 1, 1).data];
       });
       assert.deepEqual(await pixel(), [255, 255, 0, 255]);
+      const hud = await page.evaluate(() => {
+        const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+        const sample = (x, y) => [...ctx.getImageData(x * cv.width / 640, y * cv.height / 480, 1, 1).data];
+        // PLAYER and LV use the same 15 px letter spacing, top row and baseline.
+        return { buttons: [45,211,368,546].map(x => sample(x, 433)),
+          letters: [30,45,105,147,162].map(x => [sample(x,403), sample(x,417)]) };
+      });
+      for (const button of hud.buttons) assert.deepEqual(button, [255,127,39,255]);
+      for (const letter of hud.letters) {
+        for (const pixel of letter) assert.deepEqual(pixel, [255,255,255,255]);
+      }
       await page.locator('#toolbar > .toolbar-menu > summary').click();
       await page.locator('#opt-hud').uncheck();
       assert.notDeepEqual(await pixel(), [255, 255, 0, 255]);
@@ -635,10 +1514,12 @@ test('editor workspace regressions and disk library', async (t) => {
       const turn = 'objects/turn_uteu_wave_1/';
       assert.equal(JSON.parse(files[turn + 'turn_uteu_wave_1.yy']).parentObjectId, null);
       assert.match(files[turn + 'Create_0.gml'], /instance_create_depth\(0, 0, depth, battle_turn\)/);
-      assert.match(files[turn + 'Step_0.gml'], /if \(!_uteu_owner.start\) exit;[\s\S]+if \(scr_uteu_wave_1\(\)\) time\+\+/);
+      assert.match(files[turn + 'Step_0.gml'], /if \(!_uteu_owner.start\) exit;[\s\S]+_uteu_time_accum \+= max\(0, global\.delta_time_factor\);[\s\S]+var _uteu_steps = floor\(_uteu_time_accum\);[\s\S]+for \(var _uteu_step = 0; _uteu_step < _uteu_steps; _uteu_step\+\+\) \{[\s\S]+if \(scr_uteu_wave_1\(\)\) time\+\+/);
       assert.match(files[turn + 'Create_0.gml'], /Battle_SetTurnInfo\(BATTLE_TURN.BOARD_UP, 65\)/);
       assert.ok(!Object.keys(files).some(k => k.includes('/battle_turn/')));
       const code = files['scripts/scr_uteu_wave_1/scr_uteu_wave_1.gml'];
+      assert.match(code, /_uteu_time_accum \+= max\(0, global\.delta_time_factor\);/);
+      assert.match(code, /if \(scr_uteu_wave_1\(\)\) event_inherited\(\); else break;/);
       assert.match(code, /function scr_uteu_wave_1\(\) \{\s*if \(!start\) return false;/);
       assert.match(code, /if \(time >= 120\) \{\s*Battle_EndTurn\(\)/);
       assert.match(code, /if \(time == 30\)/);
@@ -701,6 +1582,47 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  await t.test('one follow picker replaces stacked links, supports undo and exports live soul links', async () => {
+    const parentBinding = { id: 'board', at: 0, offset: 0, pose: { x: 320, y: 320, angle: 0 } };
+    const page = await openPage(project([normal(1, { parentBinding, follow: 1, follow_target: -1 }), normal(2)]));
+    try {
+      const pick = ids => page.evaluate(ids => window.__tlDebug.pick(ids), ids);
+      const bones = () => page.evaluate(() => window.__tlDebug.state.bones);
+      const choose = async id => {
+        const picker = page.locator('#parent-binding-panel .object-picker');
+        await picker.locator(':scope > summary').click();
+        await picker.locator('button[data-value="' + id + '"]').click();
+      };
+      await pick([1]);
+      assert.equal(await page.locator('#parent-binding').inputValue(), 'stacked');
+      assert.match(await page.locator('#follow-hint').innerText(), /战斗框.*灵魂/);
+      await choose('');
+      assert.equal((await bones())[0].follow, 0);
+      assert.equal((await bones())[0].parentBinding, undefined);
+      await page.keyboard.press('Control+z');
+      assert.deepEqual((await bones())[0].parentBinding, parentBinding);
+      assert.equal((await bones())[0].follow_target, -1);
+      await pick([2]);
+      await choose('soul');
+      assert.equal(await page.locator('#follow-mode').inputValue(), 'native');
+      assert.match(await page.evaluate(() => window.__tlDebug.export()), /_bone_2.follow_target = battle_soul;/);
+      await page.locator('#follow-mode').selectOption('relative');
+      assert.equal((await bones())[1].parentBinding.id, 'soul');
+      assert.doesNotMatch(await page.evaluate(() => window.__tlDebug.export()), /_bone_2.follow_target =/);
+      await pick([1, 2]);
+      await choose('fixed');
+      await page.locator('#follow-center [data-key=follow_x]').fill('123');
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      for (const b of await bones()) {
+        assert.equal(b.follow, 1);
+        assert.equal(b.follow_x, 123);
+        assert.equal(b.follow_target, 0);
+        assert.equal(b.parentBinding, undefined);
+      }
+    } finally { await page.close(); }
+  });
+
   await t.test('edits bullet properties, resolves later-listed targets and preserves asset names and path functions', async () => {
     const page = await openPage(project([normal(1, { x: 330, y: 310, angle: 0 }),
       normal(2, { kind: 'bullet', duration: -1, x: 320, y: 310, angle: 90, hspeed: 2, alpha: 0.65,
@@ -708,12 +1630,16 @@ test('editor workspace regressions and disk library', async (t) => {
     try {
       const field = key => page.locator('#bone-extra [data-key="' + key + '"]');
       await page.evaluate(() => window.__tlDebug.pick([1]));
-      assert.equal(await field('follow_target').isVisible(), false);
-      await field('follow').selectOption('1');
-      await field('follow_target').selectOption('2');
+      assert.equal(await field('follow').count(), 0);
+      const picker = page.locator('#parent-binding-panel .object-picker');
+      await picker.locator(':scope > summary').click();
+      await picker.locator('.object-track > summary').first().click();
+      await picker.locator('button[data-value="2"]').click();
+      assert.equal(await page.locator('#follow-mode').inputValue(), 'relative');
+      await page.locator('#follow-mode').selectOption('native');
       await field('point').selectOption('1');
       assert.ok(await field('point_at').isDisabled());
-      assert.equal(await field('follow_x').isVisible(), false);
+      assert.equal(await page.locator('#follow-center').isVisible(), false);
       await page.evaluate(() => window.__tlDebug.pick([2]));
       await page.locator('#media-gml-name').fill('spr_projectile');
       await page.locator('#path-function').fill('scr_projectile_path');
@@ -813,7 +1739,7 @@ test('editor workspace regressions and disk library', async (t) => {
   await t.test('switches board, tween and asset labels live without changing the project or GML', async () => {
     const page = await openPage(project([normal(1, { name: '战斗框' })], {
       board: { ...board, tws: [{ prop: 'right', delay: 0, dur: 60, type: 'SINE', ease: 'IN_OUT', to: 125 }] }
-    }));
+    }), { locale: 'zh-CN' }, null);
     try {
       const change = async code => {
         const view = page.locator('#toolbar > .toolbar-menu > summary');
@@ -821,6 +1747,9 @@ test('editor workspace regressions and disk library', async (t) => {
         await page.locator('#opt-language').selectOption(code);
         if (await page.locator('#opt-language').isVisible()) await view.click();
       };
+      assert.equal(await page.locator('#opt-language').inputValue(), 'en');
+      assert.equal(await page.locator('#scene-board span').textContent(), 'Board');
+      await change('zh-CN');
       await page.locator('#scene-board').click();
       assert.equal(await page.locator('#a-up').locator('..').innerText(), '上边距');
       await page.locator('#a-tw').click();
@@ -829,25 +1758,42 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.equal(await page.locator('#twq-list .twq-ease option:checked').textContent(), '缓入缓出');
       const output = () => page.evaluate(() => [JSON.stringify(window.__tlDebug.state), window.__tlDebug.export()]);
       const before = await output();
-      await change('en');
-      assert.equal(await page.locator('html').getAttribute('lang'), 'en');
-      assert.equal(await page.locator('#scene-board span').textContent(), 'Board');
-      assert.equal(await page.locator('#resource-tree [data-kind=normal]').textContent(), 'Bone');
-      assert.equal(await curve.textContent(), 'Sine');
-      assert.equal(await page.locator('#twq-list .twq-type').inputValue(), 'SINE');
-      assert.equal((await page.locator('#bone-list .main').first().textContent()).trim(), '战斗框');
-      assert.deepEqual(await output(), before);
-      for (const [width,height] of [[1024,650], [1280,760], [1440,936]]) {
-        await page.setViewportSize({ width, height });
-        assert.ok(await page.locator('#tl-head').evaluate(e => e.clientHeight < 50));
-        assert.ok(await page.locator('.inspector-tabs').evaluate(e => e.scrollWidth <= e.clientWidth));
+      for (const [code, boardName, boneName, sine] of [
+        ['en', 'Board', 'Bone', 'Sine'], ['ja', 'バトル枠', '通常の骨', 'サイン'],
+        ['ru', 'Поле', 'Обычная кость', 'Синус'], ['ko', '전투 영역', '보통 뼈', '사인']
+      ]) {
+        await change(code);
+        assert.equal(await page.locator('html').getAttribute('lang'), code);
+          const family = { en: 'FZXS', ja: 'Shinonome14', ru: 'OperatorJVE', ko: 'Galmuri14' }[code];
+          const fonts = await page.locator('#scene-board').evaluate(async button => {
+            const style = getComputedStyle(button);
+            const loaded = await document.fonts.load(style.fontSize + ' ' + style.fontFamily, button.textContent);
+            return loaded.map(face => face.family);
+          });
+          assert.equal(fonts[0], family, code);
+        assert.equal(await page.locator('#scene-board span').textContent(), boardName);
+        assert.equal(await page.locator('#resource-tree [data-kind=normal]').textContent(), boneName);
+        assert.equal(await curve.textContent(), sine);
+        assert.equal(await page.locator('#twq-list .twq-type').inputValue(), 'SINE');
+        assert.equal((await page.locator('#bone-list .main').first().textContent()).trim(), '战斗框');
+        assert.deepEqual(await output(), before);
+        for (const [width,height] of [[1024,650], [1280,760], [1440,936]]) {
+          await page.setViewportSize({ width, height });
+          assert.ok(await page.locator('#tl-head').evaluate(e => e.clientHeight < 50), code + width);
+          assert.ok(await page.locator('.inspector-tabs, #toolbar').evaluateAll(els =>
+            els.every(e => e.scrollWidth <= e.clientWidth)), code + width);
+        }
       }
       await page.reload();
       await page.waitForFunction(() => window.__tlDebug);
-      assert.equal(await page.locator('#scene-board span').textContent(), 'Board');
+      assert.equal(await page.locator('#scene-board span').textContent(), '전투 영역');
       await change('zh-CN');
       assert.equal(await page.locator('#scene-board span').textContent(), '战斗框');
       assert.equal(await page.locator('#resource-tree [data-kind=blaster]').textContent(), '龙骨炮');
+      await page.evaluate(() => localStorage.setItem('uteu_locale', 'unknown'));
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      assert.equal(await page.locator('#opt-language').inputValue(), 'en');
     } finally { await page.close(); }
   });
 
@@ -896,6 +1842,117 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  await t.test('fires to turn end beyond 5000 shots, pages overrides and exports one periodic Step rule', async () => {
+    const page = await openPage(project([emitter(1, 'normal', { x: 320, y: 320, emitInterval: 1,
+      emitCount: 10, duration: 12 })], { total: 60000 }));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('#emitter-unlimited').check();
+      assert.match(await page.locator('#emitter-status').textContent(), /实际发射 12 次/);
+      await page.locator('#emitter-to-end').check();
+      assert.match(await page.locator('#emitter-status').textContent(), /实际发射 60000 次/);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.equal(code.match(/Battle_MakeBone\(/g).length, 1);
+      assert.match(code, /_emit_1_0_t % 1 == 0/);
+      assert.doesNotMatch(code, /NaN|@@|Infinity|instance_create_depth/);
+      assert.ok(code.length < 4000);
+      await page.reload();
+      await page.waitForFunction(() => !!window.__tlDebug);
+      const times = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.pick([1]); d.seek(59999);
+        return d.activeEmissions.map(b => b.time);
+      });
+      assert.equal(times.length, 340);
+      assert.equal(times.at(-1), 59999);
+      assert.equal(await page.locator('#emitter-unlimited').isChecked(), true);
+      assert.equal(await page.locator('#emitter-to-end').isChecked(), true);
+      await page.locator('#edit-emissions').click();
+      assert.equal(await page.locator('#emission-shot option').count(), 250);
+      assert.equal(await page.locator('#emission-shot').inputValue(), '59999');
+      await page.locator('#emission-fields [data-emission-key=length]').fill('85');
+      await page.locator('#emission-form [type=submit]').click();
+      const changed = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(changed, /_emit_1_0_i != 59999/);
+      assert.match(changed, /if \(time == 59999\)/);
+      assert.equal(await page.evaluate(() => window.__tlDebug.activeEmissions.filter(b => b.time === 59999 && b.length === 85).length), 1);
+    } finally { await page.close(); }
+  });
+
+  await t.test('imports a moving GB emitter with independent phase, duration and live Step timing', async () => {
+    const gun = normal(14,{ kind: 'blaster', time: 2, x: 0, y: 0, angle: 0, targetX: 60, targetY: 0,
+      targetAngle: 0, moveTime: 12, pause: 6, scaleX: 1, scaleY: 1, releaseStay: 8, duration: 8 });
+    const data = project([emitter(1, 'preset:12', { time: 30, x: 120, y: 250, vspeed: 1, emitCount: -1,
+      emitInterval: 20, emitPhase: 4, duration: 65 })], { presets: [{ ...preset, bones: [gun] }] });
+    const page = await openPage(project([]));
+    try {
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({ name: 'periodic.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(data)) });
+      await page.waitForFunction(() => window.__tlDebug.state.bones[0]?.emitCount === -1);
+      const shots = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        return [35,36,56,76,96,116].map(t => { d.seek(t); return d.activeEmissions.filter(b => b.time === t).map(b => b.y); });
+      });
+      assert.deepEqual(shots, [[],[254],[274],[294],[314],[]]);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.equal(code.match(/Battle_MakeGB\(/g).length, 1);
+      assert.match(code, /time - 36;/);
+      assert.match(code, /_emit_1_0_t < 80 && _emit_1_0_t % 20 == 0/);
+      assert.match(code, /254 \+ _emit_1_0_i \* \(20\)/);
+      assert.match(code, /time_stay = 8/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('compiles moving and grouped emitters without spawning an emitter object', async () => {
+    const targets = ['normal', 'bullet', 'blaster', 'top', 'bottom', 'left', 'right', 'arrow', 'circle', 'solid',
+      'pairH', 'pairV', 'platform', 'boneWall', 'roundWall'];
+    const sources = targets.map((kind, i) => emitter(i + 1, kind, { x: 230, y: 285, rotate: 2,
+      emitCount: -1, duration: -1, emitInterval: 10, emitPhase: 0 }));
+    sources[0].tws = [{ prop: 'x', type: 'QUAD', ease: 'IN', delay: 0, dur: 40, from: 230, to: 330 }];
+    const page = await openPage(project(sources));
+    try {
+      const { code, poses } = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        const poses = [0,20,40].map(t => {
+          d.seek(t);
+          return d.activeEmissions.find(b => b.emissionRoot === 1 && b.time === t).x;
+        });
+        return { code: d.export(), poses };
+      });
+      assert.deepEqual(poses, [230,255,330]);
+      assert.equal(code.match(/Step · #/g).length, targets.length);
+      assert.doesNotMatch(code, /NaN|Infinity|@@|battle_emitter/);
+      assert.match(code, /_emit_1_0_v0 = \[230, 236.25, 255, 286.25, 330/);
+      assert.match(code, /is_array\(_emit_11_0_pool/);
+      assert.match(code, /Battle_MakeBoneWall/);
+      assert.match(code, /Battle_MakePlatform/);
+    } finally { await page.close(); }
+  });
+
+  await t.test('rotates a moving preset through zero velocity components in the same Step rule', async () => {
+    const bones = ['circle', 'pairH', 'pairV'].map((kind, i) => normal(13 + i, {
+      kind, x: 0, y: 0, hspeed: 4, vspeed: 0, angle: 0, ringRotate: 0
+    }));
+    const page = await openPage(project([emitter(1, 'preset:12', { emitCount: -1, duration: -1,
+      emitInterval: 10, rotate: 9 })], { total: 40, presets: [{ ...preset, bones }] }));
+    try {
+      const { code, velocity } = await page.evaluate(() => {
+        const d = window.__tlDebug;
+        const velocity = [0, 10, 20, 30].map(t => {
+          d.seek(t);
+          const b = d.activeEmissions.find(b => b.kind === 'circle' && b.time === t);
+          return [Math.round(b.hspeed) || 0, Math.round(b.vspeed) || 0];
+        });
+        return { code: d.export(), velocity };
+      });
+      assert.deepEqual(velocity, [[4,0],[0,-4],[-4,0],[0,4]]);
+      assert.equal(code.match(/Step · #/g)?.length, 3);
+      assert.match(code, /_emit_1_0_shot\.vspeed = _emit_1_0_v/);
+      assert.doesNotMatch(code, /NaN|undefined|@@/);
+    } finally { await page.close(); }
+  });
+
   await t.test('keeps copied nested emitters and overrides independent', async () => {
     const parent = emitter(1, 'emitter:2', { emitOverrides: { '0.0': {
       kind: 'normal', values: { length: 40 }, tws: [] }
@@ -916,14 +1973,26 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
-  await t.test('blocks deletion of referenced presets without breaking export', async () => {
-    const page = await openPage(project([emitter(1, 'preset:12')], { presets: [preset] }));
+  await t.test('deletes and restores presets through the manager and protects referenced presets', async () => {
+    const second = { ...preset, id: 16, name: '可删除的预设', bones: [normal(17)] };
+    const page = await openPage(project([emitter(1, 'preset:12')], { presets: [preset, second] }));
     try {
       let warning;
       page.on('dialog', async (dialog) => { warning = dialog.message(); await dialog.accept(); });
       await openPresetEditor(page);
-      await page.locator('#preset-delete').click();
+      await page.locator('#preset-list [data-preset-id="16"]').click();
+      await page.locator('#preset-manage').click();
+      await page.locator('#preset-manager [data-del-preset="16"]').click();
+      assert.equal(await page.locator('#preset-list [data-preset-id="16"]').count(), 0);
+      assert.equal(await page.locator('#preset-name').inputValue(), preset.name);
+      await page.locator('#preset-manager .dialog-actions button').click();
+      await page.locator('#btn-undo').click();
+      assert.equal(await page.locator('#preset-list [data-preset-id="16"]').count(), 1);
+      await page.locator('#preset-manage').click();
+      await page.locator('#preset-manager [data-del-preset="12"]').click();
       assert.match(warning, /仍被.*引用/);
+      assert.equal(await page.locator('#preset-manager [data-del-preset="12"]').count(), 1);
+      await page.locator('#preset-manager .dialog-actions button').click();
       await page.locator('#tab-scene').click();
       assert.match(await page.evaluate(() => window.__tlDebug.export()), /Battle_MakeBone/);
     } finally { await page.close(); }
@@ -942,6 +2011,181 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.equal(await total.inputValue(), '600');
       await page.locator('#btn-undo').click();
       assert.equal(await total.inputValue(), '1200');
+    } finally { await page.close(); }
+  });
+
+  async function bulletPng(page, transparent = false) {
+    const base64 = await page.evaluate(blank => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 24; canvas.height = 12;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      if (!blank) ctx.fillRect(14, 3, 6, 4);
+      return canvas.toDataURL().split(',')[1];
+    }, transparent);
+    return { name: '晶体.png', mimeType: 'image/png', buffer: Buffer.from(base64, 'base64') };
+  }
+
+  await t.test('custom bullet images survive reset, undo and reload and export a single editable sprite', async () => {
+    const page = await openPage(project([normal(1, { kind: 'bullet', scaleX: 2 }), normal(2, { kind: 'bullet' })]));
+    try {
+      const bullets = () => page.evaluate(() => window.__tlDebug.state.bones.filter(b => b.kind === 'bullet'));
+      await page.evaluate(() => window.__tlDebug.pick([1,2]));
+      const file = await bulletPng(page);
+      const chooser = page.waitForEvent('filechooser');
+      await page.locator('#bullet-import').click();
+      await (await chooser).setFiles(file);
+      await page.waitForFunction(() => window.__tlDebug.state.bones[0].assetId);
+      const [a,b] = await bullets();
+      assert.equal(a.assetId, b.assetId);
+      assert.equal(a.gmlAsset, b.gmlAsset);
+      assert.match(a.gmlAsset, /^spr_uteu_[a-zA-Z0-9_]+$/);
+      assert.equal(a.assetName, file.name);
+      await page.locator('#bullet-reset').click();
+      assert.ok((await bullets()).every(b => !b.assetId && !b.gmlAsset));
+      await page.locator('#btn-undo').click();
+      await page.reload();
+      await page.waitForFunction(() => window.__tlDebug);
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      await page.locator('#bullet-image-info').filter({ hasText: '24 × 12 px' }).waitFor();
+      assert.equal(await page.locator('#bullet-image').inputValue(), a.assetId);
+      assert.deepEqual(await bullets(), [a,b]);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.equal(code.split('asset_get_index("' + a.gmlAsset + '")').length - 1, 2);
+      assert.ok(code.includes('_bone_1.image_xscale = 2;'));
+      await page.locator('#quick-package').click();
+      assert.ok(await page.locator('#package-images').isChecked());
+      await page.locator('#package-name').fill('orb');
+      await page.locator('#package-save').click();
+      const { files } = await (await page.waitForFunction(() => window.lastPackage)).jsonValue();
+      const dir = 'sprites/' + a.gmlAsset + '/', path = dir + a.gmlAsset + '.yy';
+      const sprite = JSON.parse(files[path]);
+      assert.equal(JSON.parse(files['uteu_orb.yyp']).resources.filter(r => r.id.path === path).length, 1);
+      assert.equal(Object.keys(files).filter(p => p.startsWith('sprites/')).length, 3);
+      assert.deepEqual([sprite.width, sprite.height, sprite.sequence.xorigin, sprite.sequence.yorigin], [24,12,12,6]);
+      assert.deepEqual([sprite.bbox_left, sprite.bbox_top, sprite.bbox_right, sprite.bbox_bottom, sprite.collisionKind], [14,3,19,6,5]);
+      const track = sprite.sequence.tracks[0], frame = sprite.frames[0].name;
+      assert.deepEqual(Object.keys(track).slice(0,2), ['$GMSpriteFramesTrack','builtinName']);
+      assert.deepEqual(track.keyframes.Keyframes[0].Channels[0].Id, { name: frame, path });
+      const png = files[dir + frame + '.png'];
+      assert.equal(png, files[dir + 'layers/' + frame + '/' + sprite.layers[0].name + '.png']);
+      assert.deepEqual(Buffer.from(png, 'base64'), file.buffer);
+      assert.ok(!Object.keys(files).some(p => p.includes('_texture')));
+      await page.evaluate(() => { window.lastPackage = null; });
+      await page.locator('#quick-package').click();
+      await page.locator('#package-images').uncheck();
+      assert.ok((await page.locator('#package-media').innerText()).includes(a.gmlAsset));
+      await page.locator('#package-save').click();
+      const ref = await (await page.waitForFunction(() => window.lastPackage)).jsonValue();
+      assert.ok(!Object.keys(ref.files).some(p => p.startsWith('sprites/')));
+      assert.ok(ref.files['scripts/scr_' + ref.name + '/scr_' + ref.name + '.gml'].includes(a.gmlAsset));
+      await page.locator('#quick-package').click();
+      await page.locator('#package-images').check();
+      await page.locator('#package-script').click();
+      const gml = await (await page.waitForFunction(() => window.lastExport)).jsonValue();
+      assert.ok(gml.name.endsWith('.gml'));
+      const script = Buffer.from(gml.base64, 'base64').toString();
+      assert.ok(script.includes('asset_get_index("' + a.gmlAsset + '")'));
+      assert.ok(!script.includes(png));
+    } finally { await page.close(); }
+  });
+
+  await t.test('custom bullet images distinguish identical filenames and block conflicting GameMaker sprite names', async () => {
+    const page = await openPage(project([normal(1, { kind: 'bullet' }), normal(2, { kind: 'bullet' })]));
+    try {
+      const file = await bulletPng(page);
+      const names = [];
+      for (const id of [1,2]) {
+        await page.evaluate(i => window.__tlDebug.pick([i]), id);
+        await page.locator('#bullet-file').setInputFiles(file);
+        await page.waitForFunction(i => window.__tlDebug.state.bones[i-1].assetId, id);
+        names.push(await page.locator('#media-gml-name').inputValue());
+      }
+      assert.notEqual(names[0], names[1]);
+      const options = await page.locator('#bullet-image option').allTextContents();
+      assert.equal(new Set(options).size, 3);
+      await page.locator('#media-gml-name').fill(names[0]);
+      await page.locator('#media-gml-name').blur();
+      await page.locator('#quick-package').click();
+      await page.locator('#package-save').click();
+      await page.locator('#package-usage').filter({ hasText: names[0] }).waitFor();
+      assert.equal(await page.evaluate(() => window.lastPackage), undefined);
+      await page.locator('#package-cancel').click();
+      await page.locator('#media-gml-name').fill('spr_ice');
+      await page.locator('#media-gml-name').blur();
+      await page.locator('#quick-package').click();
+      await page.locator('#package-save').click();
+      const { files } = await (await page.waitForFunction(() => window.lastPackage)).jsonValue();
+      assert.ok(files['sprites/spr_ice/spr_ice.yy']);
+      assert.ok(files['sprites/' + names[0] + '/' + names[0] + '.yy']);
+    } finally { await page.close(); }
+  });
+
+  await t.test('custom bullet images support resource preview, Shift-drag and relinking without losing names', async () => {
+    const page = await openPage(project([normal(1, { kind: 'bullet', assetId: 'file:old',
+      assetName: '晶体.png', gmlAsset: 'spr_custom' }), emitter(2, 'normal')]), {}, 'en');
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1]));
+      assert.equal(await page.locator('#bullet-import').textContent(), 'Import image');
+      assert.ok(await page.locator('#bullet-image-info.warn').isVisible());
+      await page.locator('#quick-package').click();
+      await page.locator('#package-save').click();
+      await page.locator('#package-usage').filter({ hasText: 'spr_custom' }).waitFor();
+      await page.locator('#package-cancel').click();
+      const file = await bulletPng(page);
+      const transfer = await page.evaluateHandle(({ name, bytes }) => {
+        const data = new DataTransfer();
+        data.items.add(new File([new Uint8Array(bytes)], name, { type: 'image/png' }));
+        return data;
+      }, { name: file.name, bytes: [...file.buffer] });
+      await page.locator('#bullet-sprite').dispatchEvent('drop', { dataTransfer: transfer });
+      await page.waitForFunction(() => window.__tlDebug.state.bones[0].assetId !== 'file:old');
+      assert.equal(await page.locator('#media-gml-name').inputValue(), 'spr_custom');
+      const assetId = await page.locator('#bullet-image').inputValue();
+      await page.locator('#resource-tree [data-asset]').getByText(file.name).click();
+      await page.locator('#resource-make-bullet').click();
+      const created = await page.evaluate(() => window.__tlDebug.state.bones.at(-1));
+      assert.deepEqual([created.kind,created.assetId,created.x,created.y], ['bullet',assetId,320,320]);
+      await page.locator('#bullet-reset').click();
+      await page.locator('#bullet-image').selectOption(assetId);
+      await page.waitForFunction(id => window.__tlDebug.state.bones.at(-1).assetId === id, assetId);
+      const drop = async (selector, id) => {
+        const dataTransfer = await page.evaluateHandle(value => {
+          const data = new DataTransfer(); data.setData('application/x-uteu-media', value); return data;
+        }, id);
+        await page.locator(selector).dispatchEvent('drop', { dataTransfer, shiftKey: true, clientX: 400, clientY: 320 });
+      };
+      await drop('#cv', assetId);
+      await drop('#tl-scroll', assetId);
+      assert.deepEqual(await page.evaluate(() => window.__tlDebug.state.bones.slice(-2).map(b => b.kind)), ['bullet','bullet']);
+      await page.evaluate(() => window.__tlDebug.pick([2]));
+      await drop('#emitter-target-drop', assetId);
+      await page.waitForFunction(() => window.__tlDebug.state.bones[1].emitTarget.startsWith('preset:'));
+      assert.ok(await page.evaluate(id => window.__tlDebug.activeEmissions.some(b => b.assetId === id), assetId));
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.ok(code.includes('asset_get_index("spr_custom")'));
+      assert.ok(code.includes('asset_get_index("' + created.gmlAsset + '")'));
+    } finally { await page.close(); }
+  });
+
+  await t.test('custom bullet images trim transparent margins, mirror hitboxes and reject invalid replacements', async () => {
+    const page = await openPage(project([normal(1, { kind: 'bullet', x: 320, y: 320, angle: 0, scaleX: 3 }),
+      normal(2, { kind: 'bullet', x: 330, y: 320, angle: 0, scaleX: -2, scaleY: 2, time: 3 })]));
+    try {
+      await page.evaluate(() => window.__tlDebug.pick([1,2]));
+      await page.locator('#bullet-file').setInputFiles(await bulletPng(page));
+      await page.waitForFunction(() => window.__tlDebug.state.bones[1].assetId);
+      const id = await page.locator('#bullet-image').inputValue();
+      await page.locator('#bullet-file').setInputFiles(await bulletPng(page, true));
+      await page.locator('#toast.error').waitFor();
+      assert.equal(await page.locator('#bullet-image').inputValue(), id);
+      assert.equal(await page.locator('#bullet-image option').count(), 2);
+      const tick = await controlPlayback(page);
+      await page.locator('#tl-play').click();
+      assert.equal((await tick(1000)).count, 0);
+      const hit = (await tick(1100)).last;
+      assert.equal(hit.frame, 3);
+      assert.deepEqual([hit.box.x,hit.box.y,hit.box.halfWidth,hit.box.halfHeight], [320,318,6,4]);
     } finally { await page.close(); }
   });
 
@@ -989,13 +2233,33 @@ test('editor workspace regressions and disk library', async (t) => {
       const names = page.locator('#preset-list [data-preset-id]');
       assert.equal(await names.count(), 1);
       assert.match(await names.first().textContent(), /环绕箭头骨/);
-      const code = await page.evaluate(() => window.__tlDebug.export());
-      assert.equal((code.match(/Battle_MakeBoneArrow\(/g) || []).length, 7);
+      const checkOrbit = async () => {
+        const { code, shots } = await page.evaluate(() => {
+          const d = window.__tlDebug, shots = [];
+          for (let t = 0; t <= 70; t++) {
+            d.seek(t);
+            for (const b of d.activeEmissions) {
+              if (b.kind === 'arrow' && b.time === t) shots.push([t, b.x, b.y]);
+            }
+          }
+          return { code: d.export(), shots };
+        });
+        assert.deepEqual(shots.map(s => s[0]), [0, 10, 20, 30, 40, 50, 60]);
+        assert.equal(code.match(/Battle_MakeBoneArrow\(/g)?.length, 1);
+        assert.match(code, /_t < 70 && _emit_\d+_0_t % 10 == 0/);
+        for (const axis of [0, 1]) {
+          const coords = code.match(new RegExp('_v' + axis + ' = (\\[[^;]+\\]);'))[1];
+          assert.deepEqual(JSON.parse(coords), shots.map(s => s[axis + 1]));
+        }
+      };
+      await checkOrbit();
       await page.waitForFunction(() => JSON.parse(localStorage.getItem('uteu_v1'))
         ?.presets?.length === 1);
       await page.reload();
+      await page.waitForFunction(() => !!window.__tlDebug);
       await openPresetEditor(page);
       assert.equal(await names.count(), 1);
+      await checkOrbit();
     } finally {
       await page.close();
       await rm(file, { force: true });
@@ -1137,6 +2401,178 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  // Drive playback separately from browser paints to exercise dropped render frames.
+  async function controlPlayback(page) {
+    await page.evaluate(() => {
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = cb => cb.name === 'playStep' ? (window.stepPreview = cb, 0) : raf(cb);
+    });
+    return ms => page.evaluate(time => {
+      window.stepPreview(time);
+      return window.__tlDebug.contacts;
+    }, ms);
+  }
+
+  await t.test('pauses once per contact, catches one-frame hits at double speed and remembers hit options', async () => {
+    const centered = { x: 320, y: 320 };
+    const page = await openPage(project([
+      normal(1, { ...centered, type: 1 }), normal(2, { ...centered, type: 3, duration: 4 }),
+      normal(3, { ...centered, hidden: true }), normal(4, { ...centered, type: 2, name: '橙骨', time: 6, duration: 7 }),
+      normal(5, { ...centered, name: '白骨', time: 17, duration: 1 })
+    ]), { viewport: { width: 1024, height: 650 } });
+    try {
+      const tick = await controlPlayback(page);
+      const view = page.locator('#toolbar > .toolbar-menu > summary');
+      await view.click();
+      assert.equal(await page.locator('#opt-hits').isChecked(), true);
+      await page.locator('#opt-hit-pause').check();
+      await page.locator('#opt-hitboxes').check();
+      await view.click();
+      await page.locator('#tl-speed').selectOption('2');
+      await page.locator('#tl-play').click();
+      assert.equal((await tick(1000)).count, 0);
+      const first = await tick(1100);
+      assert.equal(first.paused, true);
+      assert.equal(first.count, 1);
+      assert.equal(first.last.frame, 6);
+      assert.equal(await page.locator('#tl-goto').inputValue(), '6');
+      assert.match(await page.locator('#hit-status').textContent(), /受击.*1.*6帧.*橙骨/);
+      await page.keyboard.press('Space');
+      assert.equal((await tick(1200)).paused, false);
+      const second = await tick(1300);
+      assert.equal(second.paused, true);
+      assert.equal(second.count, 2);
+      assert.equal(second.last.frame, 17);
+      assert.equal(second.last.name, '白骨');
+      await page.locator('#tl-zero').click();
+      assert.equal(await page.locator('#hit-status').isVisible(), false);
+      await view.click();
+      await page.locator('#opt-hits').uncheck();
+      await page.reload();
+      assert.equal(await page.locator('#opt-hits').isChecked(), false);
+      assert.equal(await page.locator('#opt-hit-pause').isDisabled(), true);
+      assert.equal(await page.locator('#opt-hitboxes').isChecked(), true);
+    } finally { await page.close(); }
+  });
+
+  await t.test('catches the last frame in an A–B loop and keeps disposable behavior with feedback off', async () => {
+    const page = await openPage(project([normal(1, { x: 320, y: 320, time: 7, duration: 1, disposable: true })]));
+    try {
+      const tick = await controlPlayback(page);
+      await page.evaluate(() => {
+        const set = (id, frame) => { window.__tlDebug.seek(frame); document.getElementById(id).click(); };
+        set('tl-set-a', 3);
+        set('tl-set-b', 8);
+        document.getElementById('opt-hit-pause').click();
+      });
+      await page.locator('#tl-play').click();
+      await tick(1000);
+      const hit = await tick(1100);
+      assert.equal(hit.paused, true);
+      assert.equal(hit.last.frame, 7);
+      assert.equal(await page.evaluate(() => window.__tlDebug.isRemoved(1)), true);
+      await page.locator('#tl-zero').click();
+      await page.locator('#opt-hits').evaluate(el => el.click());
+      await page.locator('#tl-play').click();
+      await tick(1200);
+      const silent = await tick(1270);
+      assert.equal(silent.count, 0);
+      assert.equal(silent.paused, false);
+      assert.equal(await page.evaluate(() => window.__tlDebug.isRemoved(1)), true);
+      await tick(1300);
+      assert.equal(await page.evaluate(() => window.__tlDebug.isRemoved(1)), false);
+    } finally { await page.close(); }
+  });
+
+  await t.test('uses actual motion against blue bones and against orange bones when blocked at a wall', async () => {
+    const page = await openPage(project([
+      normal(1, { x: 320, y: 320, type: 1 }), normal(2, { x: 377, y: 320, type: 2 })
+    ]));
+    try {
+      const tick = await controlPlayback(page);
+      await page.locator('#tl-play').click();
+      assert.equal((await tick(1000)).count, 0);
+      await page.keyboard.down('ArrowRight');
+      const first = await tick(1100);
+      assert.equal(first.last.x, 322);
+      assert.equal(first.last.frame, 1);
+      for (const time of [1200, 1300, 1400]) await tick(time);
+      const second = await tick(1500);
+      assert.equal(second.count, 2);
+      assert.equal(second.last.x, 377);
+      assert.equal(second.last.frame, 30);
+      await page.keyboard.up('ArrowRight');
+    } finally { await page.close(); }
+  });
+
+  await t.test('checks composite and sequenced child masks and only the live GB beam', async () => {
+    const { sequenceDefaults } = await import('../src/sequence.js');
+    const repeatEffect = { loopCount: 2, sequence: { ...sequenceDefaults, index: 0, count: 2, spacingX: 40 } };
+    const page = await openPage(project([
+      normal(1, { kind: 'circle', x: 280, y: 320, angle: 0, length: 10, radiusX: 40, radiusY: 40,
+        count: 4, phase: 0, extraAngle: 0, duration: 1 }),
+      normal(2, { x: 280, y: 320, time: 4, duration: 1, repeatEffect }),
+      normal(3, { kind: 'blaster', x: 285, y: 320, angle: 0, targetAngle: 0, targetX: 0, targetY: 0,
+        scaleX: 1, scaleY: 1, moveTime: 1, pause: 1, releaseStay: 20, duration: 10 })
+    ]));
+    try {
+      const tick = await controlPlayback(page);
+      await page.locator('#tl-play').click();
+      const ring = await tick(1000);
+      assert.equal(ring.last.frame, 0);
+      assert.equal(ring.last.box.x, 320);
+      const batch = await tick(1100);
+      assert.equal(batch.last.frame, 4);
+      assert.equal(batch.count, 2);
+      const gb = await tick(1200);
+      assert.equal(gb.last.frame, 10);
+      assert.equal(gb.count, 3);
+    } finally { await page.close(); }
+  });
+
+  await t.test('keeps one-pixel platform borders and resizes from the visible ends', async () => {
+    const platform = { kind: 'platform', x: 320, angle: 0, bounce: 0 };
+    const page = await openPage(project([
+      normal(1, { ...platform, y: 296, length: 48, sticky: 1 }),
+      normal(2, { ...platform, y: 344, length: 80, sticky: 0 })
+    ]));
+    try {
+      await page.locator('#opt-zoom').evaluate(el => {
+        el.value = '1';
+        el.dispatchEvent(new Event('input'));
+      });
+      const canvas = page.locator('#cv');
+      await page.waitForFunction(() => {
+        const g = document.querySelector('#cv').getContext('2d');
+        return g.getImageData(296, 295, 1, 1).data[1] === 255 && g.getImageData(280, 343, 1, 1).data[2] === 255;
+      });
+      const stripes = await canvas.evaluate(cv => [[296, 295, 48], [280, 343, 80]].map(([x, y, width]) => {
+        const { data } = cv.getContext('2d').getImageData(x, y, width, 1);
+        return Array.from({ length: width }, (_, i) => Array.from(data.slice(i * 4, i * 4 + 3)));
+      }));
+      for (const [i, edge] of [[0, [0, 255, 0]], [1, [255, 0, 255]]]) {
+        assert.deepEqual(stripes[i][0], edge);
+        assert.deepEqual(stripes[i].at(-1), edge);
+        assert.ok(stripes[i].slice(1, -1).every(rgb => rgb.every(c => c === 255)));
+      }
+      await canvas.click({ position: { x: 320, y: 296 } });
+      const resize = async (from, to) => {
+        const box = await canvas.boundingBox();
+        await page.mouse.move(box.x + from, box.y + 296);
+        await page.mouse.down();
+        await page.mouse.move(box.x + to, box.y + 296);
+        await page.mouse.up();
+        return page.evaluate(() => {
+          const { x, length } = window.__tlDebug.state.bones[0];
+          return [x, length];
+        });
+      };
+      assert.deepEqual(await resize(344, 352), [320, 64]);
+      await page.locator('#opt-twopoint').evaluate(el => el.click());
+      assert.deepEqual(await resize(352, 368), [328, 80]);
+    } finally { await page.close(); }
+  });
+
   await t.test('uses GameMaker sprites and schedules the original battle effects and gravity command', async () => {
     const wall = normal(1, { kind: 'boneWall', time: 0, pause: 6, side: 0, followBoard: 0, duration: 20, length: 30 });
     const blaster = normal(2, { kind: 'blaster', x: 228, y: 296, angle: 0, targetAngle: 0,
@@ -1171,8 +2607,10 @@ test('editor workspace regressions and disk library', async (t) => {
       await page.locator('#tl-play').click();
       await page.waitForFunction(() => window.testEffects.includes('snd_gb_release.wav'));
       const effects = await page.evaluate(() => window.testEffects);
-      assert.deepEqual(effects, ['snd_exclamation.wav', 'snd_gb_charge.wav', 'snd_dong.ogg', 'snd_bone_out.wav',
-        'snd_gb_release.wav']);
+      // A contact fires on the simulated tick, while wall and GB cues are batched per paint.
+      assert.equal(effects.filter(file => file === 'snd_hurt.wav').length, 1);
+      assert.deepEqual(effects.filter(file => file !== 'snd_hurt.wav'),
+        ['snd_exclamation.wav', 'snd_gb_charge.wav', 'snd_dong.ogg', 'snd_bone_out.wav', 'snd_gb_release.wav']);
       const images = await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => entry.name));
       assert.ok(images.some((url) => url.endsWith('spr_battle_platform_green-0.png')), images.join('\n'));
       assert.ok(images.some((url) => url.endsWith('spr_battle_soul-0.png')), images.join('\n'));
@@ -1180,6 +2618,42 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.equal((await page.request.get(new URL('/assets/gm/snd_gb_release.wav', page.url()).href))
         .headers()['content-type'], 'audio/wav');
       if (process.env.UTEU_GM_SCREENSHOT) await page.screenshot({ path: process.env.UTEU_GM_SCREENSHOT });
+    } finally { await page.close(); }
+  });
+
+  await t.test('draws standalone and sequenced GB heads and beams above bones and the soul', async () => {
+    const { sequenceDefaults } = await import('../src/sequence.js');
+    const gb = normal(1, { kind: 'blaster', x: 285, y: 320, angle: 0, targetAngle: 0, targetX: 0, targetY: 0,
+      scaleX: 1, scaleY: 1, moveTime: 1, pause: 1, releaseStay: 20, duration: 10 });
+    const repeatEffect = { loopCount: 2, sequence: { ...sequenceDefaults, index: 0, count: 2, spacingX: 0, spacingY: 50 } };
+    const page = await openPage(project([
+      gb, { ...gb, id: 2, time: 100, repeatEffect },
+      normal(3, { x: 256, y: 320, type: 1, duration: 200 }),
+      normal(4, { x: 360, y: 320, type: 1, duration: 200, repeatEffect })
+    ]));
+    try {
+      const sample = frame => page.evaluate(t => {
+        window.__tlDebug.seek(t);
+        const cv = document.querySelector('#cv'), ctx = cv.getContext('2d');
+        return [256, 320, 360].map(x => [...ctx.getImageData(x * cv.width / 640, 320 * cv.height / 480, 1, 1).data]);
+      }, frame);
+      await sample(18);
+      await page.waitForFunction(() => {
+        const cv = document.querySelector('#cv');
+        return cv.getContext('2d').getImageData(335 * cv.width / 640, 320 * cv.height / 480, 1, 1).data[0] === 255;
+      });
+      const white = [255,255,255,255], red = [255,0,0,255], blue = [20,196,255,255];
+      assert.deepEqual(await sample(9), [white, red, blue]);
+      assert.deepEqual(await sample(18), [white, white, white]);
+      assert.deepEqual(await sample(109), [white, red, blue]);
+      assert.deepEqual(await sample(118), [white, white, white]);
+      await page.evaluate(() => window.__tlDebug.pick([2]));
+      await page.keyboard.press('b');
+      await page.locator('#sq-zoom').check();
+      await page.locator('#sq-seek').fill('118');
+      const center = await page.locator('#sq-canvas').evaluate(cv =>
+        [...cv.getContext('2d').getImageData(cv.width / 2, cv.height / 2, 1, 1).data]);
+      assert.deepEqual(center, white);
     } finally { await page.close(); }
   });
 
@@ -1320,6 +2794,76 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
+  await t.test('jumps to offscreen timeline markers and follows the current time unit', async () => {
+    const page = await openPage(project([], {
+      markers: [{ frame: 60, label: '近处' }, { frame: 540, label: '远处' }, { frame: 900, label: '超出范围' }]
+    }), { viewport: { width: 1024, height: 650 } });
+    try {
+      const jump = page.locator('#tl-marker-jump > summary');
+      const buttons = page.locator('#tl-marker-list button');
+      await page.locator('#tl-unit').selectOption('seconds');
+      await page.locator('#tl-zoom').fill('500');
+      const before = await page.evaluate(() => window.__tlDebug.metrics());
+      assert.ok(before.off + before.viewSpan < 540);
+      await page.locator('#tl-play').click();
+      await jump.click();
+      await buttons.nth(1).waitFor();
+      assert.deepEqual(await buttons.allTextContents(), ['1秒  近处', '9秒  远处']);
+      await buttons.nth(1).click();
+      assert.equal(await page.locator('#tl-goto').inputValue(), '9');
+      assert.equal(await page.locator('#tl-play').getAttribute('aria-pressed'), 'false');
+      assert.ok(await page.evaluate(() => {
+        const m = window.__tlDebug.metrics();
+        return m.off <= 540 && m.off + m.viewSpan >= 540;
+      }));
+      await jump.click();
+      await page.locator('#tl-add-marker').click();
+      await page.locator('#timeline-marker-form [name="label"]').fill('更新');
+      await page.locator('#timeline-marker-form button[type="submit"]').click();
+      await jump.click();
+      // The details toggle event rebuilds the list after the click handler returns.
+      await buttons.nth(1).filter({ hasText: '更新' }).waitFor();
+      assert.deepEqual(await buttons.allTextContents(), ['1秒  近处', '9秒  更新']);
+      await jump.click();
+      page.on('dialog', dialog => dialog.accept());
+      await page.locator('#project-file').setInputFiles({ name: 'empty.json', mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(project([]))) });
+      await page.waitForFunction(() => window.__tlDebug.state.markers.length === 0);
+      await jump.click();
+      await page.getByText('当前时间轴没有可跳转的标签').waitFor();
+    } finally { await page.close(); }
+  });
+
+  await t.test('hides inactive canvas ghosts and remembers the view preference', async () => {
+    const page = await openPage(project([
+      normal(1, { x: 200, y: 200, angle: 0, type: 1 }),
+      normal(2, { x: 320, y: 200, angle: 0, type: 2, time: 100 })
+    ]));
+    try {
+      const colors = () => page.evaluate(() => {
+        const canvas = document.querySelector('#cv');
+        const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        let blue = 0, orange = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 2] >= 240 && data[i + 1] > 150 && data[i] < 30) blue++;
+          if (data[i] > 20 && data[i] > data[i + 1] * 1.35 && data[i + 1] >= 16 && data[i + 2] < 15) orange++;
+        }
+        return { blue, orange };
+      });
+      await page.locator('#timeline-settings > summary').click();
+      const ghosts = page.locator('#tl-ghosts');
+      assert.equal(await ghosts.isChecked(), true);
+      const before = await colors();
+      assert.ok(before.blue > 0 && before.orange > 0);
+      await ghosts.uncheck();
+      assert.deepEqual(await colors(), { blue: before.blue, orange: 0 });
+      await page.reload();
+      await page.waitForFunction(() => !!window.__tlDebug);
+      await page.locator('#timeline-settings > summary').click();
+      assert.equal(await ghosts.isChecked(), false);
+    } finally { await page.close(); }
+  });
+
   await t.test('clips inside-only objects to the rotated battle box in preview', async () => {
     const page = await openPage(project([
       normal(1, { x: 320, y: 310, angle: 0, length: 260, type: 1, out: false }),
@@ -1353,6 +2897,49 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.equal(clipped.orange, open.orange);
       await mask.uncheck();
       assert.deepEqual(await count(), open);
+    } finally { await page.close(); }
+  });
+
+  await t.test('fades only the outside portions of out=0 bullets as the board changes', async () => {
+    const page = await openPage(project([
+      normal(1, { x: 320, y: 310, angle: 0, length: 280, type: 1, out: 0 }),
+      normal(2, { x: 320, y: 350, angle: 0, length: 280, type: 2, out: 1 }),
+      normal(3, { kind: 'bullet', x: 430, y: 290, alpha: 0.5 }),
+      layer(4, { kind: 'boardCut', time: 10, x: 290, y: 310, radiusX: 10, radiusY: 10 }),
+      layer(5, { time: 10, x: 430, y: 310, radiusX: 20, radiusY: 12 })
+    ], { board: { ...board, angle: 45 } }));
+    try {
+      await page.evaluate(() => document.querySelector('#opt-grid').click());
+      await page.locator('#timeline-settings > summary').click();
+      await page.locator('#tl-ghosts').uncheck();
+      const mask = page.locator('#tl-board-mask');
+      const fade = page.getByRole('checkbox', { name: '框外半透明' });
+      const pixels = frame => page.evaluate(frame => {
+        window.__tlDebug.seek(frame);
+        const cv = document.querySelector('#cv'), g = cv.getContext('2d');
+        const rgb = (x, y) => [...g.getImageData(x * cv.width / 640, y * cv.height / 480, 1, 1).data].slice(0, 3);
+        return [rgb(290, 310), rgb(390, 310), rgb(430, 310), rgb(430, 350), rgb(430, 290)];
+      }, frame);
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      const full = await pixels(0);
+      assert.equal(await fade.isChecked(), false);
+      await mask.check();
+      await fade.check();
+      assert.equal(await mask.isChecked(), false);
+      const blue = [20, 196, 255], half = [10, 98, 128], orange = [248, 148, 29];
+      assert.deepEqual(await pixels(0), [blue, blue, half, orange, [64, 64, 64]]);
+      assert.deepEqual(await pixels(10), [half, blue, blue, orange, [64, 64, 64]]);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()), code);
+      await page.reload();
+      await page.waitForFunction(() => !!window.__tlDebug);
+      await page.evaluate(() => document.querySelector('#opt-grid').click());
+      await page.locator('#timeline-settings > summary').click();
+      assert.equal(await fade.isChecked(), true);
+      await mask.check();
+      assert.equal(await fade.isChecked(), false);
+      assert.deepEqual((await pixels(0))[2], [0, 0, 0]);
+      await mask.uncheck();
+      assert.deepEqual(await pixels(0), full);
     } finally { await page.close(); }
   });
 
@@ -1680,19 +3267,32 @@ test('editor workspace regressions and disk library', async (t) => {
       await openPresetEditor(page);
       assert.match(await page.locator('#preset-list').textContent(), /骨头预设/);
       await page.locator('#preset-name').fill('写入的预设');
-      await page.locator('#preset-save').click();
+      assert.equal(await page.locator('#preset-save, #preset-delete').count(), 0);
+      assert.equal(await page.locator('#quick-save').getAttribute('title'), '保存预设 · Ctrl+S');
+      await page.locator('#quick-save').click();
       await page.waitForFunction(() => document.querySelector('#preset-message').textContent.includes('presets/'));
       if (process.env.UTEU_TEST_SCREENSHOT) await page.screenshot({ path: process.env.UTEU_TEST_SCREENSHOT });
       const savedPreset = join(root, 'presets', '写入的预设.json');
       assert.equal(JSON.parse(await readFile(savedPreset, 'utf8')).workspaces[0].bones.length, 1);
       await page.locator('#preset-file').setInputFiles(savedPreset);
       await page.waitForFunction(() => document.querySelector('#preset-message').textContent === '已载入预设。');
+      await page.locator('#preset-add').click();
+      assert.equal(await page.locator('#tab-presets').getAttribute('aria-pressed'), 'true');
+      await page.locator('#preset-name').fill('新建的预设');
+      await page.keyboard.press('Control+s');
+      await page.waitForFunction(() => document.querySelector('#preset-message').textContent.includes('presets/新建的预设.json'));
+      const createdPreset = JSON.parse(await readFile(join(root, 'presets', '新建的预设.json'), 'utf8'));
+      assert.equal(createdPreset.workspaces[0].name, '新建的预设');
+      assert.equal(createdPreset.workspaces[0].bones.length, 0);
       await page.locator('#tab-scene').click();
+      assert.equal(await page.locator('#quick-save').getAttribute('title'), '保存项目 JSON · Ctrl+S');
       await page.locator('#export-name').evaluate((field) => { field.value = '写入的工程'; });
-      await page.locator('#btn-save-json').evaluate((button) => button.click());
+      await page.locator('#quick-save').click();
       await page.waitForFunction(() => document.querySelector('#project-status').textContent.includes('projects/'));
       const savedProject = join(root, 'projects', '写入的工程.json');
-      assert.equal(JSON.parse(await readFile(savedProject, 'utf8')).total, 900);
+      const saved = JSON.parse(await readFile(savedProject, 'utf8'));
+      assert.equal(saved.total, 900);
+      assert.ok(saved.presets.some(preset => preset.name === '新建的预设'));
       page.on('dialog', (dialog) => dialog.accept());
       await page.locator('#project-file').setInputFiles(oldest);
       await page.waitForFunction(() => window.__tlDebug.state.bones[0]?.id === 2);
@@ -1752,7 +3352,7 @@ test('editor workspace regressions and disk library', async (t) => {
     const data = project([], { presets: [pattern] });
     const page = await openPage(data);
     try {
-      await page.locator('#preset-place').click();
+      await page.locator('#preset-list [data-preset-id="12"]').dragTo(page.locator('#cv'), { targetPosition: { x: 180, y: 150 } });
       const instances = () => page.evaluate(() => window.__tlDebug.state.bones);
       assert.equal((await instances()).length, 1);
       assert.match((await instances())[0].kind, /^presetInstance$/);
@@ -1833,6 +3433,7 @@ test('editor workspace regressions and disk library', async (t) => {
 
       await picker.locator(':scope > summary').click();
       await picker.getByRole('button', { name: '灵魂', exact: true }).click();
+      assert.equal(await page.locator('#follow-mode').inputValue(), 'relative');
       const soulMove = await pose(30);
       const soulStart = await pose(0);
       assert.equal(soulMove.id, 'soul');

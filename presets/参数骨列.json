@@ -1,0 +1,220 @@
+{
+  "format": "animora-emitter-preset",
+  "version": 2,
+  "workspaces": [
+    {
+      "id": 10,
+      "name": "参数骨列",
+      "group": "教程",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 65,
+        "down": 65,
+        "left": 65,
+        "right": 65,
+        "tws": []
+      },
+      "total": 240,
+      "customParameters": [
+        {
+          "key": "spacing",
+          "label": "间距",
+          "default": 24,
+          "min": 12,
+          "max": 36
+        },
+        {
+          "key": "boneLength",
+          "label": "骨头长度",
+          "default": 40,
+          "min": 12,
+          "max": 72
+        },
+        {
+          "key": "amplitude",
+          "label": "摆动幅度",
+          "default": 8,
+          "min": 0,
+          "max": 18
+        }
+      ],
+      "bones": [
+        {
+          "id": 11,
+          "kind": "normal",
+          "x": -48,
+          "y": 0,
+          "angle": 90,
+          "length": 40,
+          "hspeed": 0,
+          "vspeed": 0,
+          "rotate": 0,
+          "time": 0,
+          "duration": 180,
+          "type": 0,
+          "out": false,
+          "tws": [],
+          "name": "骨列 1",
+          "mods": [
+            {
+              "id": 1,
+              "kind": "formula",
+              "prop": "y",
+              "expr": "param.amplitude * sin(t * 0.1 + -1.6)",
+              "delay": 0,
+              "dur": 0,
+              "weight": 1,
+              "fadein": 0,
+              "fadeout": 0,
+              "min": null,
+              "max": null
+            }
+          ]
+        },
+        {
+          "id": 12,
+          "kind": "normal",
+          "x": -24,
+          "y": 0,
+          "angle": 90,
+          "length": 40,
+          "hspeed": 0,
+          "vspeed": 0,
+          "rotate": 0,
+          "time": 0,
+          "duration": 180,
+          "type": 0,
+          "out": false,
+          "tws": [],
+          "name": "骨列 2",
+          "mods": [
+            {
+              "id": 1,
+              "kind": "formula",
+              "prop": "y",
+              "expr": "param.amplitude * sin(t * 0.1 + -0.8)",
+              "delay": 0,
+              "dur": 0,
+              "weight": 1,
+              "fadein": 0,
+              "fadeout": 0,
+              "min": null,
+              "max": null
+            }
+          ]
+        },
+        {
+          "id": 13,
+          "kind": "normal",
+          "x": 0,
+          "y": 0,
+          "angle": 90,
+          "length": 40,
+          "hspeed": 0,
+          "vspeed": 0,
+          "rotate": 0,
+          "time": 0,
+          "duration": 180,
+          "type": 0,
+          "out": false,
+          "tws": [],
+          "name": "骨列 3",
+          "mods": [
+            {
+              "id": 1,
+              "kind": "formula",
+              "prop": "y",
+              "expr": "param.amplitude * sin(t * 0.1 + 0.0)",
+              "delay": 0,
+              "dur": 0,
+              "weight": 1,
+              "fadein": 0,
+              "fadeout": 0,
+              "min": null,
+              "max": null
+            }
+          ]
+        },
+        {
+          "id": 14,
+          "kind": "normal",
+          "x": 24,
+          "y": 0,
+          "angle": 90,
+          "length": 40,
+          "hspeed": 0,
+          "vspeed": 0,
+          "rotate": 0,
+          "time": 0,
+          "duration": 180,
+          "type": 0,
+          "out": false,
+          "tws": [],
+          "name": "骨列 4",
+          "mods": [
+            {
+              "id": 1,
+              "kind": "formula",
+              "prop": "y",
+              "expr": "param.amplitude * sin(t * 0.1 + 0.8)",
+              "delay": 0,
+              "dur": 0,
+              "weight": 1,
+              "fadein": 0,
+              "fadeout": 0,
+              "min": null,
+              "max": null
+            }
+          ]
+        },
+        {
+          "id": 15,
+          "kind": "normal",
+          "x": 48,
+          "y": 0,
+          "angle": 90,
+          "length": 40,
+          "hspeed": 0,
+          "vspeed": 0,
+          "rotate": 0,
+          "time": 0,
+          "duration": 180,
+          "type": 0,
+          "out": false,
+          "tws": [],
+          "name": "骨列 5",
+          "mods": [
+            {
+              "id": 1,
+              "kind": "formula",
+              "prop": "y",
+              "expr": "param.amplitude * sin(t * 0.1 + 1.6)",
+              "delay": 0,
+              "dur": 0,
+              "weight": 1,
+              "fadein": 0,
+              "fadeout": 0,
+              "min": null,
+              "max": null
+            }
+          ]
+        }
+      ],
+      "parameterBindings": [
+        {
+          "objectId": "*",
+          "path": "x",
+          "expr": "(i - (n - 1) / 2) * spacing"
+        },
+        {
+          "objectId": "*",
+          "path": "length",
+          "expr": "boneLength"
+        }
+      ]
+    }
+  ],
+  "dependencies": []
+}

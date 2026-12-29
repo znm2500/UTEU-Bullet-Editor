@@ -1,0 +1,120 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "nextId": 2,
+  "total": 216,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 65,
+    "down": 65,
+    "left": 65,
+    "right": 65,
+    "tws": []
+  },
+  "presets": [],
+  "markers": [
+    {
+      "frame": 0,
+      "label": "T0 +610"
+    },
+    {
+      "frame": 5,
+      "label": "R=70"
+    },
+    {
+      "frame": 180,
+      "label": "Return"
+    },
+    {
+      "frame": 210,
+      "label": "R=160"
+    }
+  ],
+  "bones": [
+    {
+      "id": 1,
+      "kind": "circle",
+      "x": 320,
+      "y": 320,
+      "length": 120,
+      "angle": -60,
+      "time": 0,
+      "duration": 211,
+      "count": 1,
+      "radiusX": 160,
+      "radiusY": 160,
+      "phase": 0,
+      "extraAngle": 0,
+      "rotate": 0,
+      "ringRotate": 0,
+      "roting": 1,
+      "hspeed": 0,
+      "vspeed": 0,
+      "type": 0,
+      "out": false,
+      "auto_destroy": false,
+      "tws": [
+        {
+          "prop": "radiusX",
+          "from": 160,
+          "to": 70,
+          "dur": 5,
+          "delay": 0,
+          "type": "LINEAR",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusX",
+          "from": 70,
+          "to": 160,
+          "dur": 30,
+          "delay": 180,
+          "type": "LINEAR",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 160,
+          "to": 70,
+          "dur": 5,
+          "delay": 0,
+          "type": "LINEAR",
+          "ease": "IN"
+        },
+        {
+          "prop": "radiusY",
+          "from": 70,
+          "to": 160,
+          "dur": 30,
+          "delay": 180,
+          "type": "LINEAR",
+          "ease": "IN"
+        }
+      ],
+      "repeatEffect": {
+        "loopCount": 8,
+        "sequence": {
+          "index": 0,
+          "waves": 1,
+          "count": 8,
+          "interval": 60,
+          "layout": "radial",
+          "radius": 35,
+          "startAngle": 0,
+          "sweep": 360,
+          "orient": true,
+          "spawnStep": 0,
+          "tweenStep": 0,
+          "extend": true,
+          "spacingX": 0,
+          "spacingY": 0,
+          "angle": 0,
+          "rules": [],
+          "tweens": []
+        }
+      }
+    }
+  ]
+}

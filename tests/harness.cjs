@@ -4,7 +4,8 @@ const { once } = require('node:events');
 const { readFile, readdir, writeFile, stat, mkdir } = require('node:fs/promises');
 const { resolve, sep, join, extname, basename } = require('node:path');
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
-  '.ttf': 'font/ttf', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.png': 'image/png' };
+  '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff2': 'font/woff2',
+  '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.png': 'image/png' };
 async function startServer(source) {
   const server = createServer(async (req, res) => {
     try {

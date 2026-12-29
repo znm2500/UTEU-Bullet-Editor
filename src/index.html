@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="base.css">
 <link rel="stylesheet" href="pixel.css">
 <link rel="stylesheet" href="wave.css">
+<link rel="stylesheet" href="curves.css">
 </head>
 <body>
 <!-- Lucide 0.468.0
@@ -147,15 +148,18 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <div class="tween-heading">
         <h2 id="preset-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-blocks"/></svg>预设</h2>
         <button id="preset-add" type="button" class="primary"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"/></svg><span>新建预设</span></button>
-        <button id="preset-place" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-square-arrow-out-up-right"/></svg><span>放入场景</span></button>
-        <button id="preset-save" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-save"/></svg><span>保存预设</span></button>
         <button id="preset-open" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg><span>载入预设</span></button>
         <button id="preset-manage" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg><span>管理预设</span></button>
-        <button id="preset-delete" type="button" class="danger"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash-2"/></svg><span>删除预设</span></button>
         <input id="preset-file" type="file" accept=".json,application/json" hidden>
       </div>
       <div class="preset-fields"><label>预设名称<input id="preset-name" type="text" maxlength="60"></label>
       <label>所属分组<input id="preset-group" type="text" maxlength="40" placeholder="未分组"></label></div>
+      <details class="preset-placement"><summary>放置设置</summary>
+        <label>放置角度<input id="preset-place-angle" type="number" step="any" value="0"></label>
+        <label><input id="preset-place-mirror-x" type="checkbox">水平镜像</label>
+        <label><input id="preset-place-mirror-y" type="checkbox">垂直镜像</label>
+        <p class="hint">先镜像，再绕放置点旋转。放入场景后可在属性中修改。</p>
+      </details>
       <div id="preset-list"></div>
       <div id="preset-context-menu" hidden>
         <button id="preset-context-edit" type="button">编辑预设</button>
@@ -164,7 +168,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   </aside>
   <aside id="object-panel" aria-label="场景对象">
     <h2><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers"/></svg>对象 <span id="bone-count"></span></h2>
-    <button id="scene-board" type="button" aria-pressed="false"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>战斗框</span></button>
+      <div class="scene-controls">
+        <button id="scene-board" type="button" aria-pressed="false"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"/></svg><span>战斗框</span></button>
+        <button id="scene-camera" type="button" aria-pressed="false" title="摄像机"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-camera"/></svg><span>摄像机</span></button>
+      </div>
     <div style="display:flex;gap:5px;margin-bottom:5px">
       <button id="scene-soul" type="button" style="flex:1;text-align:left"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-heart"/></svg><span>灵魂</span></button>
       <button id="scene-soul-vis" type="button" aria-label="显示灵魂" aria-pressed="true" title="显示或隐藏灵魂及其音效"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye"/></svg><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-eye-off"/></svg></button>
@@ -215,6 +222,21 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     </section>
 
     <section id="inspect-properties" aria-label="对象属性">
+      <section id="preset-author-properties" class="property-group" hidden aria-labelledby="preset-parameters-title">
+        <h3 id="preset-parameters-title">自定义属性</h3>
+        <p id="preset-parameters-name" class="hint"></p>
+        <p id="preset-parameter-empty" class="hint">尚无自定义属性。</p>
+        <div id="preset-parameter-definitions"></div>
+        <button id="preset-parameter-add" type="button">＋ 添加属性</button>
+        <details id="preset-bindings">
+          <summary>属性关联</summary>
+          <div id="preset-parameter-bindings"></div>
+          <button id="preset-binding-add" type="button">添加关联</button>
+          <p class="hint">例如：间距 spacing、空隙位置 gap、振幅 amplitude。X 可关联 i * spacing，调制公式可关联 sin(t * 0.15) * amplitude。</p>
+          <p class="hint">i 从 0 开始，n 是兼容对象数，base 是原值。属性修改后自动保存。</p>
+        </details>
+        <p id="preset-parameter-error" role="alert"></p>
+      </section>
       <div class="no-selection">
         <img src="assets/red-soul.png" alt="">
         <strong>请选择一个对象</strong>
@@ -223,11 +245,50 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       </div>
       <fieldset id="props" disabled>
         <legend id="props-title">未选中</legend>
+        <section id="preset-custom-properties" class="property-group" hidden>
+          <h3>预设参数</h3>
+          <div id="preset-instance-values" class="grid2"></div>
+          <p class="hint">在缓动或调制中选择属性；公式用 param.属性标识读取当前值。</p>
+          <p id="preset-instance-status" role="status"></p>
+          <button id="preset-instance-reset" type="button">恢复预设默认值</button>
+          <p id="preset-instance-error" class="hint" role="alert"></p>
+        </section>
+        <div id="bullet-sprite" hidden>
+          <div class="bullet-sprite-line">
+            <canvas id="bullet-thumbnail" width="44" height="44" aria-label="弹幕贴图预览"></canvas>
+            <label>弹幕贴图<select id="bullet-image" title="从资源管理器拖入图片，或选择已导入的图片"></select></label>
+          </div>
+          <div class="bullet-sprite-buttons">
+            <button type="button" class="mini" id="bullet-import">导入贴图</button>
+            <button type="button" class="mini" id="bullet-reset">恢复默认</button>
+          </div>
+          <input id="bullet-file" type="file" accept="image/*" hidden>
+          <div class="hint" role="status" id="bullet-image-info"></div>
+        </div>
+        <label id="media-binding" hidden>GameMaker 资源名<input id="media-gml-name" type="text" spellcheck="false"></label>
         <button type="button" id="props-stagger" hidden>错开动画</button>
         <button type="button" id="seq-edit" hidden>编辑编排 (B)</button>
         <div id="wave-props" hidden><button type="button" id="wave-edit">编辑攻击段 (B)</button><p id="wave-description"></p></div>
         <label id="soul-choice" hidden>灵魂颜色<select id="soul-color"></select></label>
-        <label id="parent-binding-panel" hidden>父物体<select id="parent-binding"></select></label>
+        <label id="camera-target-row" hidden>跟随目标<select id="camera-target"></select></label>
+        <div id="layer-mode" class="grid2" hidden>
+          <button type="button" data-layer="boardAdd">＋ 加框</button>
+          <button type="button" data-layer="boardCut">− 减框</button>
+        </div>
+        <div id="parent-binding-panel" hidden>
+          <label>跟随目标<select id="parent-binding"></select></label>
+          <label id="follow-mode-row" hidden>跟随方式<select id="follow-mode">
+            <option value="relative">保持相对姿态</option>
+            <option value="native">使用目标角度</option>
+            <option value="mixed" disabled hidden>多种方式</option>
+          </select></label>
+          <div id="follow-center" class="grid3" hidden>
+            <label>中心 X<input type="number" step="any" data-key="follow_x"></label>
+            <label>中心 Y<input type="number" step="any" data-key="follow_y"></label>
+            <label>角度<input type="number" step="any" data-key="follow_angle"></label>
+          </div>
+          <div id="follow-hint" class="hint" hidden></div>
+        </div>
         <div class="property-group">
           <h3>位置与形状</h3>
           <div class="grid3">
@@ -251,9 +312,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <div class="grid3">
               <label>周期 a（帧）<input id="emitter-interval" type="number" min="1" step="1"></label>
               <label>余数 b<input id="emitter-phase" type="number" min="0" step="1"></label>
-              <label>发射次数<input id="emitter-count" type="number" min="1" max="5000" step="1"></label>
+              <label>发射次数<input id="emitter-count" type="number" min="-1" max="5000" step="1"></label>
             </div>
-            <div class="hint">t % a == b，t 从发射器生成帧算起。</div>
+            <div class="checks">
+              <label><input type="checkbox" id="emitter-unlimited">不限次数</label>
+              <label><input type="checkbox" id="emitter-to-end">持续到回合结束</label>
+            </div>
+            <div class="hint">从生成帧起，等待 b 帧后每 a 帧触发一次。</div>
             <div id="emitter-target-drop">
               <span>发射对象</span>
               <button id="emitter-target-button" type="button" aria-expanded="false" aria-controls="emitter-target-grid"></button>
@@ -289,7 +354,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           </div>
         </div>
         <label id="path-binding" hidden>路径函数名（可选）<input id="path-function" type="text" spellcheck="false" placeholder="scr_path"></label>
-        <label id="media-binding" hidden>GameMaker 资源名<input id="media-gml-name" type="text"></label>
         <button id="preset-edit-mods" class="mini" type="button" hidden>编辑预设对象调制</button>
         <div class="hint" id="props-hint"></div>
       </fieldset>
@@ -337,6 +401,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <div class="section-head">
             <button class="mini" type="button" data-mod-add="formula">+ 公式</button>
             <button class="mini" type="button" data-mod-add="random">+ 随机</button>
+            <button class="mini" type="button" data-mod-add="shaker" title="用 UTEU Shaker 抖动所选属性">+ 抖动</button>
           </div>
           <div id="modq-list"></div>
         </details>
@@ -363,9 +428,16 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <summary><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg>视图设置<svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"/></svg></summary>
         <div class="toolbar-popover wide">
         <label class="inline language-row">界面语言<select id="opt-language" translate="no" aria-label="界面语言">
-          <option value="zh-CN" lang="zh-CN">简体中文</option><option value="en" lang="en">English</option>
+          <option value="en" lang="en">English</option>
+          <option value="zh-CN" lang="zh-CN">简体中文</option>
+          <option value="ja" lang="ja">日本語</option>
+          <option value="ru" lang="ru">Русский</option>
+          <option value="ko" lang="ko">한국어</option>
         </select></label>
       <label class="inline"><input type="checkbox" id="opt-hud" checked>战斗界面</label>
+      <label class="inline" title="播放时标出受击位置、次数和帧号，并播放受击音效"><input type="checkbox" id="opt-hits" checked>碰撞反馈</label>
+      <label class="inline" title="在每次受击的第一帧暂停，按空格继续"><input type="checkbox" id="opt-hit-pause">受击时暂停</label>
+      <label class="inline" title="显示灵魂和弹幕的碰撞范围，可在暂停时逐帧检查"><input type="checkbox" id="opt-hitboxes">显示判定框</label>
       <label class="inline"><input type="checkbox" id="opt-grid" checked>网格</label>
       <div class="snap-row">
         <label class="inline"><input type="checkbox" id="opt-snap">坐标吸附</label>
@@ -423,6 +495,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     </div>
     <div id="stage">
       <canvas id="cv"></canvas>
+      <output id="hit-status" hidden></output>
     </div>
     <div id="timeline">
       <div id="tl-grip" title="上下拖动调整时间轴高度，双击恢复默认"></div>
@@ -470,7 +543,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
           </details>
         </div>
-        <button id="tl-add-marker" aria-label="添加标签" type="button" title="在播放头位置添加标签"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-bookmark-plus"/></svg><span>标签</span></button>
+        <details id="tl-marker-jump" class="toolbar-menu"><summary aria-label="时间轴标签" title="添加标签或跳转到标签"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-bookmark-plus"/></svg><span>标签</span></summary><div class="toolbar-popover">
+          <button id="tl-add-marker" type="button" title="在播放头位置添加标签">添加标签</button>
+          <div class="menu-sep"></div>
+          <div id="tl-marker-list" aria-label="跳转到时间轴标签"></div>
+        </div></details>
         <button id="tl-beats" type="button" title="节拍设置" aria-label="节拍设置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-audio-lines"/></svg><span>节拍</span></button>
 
         <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel" aria-label="只看选中对象"><span class="wide-label">只看选中</span><span class="compact-label">选中</span></label>
@@ -479,6 +556,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         </label>
         <details id="timeline-settings" class="toolbar-menu"><summary><span class="wide-label">轨道选项 ▴</span><span class="compact-label">轨道 ▴</span></summary><div class="toolbar-popover">
         <label class="inline" title="开启后，关闭「绘制在战斗框外」的对象只显示框内部分"><input type="checkbox" id="tl-board-mask">战斗框遮罩</label>
+        <label class="inline" title="未勾选「绘制在战斗框外」的弹幕在框内正常显示，框外部分的不透明度减半"><input type="checkbox" id="tl-board-fade">框外半透明</label>
+        <label class="inline" title="暂停时显示非当前帧对象的淡色位置参考"><input type="checkbox" id="tl-ghosts" checked>显示非当前帧残影</label>
         <label class="inline" title="切换选中对象时保留已经展开的缓动和调制子轨"><input type="checkbox" id="tl-keep-open" checked>保留展开</label>
         <label class="inline" title="仅显示选中对象的缓动子轨；关闭时不显示"><input type="checkbox" id="tl-tw-all" checked>缓动子轨</label>
         </div></details>
@@ -486,24 +565,6 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <div id="tl-scroll"><canvas id="tl-ruler" aria-label="时间轴刻度"></canvas><canvas id="tl-cv" tabindex="-1" title="中键拖动上下左右平移 · Ctrl / ⌘ + 中键上下调整轨道高度 · 行首眼睛控制显隐，耳机控制独奏 · Q/E 裁剪 · Ctrl+B 分割音频"></canvas></div>
 
       <div id="tl-tip"></div>
-      <div id="tw-pop">
-        <div class="tw-pop-head"><b id="tw-pop-title">缓动</b><span style="color:#767c8c">Enter 应用 · Esc 关闭</span></div>
-        <div id="tw-pop-fields" class="twq-row"></div>
-        <div id="tw-pop-bez" hidden>
-          <label><span>预设</span><select id="bez-preset"></select></label>
-          <label><span>控制点</span>
-            <input aria-label="x1" type="number" min="0" max="1" step="any">
-            <input aria-label="y1" type="number" step="any">
-            <input aria-label="x2" type="number" min="0" max="1" step="any">
-            <input aria-label="y2" type="number" step="any">
-          </label>
-          <canvas id="bez-preview" width="168" height="64" aria-label="贝塞尔曲线预览"></canvas>
-        </div>
-        <div style="display:flex;gap:6px;margin-top:6px">
-          <button class="mini" id="tw-pop-del" type="button">删除这条</button>
-          <button class="mini" id="tw-pop-close" type="button" style="margin-left:auto">关闭</button>
-        </div>
-      </div>
     </div>
   </main>
   <aside id="resources" aria-label="资源管理器">
@@ -522,6 +583,58 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   </aside>
 </div>
 <div id="toast" role="status" hidden></div>
+
+<dialog id="tw-pop" aria-labelledby="curve-heading">
+  <form id="curve-form" autocomplete="off" novalidate>
+    <header><h2 id="curve-heading">动画曲线</h2><span id="tw-pop-title"></span></header>
+    <div id="tw-pop-fields" class="twq-row"></div>
+    <div class="curve-body">
+      <div class="curve-view">
+        <svg id="bez-preview" viewBox="0 0 520 328" tabindex="0" aria-label="动画曲线编辑区">
+          <g id="curve-grid"></g>
+          <path id="curve-line" fill="none" stroke="white" stroke-width="3"/>
+          <g id="curve-handles"></g>
+          <g id="curve-marker" pointer-events="none">
+            <path stroke="#ff0" stroke-dasharray="4 4"/>
+            <circle r="5" fill="#ff0" stroke="#000" stroke-width="1.5"/>
+          </g>
+        </svg>
+        <div id="curve-motion" aria-hidden="true"><span></span><i></i></div>
+        <div class="curve-transport">
+          <button type="button" id="curve-play">播放</button>
+          <input id="curve-seek" type="range" min="0" max="1000" value="0" aria-label="预览进度">
+          <output id="curve-sample"></output>
+        </div>
+      </div>
+      <div class="curve-tools">
+        <label>曲线<select id="tw-pop-type"></select></label>
+        <label>方向<select id="tw-pop-ease"></select></label>
+        <div id="curve-controls" class="curve-coordinates">
+          <label>预设<select id="bez-preset"></select></label>
+          <label>插值<select id="curve-mode"><option value="smooth">平滑</option><option value="linear">折线</option></select></label>
+          <label><span id="curve-index-label"></span><select id="curve-index"></select></label>
+        </div>
+        <div id="tw-pop-bez" class="curve-coordinates"></div>
+        <div id="curve-points" class="curve-coordinates">
+          <label>X · 时间<input id="curve-x" type="number" min="0" max="1" step="0.01"></label>
+          <label>Y · 进度<input id="curve-y" type="number" step="0.01"></label>
+        </div>
+        <div id="curve-actions" class="curve-coordinates">
+          <button type="button" id="curve-add">添加点</button>
+          <button type="button" id="curve-remove">删除点</button>
+        </div>
+        <button type="button" id="curve-convert">转为自定义曲线</button>
+        <p id="curve-help"></p>
+      </div>
+    </div>
+    <footer>
+      <button id="tw-pop-del" type="button">删除这条缓动</button>
+      <button id="curve-reset" type="button">重置曲线</button>
+      <button id="tw-pop-close" type="button">取消</button>
+      <button id="curve-apply" type="submit">应用</button>
+    </footer>
+  </form>
+</dialog>
 
 <dialog id="sequence" aria-labelledby="sq-title">
   <form id="sq-form" novalidate autocomplete="off">
@@ -654,6 +767,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
   <div id="resource-preview-content"></div>
   <p id="resource-preview-message" class="hint" role="status" hidden></p>
   <form method="dialog" class="dialog-actions">
+    <button id="resource-make-bullet" type="button" hidden>新建通用弹幕</button>
     <button id="resource-preview-download" type="button">下载原文件</button>
     <button value="close" autofocus>关闭</button>
   </form>
@@ -675,6 +789,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 <dialog id="emission-dialog" aria-labelledby="emission-title">
   <form id="emission-form">
     <h2 id="emission-title">编辑发射对象</h2>
+    <label id="emission-page-label" hidden>发射批次<select id="emission-page"></select></label>
     <label>生成事件<select id="emission-shot"></select></label>
     <div id="emission-fields"></div>
     <div class="tween-heading">
@@ -708,6 +823,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     <input id="package-name" type="text" required maxlength="48" pattern="[A-Za-z0-9_]+" spellcheck="false" autocomplete="off" aria-describedby="package-hint">
     <p id="package-hint">使用英文字母、数字或下划线。不同回合请使用不同名称。</p>
     <label class="inline"><input type="checkbox" id="package-turn" checked>在资源包中加入回合对象</label>
+    <label class="inline" id="package-images-label" hidden><input type="checkbox" id="package-images" checked>打包弹幕贴图为精灵</label>
     <div id="package-files" aria-live="polite"></div>
     <div id="package-usage"></div>
     <div id="package-media" hidden></div>
@@ -770,14 +886,26 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       <label>下限<input name="min" type="number" step="any" placeholder="不限"></label>
       <label>上限<input name="max" type="number" step="any" placeholder="不限"></label>
       <p>t 为调制区间帧数，time 为回合帧数。b&lt;ID&gt;.x 和 board.x 等引用属性的缓动值。</p>
-      <p>随机函数在预览和实机中各自采样。</p>
+      <p id="mod-random-hint">随机函数在预览和实机中各自采样。</p>
     </div>
     <label>属性<select name="prop"></select></label>
+    <label>生效方式<select name="sample"><option value="frame">每帧计算</option><option value="spawn">生成时计算</option></select></label>
+    <p id="mod-sampling-hint" class="hint"></p>
     <label>延迟<input name="delay" type="number" min="0" step="1"></label>
-    <label>时长（0 为至结束）<input name="dur" type="number" min="0" step="1"></label>
-    <label>权重<input name="weight" type="number" step="any"></label>
-    <label>淡入时长<input name="fadein" type="number" min="0" step="1"></label>
-    <label>淡出时长<input name="fadeout" type="number" min="0" step="1"></label>
+    <div data-mod-kind="shaker">
+      <label>抖动方式<select name="shake_random"><option value="false">正负交替</option><option value="true">随机</option></select></label>
+      <label>初始幅度<input name="shake_distance" type="number" min="0" step="any" required></label>
+      <label>等待帧数<input name="shake_speed" type="number" min="0" max="60000" step="1" required></label>
+      <label>每次衰减<input name="shake_decrease" type="number" min="0" step="any" required></label>
+      <output id="shaker-info"></output>
+      <p>交替模式在转向负值前衰减，随机模式每次取值后衰减。衰减为 0 时持续抖动。</p>
+    </div>
+    <div data-mod-kind="formula random">
+      <label>时长（0 为至结束）<input name="dur" type="number" min="0" step="1"></label>
+      <label>权重<input name="weight" type="number" step="any"></label>
+      <label>淡入时长<input name="fadein" type="number" min="0" step="1"></label>
+      <label>淡出时长<input name="fadeout" type="number" min="0" step="1"></label>
+    </div>
     <div data-mod-kind="random">
       <label>换值间隔<input name="interval" type="number" min="1" step="1"></label>
       <label>平滑（0 为逐帧独立）<input name="smooth" type="number" min="0" step="1"></label>

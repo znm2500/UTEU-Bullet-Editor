@@ -1,0 +1,124 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 85,
+    "down": 85,
+    "left": 85,
+    "right": 85,
+    "tws": []
+  },
+  "bones": [
+    {
+      "id": 1,
+      "kind": "emitter",
+      "x": 420,
+      "y": 300,
+      "length": 0,
+      "angle": 0,
+      "type": 0,
+      "out": false,
+      "rotate": 0,
+      "auto_destroy": false,
+      "duration": 97,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 0,
+      "tws": [
+        {
+          "prop": "y",
+          "from": 300,
+          "to": 340,
+          "dur": 96,
+          "delay": 0,
+          "type": "SINE",
+          "ease": "IN_OUT"
+        }
+      ],
+      "emitCount": 3,
+      "emitInterval": 48,
+      "emitOffset": 0,
+      "emitPhase": 0,
+      "emitOrientationVersion": 1,
+      "emitTarget": "preset:10"
+    }
+  ],
+  "presets": [
+    {
+      "id": 10,
+      "name": "Gate",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 85,
+        "down": 85,
+        "left": 85,
+        "right": 85,
+        "tws": []
+      },
+      "bones": [
+        {
+          "id": 11,
+          "kind": "normal",
+          "x": 0,
+          "y": -60,
+          "length": 40,
+          "angle": 90,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 90,
+          "hspeed": -2.4,
+          "vspeed": 0,
+          "time": 0,
+          "tws": []
+        },
+        {
+          "id": 12,
+          "kind": "normal",
+          "x": 0,
+          "y": 60,
+          "length": 40,
+          "angle": 90,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 90,
+          "hspeed": -2.4,
+          "vspeed": 0,
+          "time": 0,
+          "tws": []
+        }
+      ],
+      "total": 90
+    }
+  ],
+  "nextId": 100,
+  "total": 192,
+  "timeUnit": "frames",
+  "soulHidden": false,
+  "markers": [
+    {
+      "frame": 0,
+      "label": "Gap Y300"
+    },
+    {
+      "frame": 48,
+      "label": "Gap Y320"
+    },
+    {
+      "frame": 96,
+      "label": "Gap Y340"
+    },
+    {
+      "frame": 186,
+      "label": "Clear"
+    }
+  ]
+}

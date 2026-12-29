@@ -1,0 +1,170 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": {
+    "x": 320,
+    "y": 320,
+    "angle": 0,
+    "up": 85,
+    "down": 85,
+    "left": 85,
+    "right": 85,
+    "tws": []
+  },
+  "bones": [
+    {
+      "id": 1,
+      "kind": "emitter",
+      "x": 320,
+      "y": 320,
+      "length": 0,
+      "angle": 0,
+      "type": 0,
+      "out": false,
+      "rotate": 0,
+      "auto_destroy": false,
+      "duration": 127,
+      "hspeed": 0,
+      "vspeed": 0,
+      "time": 30,
+      "tws": [
+        {
+          "prop": "angle",
+          "from": 0,
+          "to": 30,
+          "dur": 120,
+          "delay": 6,
+          "type": "SINE",
+          "ease": "IN_OUT"
+        }
+      ],
+      "emitCount": 3,
+      "emitInterval": 60,
+      "emitPhase": 6,
+      "emitOffset": 0,
+      "emitOrientationVersion": 1,
+      "emitTarget": "preset:10"
+    }
+  ],
+  "presets": [
+    {
+      "id": 10,
+      "name": "Pulse ring",
+      "board": {
+        "x": 0,
+        "y": 0,
+        "angle": 0,
+        "up": 85,
+        "down": 85,
+        "left": 85,
+        "right": 85,
+        "tws": []
+      },
+      "bones": [
+        {
+          "id": 11,
+          "kind": "circle",
+          "x": 0,
+          "y": 0,
+          "length": 0,
+          "angle": 0,
+          "type": 0,
+          "out": false,
+          "rotate": 0,
+          "auto_destroy": false,
+          "duration": 54,
+          "hspeed": 0,
+          "vspeed": 0,
+          "time": 0,
+          "tws": [
+            {
+              "prop": "length",
+              "from": 0,
+              "to": 140,
+              "dur": 16,
+              "delay": 4,
+              "type": "QUAD",
+              "ease": "OUT"
+            },
+            {
+              "prop": "length",
+              "from": 140,
+              "to": 0,
+              "dur": 16,
+              "delay": 38,
+              "type": "QUAD",
+              "ease": "IN"
+            },
+            {
+              "prop": "phase",
+              "from": 11.25,
+              "to": 33.75,
+              "dur": 48,
+              "delay": 4,
+              "type": "SINE",
+              "ease": "IN_OUT"
+            }
+          ],
+          "count": 8,
+          "radiusX": 100,
+          "radiusY": 100,
+          "phase": 11.25,
+          "extraAngle": 0,
+          "ringRotate": 0,
+          "roting": 1
+        }
+      ],
+      "total": 54
+    }
+  ],
+  "nextId": 100,
+  "total": 220,
+  "timeUnit": "frames",
+  "soulHidden": false,
+  "markers": [
+    {
+      "frame": 30,
+      "label": "Emitter"
+    },
+    {
+      "frame": 36,
+      "label": "Ring 1"
+    },
+    {
+      "frame": 56,
+      "label": "Ring 1 holds"
+    },
+    {
+      "frame": 74,
+      "label": "Ring 1 retracts"
+    },
+    {
+      "frame": 90,
+      "label": "Ring 1 ends"
+    },
+    {
+      "frame": 96,
+      "label": "Ring 2"
+    },
+    {
+      "frame": 116,
+      "label": "Ring 2 holds"
+    },
+    {
+      "frame": 156,
+      "label": "Ring 3"
+    },
+    {
+      "frame": 157,
+      "label": "Emitter ends"
+    },
+    {
+      "frame": 176,
+      "label": "Ring 3 holds"
+    },
+    {
+      "frame": 210,
+      "label": "Clear"
+    }
+  ]
+}

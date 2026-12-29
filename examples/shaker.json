@@ -1,0 +1,47 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 150,
+  "nextId": 5,
+  "board": {
+    "x": 320, "y": 300, "angle": 0,
+    "up": 86, "down": 86, "left": 150, "right": 150,
+    "tws": []
+  },
+  "presets": [],
+  "bones": [
+    {
+      "id": 1, "kind": "soulRed", "resetPosition": 1,
+      "x": 320, "y": 300, "angle": 0, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "time": 0, "duration": -1, "tws": []
+    },
+    {
+      "id": 2, "kind": "normal", "name": "交替抖动 · X",
+      "x": 226, "y": 300, "angle": 90, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "length": 56, "type": 1, "out": false, "time": 0, "duration": 150, "tws": [],
+      "mods": [
+        { "id": 1, "kind": "shaker", "prop": "x", "delay": 12,
+          "shake_distance": 12, "shake_speed": 2, "shake_random": false, "shake_decrease": 1 }
+      ]
+    },
+    {
+      "id": 3, "kind": "normal", "name": "随机抖动 · X",
+      "x": 414, "y": 300, "angle": 90, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "length": 56, "type": 2, "out": false, "time": 0, "duration": 150, "tws": [],
+      "mods": [
+        { "id": 1, "kind": "shaker", "prop": "x", "delay": 12,
+          "shake_distance": 12, "shake_speed": 2, "shake_random": true, "shake_decrease": 0.5 }
+      ]
+    },
+    {
+      "id": 4, "kind": "normal", "name": "缓动中抖动 · X",
+      "x": 210, "y": 356, "angle": 0, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "length": 36, "type": 0, "out": false, "time": 0, "duration": 150,
+      "tws": [ { "prop": "x", "from": 210, "to": 430, "delay": 54, "dur": 84, "type": "SINE", "ease": "IN_OUT" } ],
+      "mods": [
+        { "id": 1, "kind": "shaker", "prop": "x", "delay": 78,
+          "shake_distance": 10, "shake_speed": 1, "shake_random": false, "shake_decrease": 1 }
+      ]
+    }
+  ]
+}

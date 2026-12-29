@@ -1,4 +1,5 @@
 import { msg } from './i18n.js';
+import { curveTypes, directions, isCustom, validPoints, curveData } from './curves.js';
 
 export const sequenceDefaults = {
   waves: 1, count: 5, interval: 45, spacingX: 20, spacingY: 0, angle: 0,
@@ -8,8 +9,6 @@ export const sequenceDefaults = {
 const range = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
 const variables = ['i', 'n', 'w', 'j', 'base', 'time', 'pi', 'e', 'board.x', 'board.y',
   'board.up', 'board.down', 'board.left', 'board.right'];
-const curves = ['LINEAR','SINE','QUAD','CUBIC','QUART','QUINT','EXPO','CIRC','BACK','ELASTIC','BOUNCE'];
-export { curves };
 export const ruleModes = {
   set: '固定值', step: '逐份增量', waveStep: '逐波增量', sourceStep: '按选区递增',
   cycle: '逐份循环', waveCycle: '逐波循环', sourceCycle: '按选区循环', formula: '公式'
@@ -25,7 +24,8 @@ export function compileSequence(host, cfg, api) {
       !Array.isArray(rules) || !Array.isArray(tweens)) throw Error(msg('检查份数、波数和间隔，每次最多生成 5000 个对象。'));
   const { layout, columns, radius, startAngle, sweep, orient } = { ...sequenceDefaults, ...cfg };
   if (!['linear','grid','radial'].includes(layout)) throw Error(msg('未知的循环排列。'));
-  const pattern = api.pattern({ mode: layout, x: spacingX, y: spacingY, angle, columns, radius, start: startAngle, sweep, orient });
+  const pattern = api.pattern({ mode: layout, x: spacingX, y: spacingY, angle, columns, radius, start: startAngle, sweep, orient,
+    mirrorAngleOffset: cfg.mirrorAngleOffset });
   const fields = api.fields(host), allowed = new Map(api.props(host));
   const parse = expr => api.parse(expr, variables);
   const assigned = new Set();
@@ -45,11 +45,14 @@ export function compileSequence(host, cfg, api) {
       return cycle ? values[position % values.length] : base + position * values[0];
     } };
   });
-  const tracks = tweens.map(({ prop, from, to, delay, dur, type, ease }) => {
-    if (!allowed.has(prop) || !curves.includes(type) || !['IN','OUT','IN_OUT'].includes(ease)) {
+  const tracks = tweens.map(tw => {
+    const { prop, from, to, delay, dur, type, ease } = tw;
+    if (!allowed.has(prop) || !curveTypes.includes(type) || !directions.includes(ease) ||
+        isCustom(type) && !api.customAllowed(host, prop) ||
+        type === 'POINTS' && (!validPoints(tw.points) || tw.smooth !== undefined && typeof tw.smooth !== 'boolean')) {
       throw Error(msg('选区不支持这条缓动。'));
     }
-    return { prop, type, ease, from: from === '' ? null : parse(from), to: parse(to), delay: parse(delay), dur: parse(dur) };
+    return { prop, type, ease, data: curveData(tw), from: from === '' ? null : parse(from), to: parse(to), delay: parse(delay), dur: parse(dur) };
   });
   const replaced = new Set(tracks.map(t => t.prop));
   return k => {
@@ -90,7 +93,7 @@ export function compileSequence(host, cfg, api) {
       if (b.tws.some(t => t.prop === prop && delay < t.delay + t.dur && t.delay < delay + dur)) {
         throw Error(allowed.get(prop) + msg(' 的缓动发生重叠。'));
       }
-      const t = { prop, type, ease, delay, dur, to: get('to') };
+      const t = { prop, type, ease, delay, dur, to: get('to'), ...track.data };
       if (track.from) t.from = get('from');
       b.tws.push(t);
     }

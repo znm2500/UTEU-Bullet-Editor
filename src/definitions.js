@@ -1,3 +1,4 @@
+import { shapes } from './board.js';
 /* 内置骨头预设 */
 const boneDefinitions = {
   "arrow": {
@@ -1580,6 +1581,8 @@ Object.assign(boneDefinitions, {
   loop: editorObject('循环排列', ['x', 'y', 'angle'], {}, ['x', 'y', 'angle']),
   presetInstance: editorObject('预设对象', ['x', 'y', 'angle'], {
     angle: numberField('角度', 0),
+    mirrorX: integerField('水平镜像', 0, 0, switchOptions),
+    mirrorY: integerField('垂直镜像', 0, 0, switchOptions),
     presetId: { ...integerField('预设', 0, 1), editable: false }
   })
 });
@@ -1630,6 +1633,17 @@ boneDefinitions.guardArrow = editorObject('格挡箭矢', ['duration'], {
 specialKinds.add('guardArrow');
 boneDefinitions.attack = editorObject('攻击段', [], { duration: integerField('触发区间帧数', 181, 1) });
 specialKinds.add('attack');
+for (const [kind, name, half, depth] of [['boardAdd', '加框', 45, -1], ['boardCut', '减框', 20, -2]]) {
+  boneDefinitions[kind] = editorObject(name, [...poseKeys, 'rotate', 'duration'], {
+    boardShape: integerField('战斗框形状', 0, 0, { ...Object.values(shapes) }),
+    boardDepth: numberField('框深度', depth),
+    radiusX: numberField('横向半径', half, 1), radiusY: numberField('纵向半径', half, 1),
+    corner: numberField('圆角半径', 10, 1), sides: { ...integerField('边数', 6, 3), maximum: 32 },
+    angle: numberField('角度', 0), rotate: numberField('角速度（°/帧）', 0),
+    duration: integerField('持续帧数', -1, -1)
+  }, ['x','y','angle','radiusX','radiusY','corner','hspeed','vspeed','rotate']);
+  specialKinds.add(kind);
+}
 for (const [kind, definition] of Object.entries(boneDefinitions)) {
   if (specialKinds.has(kind) || !definition.parameters?.x || !Array.isArray(definition.tweenable)) continue;
   if (!definition.parameters.alpha) {

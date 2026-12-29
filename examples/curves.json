@@ -1,0 +1,42 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "total": 150,
+  "nextId": 4,
+  "board": {
+    "x": 320, "y": 300, "angle": 0,
+    "up": 90, "down": 90, "left": 155, "right": 155,
+    "tws": []
+  },
+  "presets": [],
+  "bones": [
+    {
+      "id": 1, "kind": "soulRed", "resetPosition": 1,
+      "x": 320, "y": 300, "angle": 0, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "time": 0, "duration": -1, "tws": []
+    },
+    {
+      "id": 2, "kind": "normal", "name": "多点曲线 · 停顿与折返",
+      "x": 210, "y": 254, "angle": 90, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "length": 32, "type": 1, "out": false, "time": 0, "duration": 150,
+      "tws": [
+        {
+          "prop": "x", "from": 210, "to": 430, "delay": 10, "dur": 120,
+          "type": "POINTS", "ease": "IN", "smooth": true,
+          "points": [[0.2, 0.53], [0.35, 0.53], [0.5, 0.32], [0.78, 1.1]]
+        }
+      ]
+    },
+    {
+      "id": 3, "kind": "normal", "name": "四控制点贝塞尔 · 回弹",
+      "x": 210, "y": 346, "angle": 90, "rotate": 0, "hspeed": 0, "vspeed": 0,
+      "length": 32, "type": 2, "out": false, "time": 0, "duration": 150,
+      "tws": [
+        {
+          "prop": "x", "from": 210, "to": 430, "delay": 10, "dur": 120,
+          "type": "CUSTOM", "ease": "IN", "bez": [0.16, -0.3, 0.36, 1.57, 0.64, 1.43, 0.84, 0.9]
+        }
+      ]
+    }
+  ]
+}

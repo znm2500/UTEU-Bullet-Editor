@@ -2,13 +2,26 @@ import { msg, initLanguage } from './i18n.js';
 import { suggestName, resourceNames, createPackage } from './uteu.js';
 import { soulColors, soulHints, railsFor, stepRails, stepShield, arrowBlocked, setupSoul, aimedShot } from './souls.js';
 import { boneDefinitions, soulKinds, specialKinds, isSoul, isMediaObject, numberField, integerField } from './definitions.js';
-import { shapes, shapeAt, shapeView, readShapes, boardPathLocal, limitLocal, polygonForSoul, boardGml, hasShapes, restoreBoard } from './board.js';
+import { shapes, shapeAt, shapeView, readShapes, validPolygon, moveVertex, boardPathLocal, boardArea, limitLocal, polygonForSoul, boardGml, hasShapes, restoreBoard } from './board.js';
+import { isBoardLayer, layerShape, uniformLayer, layerShapes, layerView, combineBoards, drawRegion,
+  confineToRegion, layerStateGml, removeLayerGml, layerGml } from './board-layers.js';
 import { desktop, notify } from './desktop.js';
 import { attackPlan, attackGml, expandAttack, attackNames, readAttack, captureAim } from './attack.js';
 import { waveEditor } from './wave.js';
 import { staggerEditor } from './stagger.js';
 import { compileSequence, sequenceGml } from './sequence.js';
+import { emissionCount, shotsBetween, periodicGml } from './emitter.js';
 import { composer } from './composer.js';
+import { soulHalfSize, maskBox, boneMask, touchesSoul, harmful, beamAt } from './collision.js';
+import { curveLabels, curveTypes as TWQ_TYPES, directions as TWQ_EASES, nativeCurves, isCustom,
+  curveData, validPoints, twBez, twEaseValue, easeValue, pointCurveGml } from './curves.js';
+import { curveButton, drawCurveClip, editCurve } from './curve-editor.js';
+import { shakerFrames, shakerOffset, shakerGml } from './shaker.js';
+import { spriteEntry, spritePixels, spriteRect, packageSprites } from './bullet-sprite.js';
+import { presetMirror } from './preset-transform.js';
+import { presetParameterTools } from './preset-parameters.js';
+import { presetParameterPanel } from './preset-parameter-panel.js';
+import { presetAnimationTools } from './preset-animation.js';
 
 /* =========================================================================
    UTEU-Bullet Editor · 桌面弹幕编辑器
@@ -20,6 +33,15 @@ import { composer } from './composer.js';
 (async function () {
   'use strict';
 
+
+  // Canvas does not inherit CSS fonts. Read the active locale's stack once per switch.
+  let canvasFamily = 'FZXS, Galmuri11, sans-serif';
+  let labelFont = '16px ' + canvasFamily;
+  function syncCanvasFonts() {
+    const style = getComputedStyle(document.body);
+    canvasFamily = style.fontFamily;
+    labelFont = style.fontSize + ' ' + canvasFamily;
+  }
 
   const GAME_W = 640, GAME_H = 480, GRID = 10, BONE_W = 6, HEAD_H = 10;
   const TL_TICKS = 23, TL_LABEL_HEIGHT = 17, TL_PAD_R = 8;
@@ -69,7 +91,10 @@ import { composer } from './composer.js';
   const gmImages = new Map();
   const gmTints = new Map();
   // 工程贴图只设置了横向切线，所有切片均为 Stretch。
-  const gmHorizontalSlices = { spr_gb_beam: [6, 0], spr_bone_1: [6, 6] };
+  const gmHorizontalSlices = {
+    spr_gb_beam: [6, 0], spr_bone_1: [6, 6],
+    spr_battle_platform_green: [1, 1], spr_battle_platform_purple: [1, 1]
+  };
 
   function drawHorizontalSlices(sprite, x, y, width, height, left, right) {
     if (width <= 0 || height <= 0) return;
@@ -138,7 +163,7 @@ import { composer } from './composer.js';
   function defaultCamera() {
     const fields = boneDefinitions.camera.parameters;
     return { ...Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.default ?? 0])),
-      id: 'camera', kind: 'camera', time: 0, duration: -1, tws: [], movable: true };
+      id: 'camera', kind: 'camera', time: 0, duration: -1, tws: [], movable: true, target: '' };
   }
 
   function cameraPoseData(source = {}) {
@@ -156,11 +181,19 @@ import { composer } from './composer.js';
     });
   }
 
+  // UTEU camera.target expects one instance, not a layer struct or a group.
+  function canTargetCameraObject(b) {
+    return !!b && !b.repeatEffect && !isEmitter(b) && !boneMode(b).pair &&
+      (!specialKinds.has(b.kind) || ['platform', 'blaster', 'guardArrow'].includes(b.kind));
+  }
+
   function initializeCamera(workspace, saved = workspace.camera) {
     const cues = workspace.bones.filter(b => b.kind === 'camera').sort((a, b) => a.time - b.time);
     workspace.bones = workspace.bones.filter(b => b.kind !== 'camera');
     const source = saved || (cues[0]?.time === 0 ? cues.shift() : {});
     const camera = { ...defaultCamera(), ...cameraPoseData(source), movable: source.movable !== false };
+    if (isSceneParent(source.target) || (Number.isSafeInteger(source.target) &&
+        canTargetCameraObject(workspace.bones.find(b => b.id === source.target)))) camera.target = source.target;
     camera.tws = cameraTracks(source.tws).map(t => normalizeCustom(camera, t));
     if (source.mods) camera.mods = normalizedMods({ mods: cameraTracks(source.mods) }, modHostProps(camera));
     const legacy = (Array.isArray(source.cues) ? source.cues : []).concat(cues);
@@ -175,7 +208,7 @@ import { composer } from './composer.js';
 
   function effectiveSoulCues(embedded, timeOf = cue => cue.time, visible = () => true) {
     const cues = new Map();
-    for (const cue of state.bones.filter(isSoul).concat(embedded)) {
+    for (const cue of state.bones.filter(isSoul).map(creationHost).concat(embedded)) {
       if (visible(cue)) cues.set(timeOf(cue), cue);
     }
     return [...cues].map(([t, b]) => ({ b, t })).sort((a, b) => a.t - b.t);
@@ -210,6 +243,7 @@ import { composer } from './composer.js';
   let copiedTweens = [];
   let curTime = 0;
   let playing = false;
+  let playRequest = 0;
   const previewRemoved = new Set();
   let playLast = 0;
   let playSpeed = 1;
@@ -249,123 +283,31 @@ import { composer } from './composer.js';
     for (const id of selected) { const b = boneById(id); if (b) return b; }
     return null;
   }
-  function halfVisible(b) { return (b.length + 10) / 2; }   // image_xscale=(length+10)/14，可见长度=length+10
-
-  /* ---------------- 缓动（对应 Anim_Init 的 ANIM_TWEEN / ANIM_EASE） ---------------- */
-  function easeOutBounce(t) {
-    if (t < 1 / 2.75) return 7.5625 * t * t;
-    if (t < 2 / 2.75) { t -= 1.5 / 2.75; return 7.5625 * t * t + 0.75; }
-    if (t < 2.5 / 2.75) { t -= 2.25 / 2.75; return 7.5625 * t * t + 0.9375; }
-    t -= 2.625 / 2.75;
-    return 7.5625 * t * t + 0.984375;
+  // 跳板的 length 是完整宽度，骨头的 length 不含两端骨节。
+  function endCapWidth(v) { return v.src?.kind === 'platform' ? 0 : 10; }
+  function halfVisible(v) { return (v.length + endCapWidth(v)) / 2; }
+  function snappedLength(v, width) {
+    const min = v.src.kind === 'platform' ? 1 : 0;
+    return Math.max(min, snapAbs(width - endCapWidth(v)));
   }
-
-  function easeIn(type, t, over) {
-    const s = 1.70158 * (over || 1);
-    switch (type) {
-      case 'LINEAR': return t;
-      case 'SINE': return 1 - Math.cos(t * Math.PI / 2);
-      case 'QUAD': return t * t;
-      case 'CUBIC': return t * t * t;
-      case 'QUART': return t * t * t * t;
-      case 'QUINT': return t * t * t * t * t;
-      case 'EXPO': return t === 0 ? 0 : Math.pow(2, 10 * (t - 1));
-      case 'CIRC': return -(Math.sqrt(1 - t * t) - 1);
-      case 'BACK': return t * t * ((s + 1) * t - s);
-      case 'ELASTIC': {
-        if (t === 0) return 0;
-        if (t === 1) return 1;
-        const p = 0.3, sh = p / 4;
-        return -Math.pow(2, 10 * (t - 1)) * Math.sin((t - 1 - sh) * (2 * Math.PI) / p);
-      }
-      case 'BOUNCE': return 1 - easeOutBounce(1 - t);
-    }
-    return t;
-  }
-
-  function easeOut(type, t, over) {
-    const s = 1.70158 * (over || 1);
-    switch (type) {
-      case 'LINEAR': return t;
-      case 'SINE': return Math.sin(t * Math.PI / 2);
-      case 'QUAD': return -t * (t - 2);
-      case 'CUBIC': { const u = t - 1; return u * u * u + 1; }
-      case 'QUART': { const u = t - 1; return -(u * u * u * u - 1); }
-      case 'QUINT': { const u = t - 1; return u * u * u * u * u + 1; }
-      case 'EXPO': return t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
-      case 'CIRC': return Math.sqrt(1 - (t - 1) * (t - 1));
-      case 'BACK': { const u = t - 1; return u * u * ((s + 1) * u + s) + 1; }
-      case 'ELASTIC': {
-        if (t === 0) return 0;
-        if (t === 1) return 1;
-        const p = 0.3, sh = p / 4;
-        return Math.pow(2, -10 * t) * Math.sin((t - sh) * (2 * Math.PI) / p) + 1;
-      }
-      case 'BOUNCE': return easeOutBounce(t);
-    }
-    return t;
-  }
-
-  function easeValue(type, ease, t) {
-    t = clamp(t, 0, 1);
-    if (ease === 'IN') return easeIn(type, t, 1);
-    if (ease === 'OUT') return easeOut(type, t, 1);
-    // UTEU's BOUNCE.IN_OUT uses the outgoing curve for both halves.
-    if (type === 'BOUNCE' && t < 0.5) return easeOutBounce(t * 2) / 2;
-    if (t < 0.5) return easeIn(type, t * 2, 1.525) / 2;
-    return 0.5 + easeOut(type, t * 2 - 1, 1.525) / 2;
-  }
-
-  const DEFAULT_BEZ = [0.25, 0.1, 0.25, 1];
-  const BEZ_PRESETS = [
-    ['线性', [0, 0, 1, 1]],
-    ['缓入', [0.42, 0, 1, 1]],
-    ['缓出', [0, 0, 0.58, 1]],
-    ['缓入缓出', [0.42, 0, 0.58, 1]],
-    ['强缓入', [0.7, 0, 1, 1]],
-    ['强缓出', [0, 0, 0.3, 1]],
-    ['回弹', [0.34, 1.56, 0.64, 1]],
-    ['慢启动', [0.6, 0.04, 0.98, 0.34]]
-  ];
-  function bezCoord(a, b, t) {
-    const u = 1 - t;
-    return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t;
-  }
-  function bezierEase(bez, p) {
-    const b = Array.isArray(bez) && bez.length === 4 ? bez : DEFAULT_BEZ;
-    p = clamp(p, 0, 1);
-    if (p <= 0) return 0;
-    if (p >= 1) return 1;
-    let lo = 0, hi = 1, t = p;
-    for (let i = 0; i < 24; i++) {
-      t = (lo + hi) / 2;
-      if (bezCoord(b[0], b[2], t) > p) hi = t; else lo = t;
-    }
-    return bezCoord(b[1], b[3], t);
-  }
-  function twBez(tw) {
-    return Array.isArray(tw && tw.bez) && tw.bez.length === 4 ? tw.bez : DEFAULT_BEZ;
-  }
-  /* 统一取一条缓动在进度 p 处的曲线值（CUSTOM 走贝塞尔，其余走原生缓动） */
-  function twEaseValue(tw, p) {
-    if (tw && tw.type === 'CUSTOM') return bezierEase(twBez(tw), p);
-    return easeValue(tw ? tw.type : 'LINEAR', tw ? tw.ease : 'IN', p);
+  function shaftBounds(v) {
+    // 跳板高 9 像素，原点距顶边 4 像素。
+    return v.src.kind === 'platform'
+      ? { x: 0, y: 0.5, w: halfVisible(v), h: 4.5 }
+      : { x: 0, y: 0, w: halfVisible(v), h: HEAD_H / 2 };
   }
 
   function customAllowed(host, prop) {
-    return host.kind !== 'presetInstance' && !isEmitter(host) && modHostProps(host).includes(prop);
+    // Rotated instances move X/Y tracks to templateMotion. Their other tracks still export per frame.
+    return !isEmitter(host) && modHostProps(host, true).includes(prop);
   }
   function normalizeCustom(host, tw, board = false) {
-    if (tw.type !== 'CUSTOM') return tw;
-    if (!(board ? BOARD_PROPS : modHostProps(host)).includes(tw.prop)) {
+    if (!isCustom(tw.type)) return tw;
+    if (!(board ? BOARD_PROPS.includes(tw.prop) : customAllowed(host, tw.prop))) {
       tw.type = 'CIRC';
       return tw;
     }
-    tw.bez = twBez(tw).map((value, i) => {
-      value = finiteModNumber(value, DEFAULT_BEZ[i]);
-      return i % 2 ? value : clamp(value, 0, 1);
-    });
-    return tw;
+    return Object.assign(tw, curveData(tw));
   }
 
   function tweenProgress(tw, dt) {
@@ -377,7 +319,7 @@ import { composer } from './composer.js';
   // This also covers seek and parent binding without replaying player inputs.
   function soulContinuityBase(host, prop) {
     if ((prop !== 'x' && prop !== 'y') || host.resetPosition || !host.id) return null;
-    const cues = state.bones.filter(isSoul).sort((a, b) => a.time - b.time || a.id - b.id);
+    const cues = state.bones.filter(isSoul).map(creationHost).sort((a, b) => a.time - b.time || a.id - b.id);
     const index = cues.findIndex(b => b.id === host.id);
     if (index < 0 || !index && !host.time) return null;
     let first = index;
@@ -397,6 +339,11 @@ import { composer } from './composer.js';
 
   /* 缓动的初始值：显式 from 优先，否则取宿主生成时的属性值 */
   function twBase(host, prop, baseOnly = false) {
+    host = creationHost(host);
+    if (host.kind === 'presetInstance' && prop.startsWith('param.')) {
+      const preset = presetById(host.presetId);
+      return preset ? presetParameters.values(preset, host.presetValues)[prop.slice(6)] ?? 0 : 0;
+    }
     if (host !== state.board) {
       const mode = boneMode(host);
       if (isSoul(host)) {
@@ -500,24 +447,141 @@ import { composer } from './composer.js';
   // Preserve the short formula names in older projects.
   const BOARD_ALIAS = Object.fromEntries(BOARD_PROPS.flatMap(key => [['board.' + key, key], ['a' + key, key]]));
 
-  const MOD_LABELS = { formula: '公式', random: '随机' };
+  const MOD_LABELS = { formula: '公式', random: '随机', shaker: '抖动' };
   const MOD_SPEED = { x: 'hspeed', y: 'vspeed', angle: 'rotate' };
-  const MOD_BONE_PROPS = ['x', 'y', 'angle', 'length', 'hspeed', 'vspeed', 'rotate', 'alpha',
+  const MOD_BONE_PROPS = [...new Set(['x', 'y', 'angle', 'length', 'hspeed', 'vspeed', 'rotate', 'alpha',
     'angleX', 'angleY', 'angleZ', 'rotateX', 'rotateY', 'rotateZ', 'scaleX', 'scaleY', 'scaleZ', 'gap',
-    'radiusX', 'radiusY', 'ringRotate', 'phase', 'extraAngle', 'scale'];
+    'radiusX', 'radiusY', 'ringRotate', 'phase', 'extraAngle', 'scale',
+    ...Object.values(boneDefinitions).flatMap(definition => Object.keys(definition.parameters)),
+    'emitCount', 'emitInterval', 'emitOffset', 'emitPhase', 'loopCount'])];
 
   const BONE_REF_RE = new RegExp('^b(\\d+)\\.(' + MOD_BONE_PROPS.join('|') + ')$');
 
-  function modHostProps(host) {
+  function modRuntimeProps(host, forCurve = false) {
     if (!host) return [];
+    host = creationOrigins.get(host) || host;
+    if (isBoardLayer(host)) return boneMode(host).definition.tweenable;
     if (host === state.board) return BOARD_PROPS;
     if (host.kind === 'camera') return ['x', 'y', 'angle', 'scale'];
-    if (['parent', 'loop', 'presetInstance'].includes(host.kind) || isEmitter(host)) return ['x', 'y', 'angle'];
-    if (host.templateMotion ||
-        (specialKinds.has(host.kind) && !['platform', 'texture'].includes(host.kind))) return [];
+    if (host.kind === 'presetInstance') return ['x', 'y', 'angle', ...presetAnimation.props(host).map(([key]) => key)];
+    if (host.kind === 'parent') return boneMode(host).definition.tweenable;
+    if (host.kind === 'loop') return ['x', 'y', 'angle'];
+    if (isEmitter(host)) return ['x', 'y', 'angle', 'hspeed', 'vspeed', 'rotate'];
+    if (specialKinds.has(host.kind) && !['platform', 'texture'].includes(host.kind)) return [];
     const supported = boneTweenProps(host).map(([prop]) => prop);
-    const allowed = boneMode(host).pair ? ['hspeed', 'vspeed', 'rotate', 'alpha'] : MOD_BONE_PROPS;
-    return allowed.filter(prop => supported.includes(prop));
+    return supported;
+  }
+
+  function modPropertyFields(host) {
+    if (!host) return {};
+    host = creationOrigins.get(host) || host;
+    if (host === state.board) return {
+      ...Object.fromEntries(BOARD_PROPS.map(key => [key, numberField(propertyName(host, key), 0, ['x','y','angle'].includes(key) ? undefined : 10)])),
+      corner: numberField(msg('圆角半径'), 18, 1),
+      sides: { ...integerField(msg('边数'), 6, 3), maximum: 32 }
+    };
+    const fields = { ...boneMode(host).definition.parameters };
+    if (isEmitter(host)) Object.assign(fields, {
+      ...boneDefinitions.parent.parameters,
+      emitCount: { ...integerField(msg('发射次数'), 10, -1), maximum: EMISSION_LIMIT },
+      emitInterval: { ...integerField(msg('发射间隔'), 5, 1), maximum: 60000 },
+      emitOffset: { ...integerField(msg('发射偏移'), 0, 0), maximum: 60000 },
+      emitPhase: { ...integerField(msg('发射余数'), 0, 0), maximum: 60000 }
+    });
+    if (host.kind === 'loop') fields.loopCount = { ...integerField(msg('循环次数'), 8, 1), maximum: EMISSION_LIMIT };
+    if (host.kind === 'audio') fields.audioIn = integerField(msg('音频起始帧'), 0, 0);
+    if (boneMode(host).pair) fields.gapCenterOffset = numberField(msg('间隙位置偏移'), 0);
+    if (host.kind === 'presetInstance') fields.duration = integerField(msg('持续时间'), -1, -1);
+    if (host.kind === 'presetInstance') for (const parameter of presetAnimation.definitions(host)) {
+      fields['param.' + parameter.key] = { label: parameter.label, type: parameter.integer ? 'integer' : 'number',
+        default: parameter.default, minimum: parameter.min, maximum: parameter.max };
+    }
+    return Object.fromEntries(Object.entries(fields).filter(([key, field]) =>
+      field && (field.editable !== false || modRuntimeProps(host).includes(key)) && !['presetId', 'follow_target'].includes(key) &&
+      !(host === state.camera && key === 'time') && ['number', 'integer', 'boolean'].includes(field.type)));
+  }
+
+  function modHostProps(host, forCurve = false) {
+    const live = modRuntimeProps(host, forCurve);
+    return forCurve ? live : [...new Set([...live, ...Object.keys(modPropertyFields(host))])];
+  }
+
+  function spawnMod(host, mod) {
+    return mod.sample === 'spawn' || !modRuntimeProps(host).includes(mod.prop);
+  }
+
+  let creationCache = new WeakMap();
+  const creationBusy = new WeakSet(), creationOrigins = new WeakMap();
+  const creationContexts = new WeakMap(), creationReaders = new WeakMap();
+  let creationErrors = new Map();
+  function resetCreationValues() { creationCache = new WeakMap(); creationErrors = new Map(); }
+  function modulationBase(host, prop) {
+    if (prop.startsWith('param.')) return presetParameters.values(presetById(host.presetId), host.presetValues)[prop.slice(6)] ?? 0;
+    const value = host[prop] ?? modPropertyFields(host)[prop]?.default;
+    if (value !== undefined) return Number(value);
+    return boneMode(host).pair && PAIR_LENGTH_KEYS.includes(prop) ? twBase({ ...host, mods: [] }, prop) : 0;
+  }
+  function seedCreationHost(host, seed, time) {
+    if (!(host.mods || []).some(mod => spawnMod(host, mod))) return host;
+    const local = { ...host };
+    creationContexts.set(local, { source: host, seed, time });
+    presetAnimation.transform(local, host, sample => seedCreationHost(sample, seed, time));
+    return creationHost(local);
+  }
+
+  // Keep authored values untouched. All consumers share the same creation sample,
+  // including seeks, nested presets, repeat expansion and GML/package export.
+  function creationHost(host) {
+    if (!host || creationOrigins.has(host)) return host;
+    const mods = (host.mods || []).filter(mod => spawnMod(host, mod));
+    if (!mods.length) return host;
+    if (creationCache.has(host)) return creationCache.get(host);
+    if (creationBusy.has(host)) throw Error(msg('生成属性公式存在循环引用。'));
+    creationBusy.add(host);
+    try {
+      const fields = modPropertyFields(host), values = {}, pending = new Set();
+      const read = prop => {
+        if (Object.hasOwn(values, prop)) return values[prop];
+        const field = fields[prop];
+        if (!field) return 0;
+        const tracks = mods.filter(mod => mod.prop === prop);
+        if (!tracks.length) return modulationBase(host, prop);
+        if (pending.has(prop)) throw Error(msg('生成属性公式存在循环引用。'));
+        pending.add(prop);
+        let value = modulationBase(host, prop);
+        for (const mod of tracks) value += rawModValue(mod, 0, host, true) * (mod.mirrorSign ?? 1);
+        if (!Number.isFinite(value)) throw Error(field.label + msg('的公式结果无效。'));
+        if (field.type === 'boolean') value = value !== 0;
+        else {
+          const integer = field.type === 'integer' || !!field.options;
+          if (integer) value = Math.round(value);
+          value = clamp(value, integer ? Math.ceil(field.minimum ?? -Infinity) : field.minimum ?? -Infinity,
+            integer ? Math.floor(field.maximum ?? Infinity) : field.maximum ?? Infinity);
+          if (prop === 'time') value = clamp(value, 0, 60000);
+          if (integer && !Number.isSafeInteger(value)) throw Error(field.label + msg('的公式结果无效。'));
+          if (prop === 'emitCount' && value !== -1 && value < 1) throw Error(field.label + msg('的公式结果无效。'));
+          if (field.options && !Object.hasOwn(field.options, value)) throw Error(field.label + msg('的公式结果超出可选值。'));
+        }
+        pending.delete(prop);
+        return values[prop] = value;
+      };
+      creationReaders.set(host, read);
+      for (const prop of new Set(mods.map(mod => mod.prop))) read(prop);
+      const copy = { ...host, ...values, mods: (host.mods || []).filter(mod => !spawnMod(host, mod)) };
+      if (values.sides !== undefined && copy.polygonPoints?.length !== values.sides) delete copy.polygonPoints;
+      for (const prop of Object.keys(values).filter(key => key.startsWith('param.'))) {
+        copy.presetValues = { ...copy.presetValues, [prop.slice(6)]: values[prop] };
+        delete copy[prop];
+      }
+      creationOrigins.set(copy, host);
+      creationCache.set(host, copy);
+      presetAnimation.transform(copy, host, sample => creationHost(sample));
+      return copy;
+    } catch (error) {
+      creationErrors.set(host, error.message);
+      creationCache.set(host, host);
+      return host;
+    } finally { creationBusy.delete(host); creationReaders.delete(host); }
   }
 
   function finiteModNumber(value, fallback) {
@@ -534,10 +598,18 @@ import { composer } from './composer.js';
       while (ids.has(id)) id++;
       ids.add(id);
       const kind = raw.kind;
+      const delay = integer(raw.delay ?? raw.start, 0, 0);
+      if (kind === 'shaker') {
+        mods.push({ id, kind, prop: raw.prop, delay,
+          shake_distance: Math.max(0, finiteModNumber(raw.shake_distance, 5)),
+          shake_speed: integer(raw.shake_speed, 1, 0),
+          shake_random: [true, 1, 'true'].includes(raw.shake_random),
+          shake_decrease: Math.max(0, finiteModNumber(raw.shake_decrease, 1)) });
+        continue;
+      }
       const interval = integer(raw.interval, 12, 1);
       mods.push({
-        id, kind, prop: raw.prop,
-        delay: integer(raw.delay ?? raw.start, 0, 0),
+        id, kind, prop: raw.prop, delay, ...(raw.sample === 'spawn' ? { sample: 'spawn' } : {}),
         dur: integer(raw.dur, 60, 0),
         weight: finiteModNumber(raw.weight, 1),
         fadein: integer(raw.fadein ?? raw.fadeIn, 0, 0),
@@ -552,7 +624,10 @@ import { composer } from './composer.js';
   }
 
   function modDuration(mod, host) {
-    if (mod.dur) return mod.dur;
+    if (mod.kind === 'shaker') {
+      const frames = shakerFrames(mod);
+      if (Number.isFinite(frames)) return frames;
+    } else if (mod.dur) return mod.dur;
     return host === state.board || host === state.camera ? Math.max(0, timelineTotal() - mod.delay) :
       Number.isFinite(objectLifespan(host)) ? Math.max(0, objectLifespan(host) - mod.delay) : Infinity;
   }
@@ -649,14 +724,16 @@ import { composer } from './composer.js';
     return ast;
   }
   const formulaCache = new Map();
-  function parseFormula(src) {
-    const key = String(src || '');
+  function parseFormula(src, host) {
+    const variables = host ? presetAnimation.variables(host) : [];
+    const source = String(src || '');
+    const key = JSON.stringify([variables, source]);
     if (formulaCache.has(key)) return formulaCache.get(key);
     let res;
     try {
-      if (key.length > 512) throw new Error(msg('公式最多 512 个字符'));
-      const ast = parseFormulaSrc(key);
-      validateFormulaAst(ast);
+      if (source.length > 512) throw new Error(msg('公式最多 512 个字符'));
+      const ast = parseFormulaSrc(source);
+      validateFormulaAst(ast, variables);
       res = { ast, err: null };
     }
     catch (e) { res = { ast: null, err: e.message || String(e) }; }
@@ -719,7 +796,7 @@ import { composer } from './composer.js';
   }
 
   function validateFormulaAst(node, extra = []) {
-    if (node.t === 'var' && !['t', 'time', 'pi', 'e', 'scale', ...extra, ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(node.name) &&
+    if (node.t === 'var' && !['t', 'time', 'base', 'pi', 'e', 'scale', ...extra, ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(node.name) &&
         !Object.hasOwn(BOARD_ALIAS, node.name) && !BONE_REF_RE.test(node.name)) {
       throw new Error(msg('未知变量 ') + node.name);
     }
@@ -738,19 +815,34 @@ import { composer } from './composer.js';
   }
 
   function modValue(mod, dt, host) {
-    const local = dt - mod.delay;
-    const duration = modDuration(mod, host);
+    return (mod.mirrorSign ?? 1) * rawModValue(mod, dt, host);
+  }
+
+  function rawModValue(mod, dt, host, creation = false) {
+    const local = creation ? 0 : dt - mod.delay;
+    if (mod.kind === 'shaker') {
+      return shakerOffset(mod, local, index => loopFormulaRandom(host.id ?? 'board', index, mod.id)() * 2 - 1);
+    }
+    const duration = creation ? Infinity : modDuration(mod, host);
     if (local < 0 || local > duration) return 0;
     let raw;
     if (mod.kind === 'formula') {
-      const ast = parseFormula(mod.expr).ast;
+      const parsed = parseFormula(mod.expr, host);
+      if (creation && parsed.err) throw Error(parsed.err);
+      const ast = parsed.ast;
       if (!ast) return 0;
-      raw = evalFormulaAst(ast, { var(name) {
+      raw = evalFormulaAst(ast, { strictDivision: creation || host.kind === 'presetInstance',
+        random: creation || host.kind === 'presetInstance' || presetAnimation.has(host) ? loopFormulaRandom(creationContexts.get(host)?.seed ?? host.id ?? 'board', creation ? 'spawn' : dt, mod.id) : Math.random, var(name) {
         if (name === 't') return local;
-        const time = twHostStart(host) + dt;
+        const time = (creation ? creationContexts.get(host)?.time : undefined) ?? ((host === state.board ? 0 : host.time || 0) + dt);
         if (name === 'time') return time;
+        if (name === 'base') return modulationBase(host, mod.prop);
         if (name === 'pi') return Math.PI;
         if (name === 'e') return Math.E;
+        const parameter = presetAnimation.key(host, name);
+        if (parameter && creation && host.kind === 'presetInstance') return creationReaders.get(host)('param.' + parameter);
+        if (parameter) return host.kind === 'presetInstance' ? presetAnimation.values(host, time).read(parameter) :
+          presetParameters.values(presetAnimation.preset(host))[parameter];
         if (Object.hasOwn(BOARD_ALIAS, name)) return tweenValue(state.board, BOARD_ALIAS[name], time);
         const ref = BONE_REF_RE.exec(name);
         if (!ref) return finiteModNumber(host[name], 0);
@@ -760,25 +852,36 @@ import { composer } from './composer.js';
         if (age < 0 || (other.kind !== 'presetInstance' && age >= objectLifespan(other))) return 0;
         return tweenValue(other, ref[2], age, exportSpeed(other, ref[2]), false);
       } });
-      if (!Number.isFinite(raw)) raw = 0;
+      if (!Number.isFinite(raw)) {
+        if (creation || host.kind === 'presetInstance') throw Error(msg('自定义属性值无效。'));
+        raw = 0;
+      }
       if (mod.min !== null) raw = Math.max(mod.min, raw);
       if (mod.max !== null) raw = Math.min(mod.max, raw);
     } else {
       const interval = mod.smooth ? mod.interval : 1;
       const k = Math.floor(local / interval);
-      const sample = index => (hash01(mod.id * 131.7 + index * 17.31) * 2 - 1) * mod.dist;
+      const sample = index => ((creation ? loopFormulaRandom(creationContexts.get(host)?.seed ?? host.id ?? 'board', 'spawn:' + index, mod.id)() :
+        hash01(mod.id * 131.7 + index * 17.31)) * 2 - 1) * mod.dist;
       const next = sample(k);
       raw = mod.smooth ? formulaFn('lerp', [sample(k - 1), next, Math.min(1, (local - k * interval) / mod.smooth)]) : next;
     }
-    const inWeight = mod.fadein ? Math.min(1, local / mod.fadein) : 1;
-    const outWeight = mod.fadeout ? Math.min(1, (duration - local) / mod.fadeout) : 1;
+    const inWeight = !creation && mod.fadein ? Math.min(1, local / mod.fadein) : 1;
+    const outWeight = !creation && mod.fadeout ? Math.min(1, (duration - local) / mod.fadeout) : 1;
     return raw * mod.weight * inWeight * outWeight;
   }
 
   function modOffset(host, prop, dt) {
+    host = creationHost(host);
+    host = creationHost(presetAnimation.at(host, (host.time || 0) + dt));
     let total = 0;
     for (const mod of host.mods || []) {
-      if (mod.prop === prop) total += modValue(mod, dt, host);
+      if (mod.prop !== prop || spawnMod(host, mod)) continue;
+      try { total += modValue(mod, dt, host); }
+      catch (error) {
+        if (host.kind !== 'presetInstance' || emissionBuilding || presetAnimation.reading(host)) throw error;
+        emissionCache?.errors.set(host.id, error.message);
+      }
     }
     return total;
   }
@@ -786,13 +889,14 @@ import { composer } from './composer.js';
   /* 预览时刻的框参数（未缓动的属性取基准值） */
   function boardView(time = curTime, includeMods = true) {
     const a = state.board;
-    return shapeView(a, Object.fromEntries(BOARD_PROPS.map(function (key) {
+    return shapeView(creationHost(a), Object.fromEntries(BOARD_PROPS.map(function (key) {
       return [key, tweenValue(a, key, time) + (includeMods ? modOffset(a, key, time) : 0)];
     })), time);
   }
 
   /* ---------------- 时间轴 / 预览视图 ---------------- */
   function objectLifespan(b) {
+    b = creationHost(b);
     if (b === state.camera) return Infinity;
     if (b.repeatEffect?.sequence && !emissionBuilding) {
       emissionSchedule();
@@ -824,6 +928,7 @@ import { composer } from './composer.js';
   }
 
   function boneEnd(b) {
+    b = creationHost(b);
     const life = objectLifespan(b);
     return b.time + (Number.isFinite(life) ? life : 0);
   }
@@ -903,12 +1008,13 @@ import { composer } from './composer.js';
   /* 速度按帧积分成位移（与游戏里每步 hspeed/vspeed/rotate 累加一致） */
   function integrateSpeed(b, prop, f0, f1, includeMods = true) {
     if (f1 <= f0) return 0;
-    if (!(b.tws || []).some(t => t && t.prop === prop) && (!includeMods || !(b.mods || []).some(m => m.prop === prop))) {
+    if (presetAnimation.has(b)) return presetAnimation.integral(b, prop, f0, f1, includeMods);
+    if (!presetAnimation.has(b) && !(b.tws || []).some(t => t && t.prop === prop) && (!includeMods || !(b.mods || []).some(m => m.prop === prop))) {
       return twBase(b, prop) * (f1 - f0);
     }
     const controlled = (b.mods || []).some(mod => mod.prop === prop || exportSpeed(b, mod.prop) === prop) ||
-      (b.tws || []).some(t => t.type === 'CUSTOM' && (t.prop === prop || exportSpeed(b, t.prop) === prop));
-    if (controlled && includeMods) {
+      (b.tws || []).some(t => isCustom(t.type) && (t.prop === prop || exportSpeed(b, t.prop) === prop));
+    if ((controlled || presetAnimation.has(b)) && includeMods) {
       let sum = 0;
       for (let frame = f0; frame < f1; frame++) sum += speedAt(b, prop, frame) * Math.min(1, f1 - frame);
       return sum;
@@ -924,6 +1030,9 @@ import { composer } from './composer.js';
   /* 位置/角度：引擎里 Anim_Step 每帧绝对赋值，缓动期间速度被覆盖；
      延迟段照常按速度移动（缓动开始时瞬间跳到初始值）；缓动结束后速度从终值继续累加 */
   function tweenValue(b, prop, dt, speedProp, includeSpeedMods = true) {
+    b = creationHost(b);
+    const integrationHost = presetAnimation.origin(b);
+    b = creationHost(presetAnimation.at(b, b.time + dt));
     if (b.templateMotion && isMotionProperty(prop)) {
       return templateMotionValue(b.templateMotion, prop, dt);
     }
@@ -946,7 +1055,7 @@ import { composer } from './composer.js';
     }
     // After a position tween, manual control resumes at its final coordinate.
     const value = finished ? finished.to : twBase(b, prop, !includeSpeedMods);
-    return value + (speedProp ? integrateSpeed(b, speedProp, end, dt, includeSpeedMods) : 0);
+    return value + (speedProp ? integrateSpeed(integrationHost, speedProp, end, dt, includeSpeedMods) : 0);
   }
   const presetPoseCache = new Map();
 
@@ -960,10 +1069,12 @@ import { composer } from './composer.js';
   }
 
   function supportsPresetPose(bone) {
-    return !specialKinds.has(bone.kind) || ['platform', 'texture'].includes(bone.kind);
+    return isBoardLayer(bone) || !specialKinds.has(bone.kind) || ['platform', 'texture'].includes(bone.kind);
   }
 
   function localObjectPose(bone, dt) {
+    bone = creationHost(bone);
+    bone = creationHost(presetAnimation.at(bone, bone.time + dt));
     if (isSoul(bone) && bone.followBoard) {
       const from = boardView(bone.time), to = boardView(bone.time + dt);
       return { x: tweenValue(bone, 'x', dt) + to.x - from.x,
@@ -1034,7 +1145,7 @@ import { composer } from './composer.js';
   function sceneParentPose(id, time, live = false) {
     const board = boardView(time);
     if (id === 'board') return { x: board.x, y: board.y, angle: -board.angle };
-    if (live && playing && time === curTime && soulPreview) {
+    if (live && (playing || pausedOnHit) && time === curTime && soulPreview) {
       const actor = soulAtTime(time);
       return { x: soulPreview.x, y: soulPreview.y, angle: soulPreview.angle ?? soulAngle(actor) };
     }
@@ -1066,7 +1177,7 @@ import { composer } from './composer.js';
       if (time < binding.at || bone.kind === 'audio') return null;
       return relativeParentPose(binding.pose, sceneParentPose(binding.id, time, live));
     }
-    const parent = bone.parentFollower || bone.boundInstance || (binding && boneById(binding.id));
+    const parent = creationHost(bone.parentFollower || bone.boundInstance || (binding && boneById(binding.id)));
     if (!parent || !canBindObject(parent) || visiting.has(parent) || bone.kind === 'audio') return null;
     const start = Math.max(parent.time, bone.parentFollower ? parent.time : binding.at + (parent.time - (binding.parentStart ?? parent.time)));
     const age = objectLifespan(parent);
@@ -1086,7 +1197,7 @@ import { composer } from './composer.js';
 
   function followTransform(b, time, visiting = new Set(), live = false) {
     if (!b.follow) return null;
-    const target = followInstance(b);
+    const target = creationHost(followInstance(b));
     const scene = b.follow_board ? 'board' : b.follow_target === -1 ? 'soul' : null;
     const center = frame => {
       if (scene) return sceneParentPose(scene, frame, live && frame !== b.time);
@@ -1099,6 +1210,7 @@ import { composer } from './composer.js';
   }
 
   function worldObjectPose(bone, time, visiting = new Set(), live = false) {
+    bone = creationHost(bone);
     const dt = Math.max(0, Math.min(time - bone.time, objectLifespan(bone)));
     const pose = localObjectPose(bone, dt);
     if (visiting.has(bone)) return pose;
@@ -1138,6 +1250,8 @@ import { composer } from './composer.js';
     return boneViewAt(b, curTime);
   }
   function boneViewAt(b, frame) {
+    b = creationHost(b);
+    b = creationHost(presetAnimation.at(b, Math.max(b.time, frame)));
     const dt = clamp(frame - b.time, 0, objectLifespan(b));
     return {
       id: b.id,
@@ -1232,7 +1346,6 @@ import { composer } from './composer.js';
     selected = new Set([...selected].filter((id) => ids.has(id)));
     twSel = modSel = null;
     closeFormulaInspector();
-    $('tw-pop').style.display = 'none';
     clampTimelineToWorkspace();
     renderAll();
     save();
@@ -1281,6 +1394,7 @@ import { composer } from './composer.js';
           return normBoardTw(state.board, t);
         });
         if (state.board.mods) state.board.mods = normalizedMods(state.board);
+        if (Array.isArray(s.presets)) presetLibrary = s.presets;
         state.bones = s.bones.map(function (b) {
           const c = { ...b };
           if (!isEmitter(c)) {
@@ -1326,7 +1440,7 @@ import { composer } from './composer.js';
           presetLibrary = s.presets;
           for (const preset of presetLibrary) {
             initializeCamera(preset);
-            if (preset.board?.mods) preset.board.mods = normalizedMods(preset.board, BOARD_PROPS);
+            if (preset.board?.mods) preset.board.mods = normalizedMods(preset.board, [...BOARD_PROPS, 'corner', 'sides']);
             for (const bone of preset.bones || []) {
               if (bone.mods) bone.mods = normalizedMods(bone);
               for (const tw of bone.tws || []) normalizeCustom(bone, tw);
@@ -1432,12 +1546,40 @@ import { composer } from './composer.js';
     ctx.translate(-a.x, -a.y);
   }
 
-  function clipToBoard(a) {
-    ctx.save();
-    rotateBoardCanvas(a);
-    boardPathLocal(ctx, a);
-    ctx.restore();
-    ctx.clip();
+  function layerAt(v) {
+    return layerView(v, k => animatedField(v.src, k, v.dt));
+  }
+
+  // Keep the primary board as the reference for formulas and bindings. Only
+  // compose the playable area at the point of drawing or moving the soul.
+  function playableBoard(time = curTime, objects) {
+    const main = boardView(time);
+    if (time >= timelineTotal()) return main;
+    if (!objects) {
+      const visible = previewVisibility();
+      objects = [...state.bones, ...emissionSchedule().bones].filter(b => isBoardLayer(b) && !b.repeatEffect &&
+        !b.hidden && visible(boneById(b.loopRoot ?? b.emissionRoot) || b));
+    }
+    const extras = [];
+    for (const b of objects) {
+      if (!isBoardLayer(b) || time < b.time || time >= b.time + objectLifespan(b)) continue;
+      extras.push(layerAt(boneViewAt(b,time)));
+    }
+    if (extras.length) main.time = state.board.shapeKeys?.findLast(key => key.time <= time)?.time ?? 0;
+    return combineBoards(main, extras);
+  }
+  let drawingBoard = null;
+  function clipToBoard(a, outside = false) {
+    // Each preview creates its own board view per frame. Reuse both paths for all bullets.
+    a.area ??= boardArea(a);
+    if (!outside) { ctx.clip(a.area); return; }
+    if (!a.outsideArea) {
+      const viewport = new Path2D();
+      viewport.rect(0, 0, ctx.canvas.width, ctx.canvas.height);
+      a.outsideArea = new Path2D(a.area);
+      a.outsideArea.addPath(viewport, ctx.getTransform().inverse());
+    }
+    ctx.clip(a.outsideArea, 'evenodd');
   }
 
   function boneCenter(v) {
@@ -1447,15 +1589,17 @@ import { composer } from './composer.js';
   }
   function boneCorners(b) {
     b = boneCenter(b);
-    const h = halfVisible(b), hw = HEAD_H / 2;
+    const { x, y, w, h } = b.src.kind === 'bullet' ? bulletBounds(b) : shaftBounds(b);
     const rad = b.angle * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
-    return [[-h, -hw], [h, -hw], [h, hw], [-h, hw]].map(function (p) {
+    return [[x - w, y - h], [x + w, y - h], [x + w, y + h], [x - w, y + h]].map(function (p) {
       return [b.x + p[0] * c - p[1] * s, b.y + p[0] * s + p[1] * c];
     });
   }
-  function boneOutOfBoard(b) {
-    const a = boardView();
+  function boneOutOfBoard(b, board = drawingBoard) {
+    if (isBoardLayer(b.src)) return false;
+    const a = board || playableBoard();
     return boneCorners(b).some(function (p) {
+      if (a.region) return !a.region.contains(p[0], p[1]);
       const point = boardLocal(a, p[0], p[1]);
       return !!limitLocal(a, point.x, point.y);
     });
@@ -1470,27 +1614,56 @@ import { composer } from './composer.js';
     return Math.max(0.01, tweenValue(camera, 'scale', time) + modOffset(camera, 'scale', time));
   }
 
+  function cameraFocus(time) {
+    const id = state.camera.target;
+    if (!id) return null;
+    if (isSceneParent(id)) return sceneParentPose(id, time, true);
+    const b = boneById(id);
+    if (!canTargetCameraObject(b) || previewRemoved.has(id) || time < b.time || time >= b.time + objectLifespan(b)) return null;
+    return worldObjectPose(b, time, undefined, true);
+  }
+
   function applyCameraPreview(emitted) {
     const camera = state.camera;
     let current = camera;
     for (const cue of (camera.cues || []).concat(emitted)) {
       if (cue.kind === 'camera' && cue.time <= curTime && cue.time >= current.time) current = cue;
     }
-    const pose = cameraPoseData(current);
+    const pose = cameraPoseData(creationHost(current));
     for (const prop of boneDefinitions.camera.tweenable) {
       if (current === camera || camera.tws.some(tw => tw.prop === prop) || camera.mods?.some(mod => mod.prop === prop)) {
         pose[prop] = prop === 'scale' ? cameraScaleAt(camera, curTime) :
           tweenValue(camera, prop, curTime) + modOffset(camera, prop, curTime);
       }
     }
-    if (pose.x === 0 && pose.y === 0 && pose.scale === 1 && pose.angle === 0) return;
+    const focus = cameraFocus(curTime);
+    if (!focus && pose.x === 0 && pose.y === 0 && pose.scale === 1 && pose.angle === 0) return;
     ctx.translate(GAME_W / 2, GAME_H / 2);
     ctx.scale(pose.scale, pose.scale);
     ctx.rotate(pose.angle * Math.PI / 180);
-    ctx.translate(-pose.x - GAME_W / 2, -pose.y - GAME_H / 2);
+    ctx.translate(-(focus?.x ?? pose.x + GAME_W / 2), -(focus?.y ?? pose.y + GAME_H / 2));
+  }
+
+  // UTEU 的 GB 整体在 BULLET_OUTSIDE_HIGH 层，位于灵魂上方。
+  // 先收集所有来源的 GB，保留同层顺序和每门炮先光束、后炮头的画法。
+  function drawBattleLayers(groups, frame, drawObject, drawSoul) {
+    const blasters = [];
+    for (const group of groups) {
+      for (let b of group) {
+        b = creationHost(b);
+        if (isSoul(b) || isBoardLayer(b) || frame < b.time || frame >= b.time + objectLifespan(b)) continue;
+        const v = boneViewAt(b, frame);
+        if (!v.active) continue;
+        if (b.kind === 'blaster') blasters.push(v);
+        else drawObject(v, v.alpha);
+      }
+    }
+    drawSoul();
+    for (const v of blasters) drawObject(v, v.alpha);
   }
 
   function draw() {
+    resetCreationValues();
     presetPoseCache.clear();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cv.width, cv.height);
@@ -1505,13 +1678,13 @@ import { composer } from './composer.js';
     ctx.fillRect(left, top, right - left, bottom - top);
 
     const previewOn = previewVisibility();
-    const visibleBones = state.bones.filter((b) => b.kind !== 'attack' && !b.repeatEffect && !isSoul(b) && previewOn(b));
-    const emittedBones = emissionSchedule().bones.filter((b) => {
+    const visibleBones = state.bones.map(creationHost).filter((b) => b.kind !== 'attack' && !b.repeatEffect && !isSoul(b) && previewOn(b));
+    const emittedBones = previewEmissions(curTime, curTime).filter((b) => {
       const source = boneById(b.loopRoot ?? b.emissionRoot);
       return !source || previewOn(source);
     });
+    if (playing || pausedOnHit) applyCameraPreview(emittedBones);
     if (playing) {
-      applyCameraPreview(emittedBones);
       const shake = blasterCameraOffset(visibleBones, emittedBones);
       ctx.translate(-shake.x, -shake.y);
     }
@@ -1577,29 +1750,32 @@ import { composer } from './composer.js';
 
     /* 战斗框 */
     const r = boardRect();
-    const a = boardView();
+    const a = drawingBoard = playableBoard(curTime, visibleBones.concat(emittedBones.filter(b => !b.hidden)));
     ctx.save();
-    rotateBoardCanvas(a);
-    boardPathLocal(ctx, a);
-    ctx.save();
-    ctx.fillStyle = 'rgba(255,255,255,0.045)';
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    if (a.shape === 'rect') {
-      ctx.lineWidth = 5;
-      ctx.strokeRect(r.x - 2.5, r.y - 2.5, r.w + 5, r.h + 5);
-    } else {
-      // Exclude the interior so all five pixels of the outline are outside.
-      ctx.rect(-100000, -100000, 200000, 200000);
-      ctx.clip('evenodd');
+    if (a.region) drawRegion(ctx, a.region, 'rgba(255,255,255,0.045)');
+    else {
+      ctx.save();
+      rotateBoardCanvas(a);
       boardPathLocal(ctx, a);
-      ctx.lineWidth = 10;
-      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.045)';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      if (a.shape === 'rect') {
+        ctx.lineWidth = 5;
+        ctx.strokeRect(r.x - 2.5, r.y - 2.5, r.w + 5, r.h + 5);
+      } else {
+        // Exclude the interior so all five pixels of the outline are outside.
+        ctx.rect(-100000, -100000, 200000, 200000);
+        ctx.clip('evenodd');
+        boardPathLocal(ctx, a);
+        ctx.lineWidth = 10;
+        ctx.stroke();
+      }
+      ctx.restore();
     }
-    ctx.restore();
     ctx.save();
-    boardPathLocal(ctx, a);
-    ctx.clip();
+    clipToBoard(a);
+    rotateBoardCanvas(a);
 
     /* 战斗框 中心线 */
     ctx.strokeStyle = 'rgba(255,255,255,0.18)';
@@ -1611,6 +1787,7 @@ import { composer } from './composer.js';
 
     ctx.restore();
     /* 战斗框 坐标标注 */
+    rotateBoardCanvas(a);
     ctx.fillStyle = 'rgba(255,255,255,0.5)';
     ctx.font = S(12) + 'px FZXS, Consolas, monospace';
     ctx.textBaseline = 'bottom';
@@ -1621,43 +1798,40 @@ import { composer } from './composer.js';
     ctx.fillText('(' + fmt(r.x + r.w) + ', ' + fmt(r.y + r.h) + ')', r.x + r.w - S(2), r.y + r.h + S(3));
     ctx.restore();
 
-    /* 骨头（列表顺序 = 绘制顺序）：先画未在场的影子，再画当前时刻在场的骨头 */
-    /* 隐藏的对象不画；有对象处于独奏时只画独奏对象 */
-    visibleBones.forEach(function (b) {
+    /* 暂停时的残影始终放在当前帧对象下方。 */
+    if (!playing && !pausedOnHit && $('tl-ghosts').checked) visibleBones.forEach(function (b) {
       const v = boneView(b);
-      if (!v.active && !playing) drawBoneGroup(v, 0.16 * v.alpha);
+      if (!v.active) drawBoneGroup(v, 0.16 * v.alpha);
     });
-    visibleBones.forEach(function (b) {
-      const v = boneView(b);
-      if (v.active) drawBoneGroup(v, v.alpha);
-    });
-    for (const b of emittedBones) {
-      if (isSoul(b)) continue;
-      if (curTime >= b.time && curTime - b.time < objectLifespan(b)) {
-        const v = boneView(b);
-        drawBoneGroup(v, v.alpha);
+    const groups = [visibleBones, emittedBones];
+    let soulPoint = null;
+    const masks = $('opt-hitboxes').checked ? [] : null;
+    drawBattleLayers(groups, curTime, (v, alpha) => {
+      drawBoneGroup(v, alpha);
+      if (masks && hasProjectileMask(v.src)) masks.push(v);
+    }, () => {
+      if (state.soulHidden) return;
+      if (playing || pausedOnHit) for (const shot of soulShots) {
+        ctx.save(); ctx.translate(shot.x, shot.y); ctx.rotate(shot.angle);
+        drawGmSprite('spr_battle_soul_yellow_bullet'); ctx.restore();
       }
-    }
-    if (!playing && selected.has('camera')) drawBoneGroup(boneView(state.camera), 1);
-    if (playing && !state.soulHidden) for (const shot of soulShots) {
-      ctx.save(); ctx.translate(shot.x, shot.y); ctx.rotate(shot.angle);
-      drawGmSprite('spr_battle_soul_yellow_bullet'); ctx.restore();
-    }
-    const soul = soulAtTime(curTime);
-    if (!state.soulHidden && soulIsVisible(soul, previewOn)) {
+      const soul = soulAtTime(curTime);
+      if (!soulIsVisible(soul, previewOn)) return;
       /* 播放时灵魂跟着玩家模拟位置走；缓动区间内由缓动覆盖，区间结束自动交还 */
-      const host = soul === fallbackSoul ? { ...soul, x: a.x, y: a.y }
-        : (playing && soulPreview && soulPreview.id === soul.id) ? { ...soul, x: soulPreview.x, y: soulPreview.y }
-        : soul;
+      const host = soul === fallbackSoul ? { ...soul, x: a.x, y: a.y } : soul;
       const sv = boneView(host);
+      soulPoint = (playing || pausedOnHit) && soulPreview?.id === soul.id ? soulPreview : sv;
       drawBoneGroup(sv, sv.alpha);
-    }
+    });
+    drawContactPreview(masks, soulPoint);
+    if (!playing && selected.has('camera')) drawBoneGroup(boneView(state.camera), 1);
     if (placement && placementPoint) {
       const ghost = makeBone(placementPoint.x, placementPoint.y, placement.kind, 0);
       const gv = boneView(ghost);
       drawBoneGroup(gv, 0.65 * gv.alpha);
     }
 
+    drawingBoard = null;
     /* 选中框与手柄 */
     if (selected.size === 1) {
       const b = primaryBone();
@@ -1667,16 +1841,13 @@ import { composer } from './composer.js';
     } else if (selected.size > 1) {
       for (const id of selected) {
         const b = boneById(id);
-        if (b) drawOutline(boneView(b), '#ffff00');
+        if (b && !isEmitter(b) && !(isBoardLayer(b) && (playing || pausedOnHit))) drawOutline(boneView(b), '#ffff00');
       }
     }
     if (selected.size === 1) {
       const sb = primaryBone();
-      if (sb) drawTweenGuide(sb);
+      if (sb && !((isEmitter(sb) || isBoardLayer(sb)) && (playing || pausedOnHit))) drawTweenGuide(sb);
     }
-
-    /* 战斗框 手柄 */
-    if (boardSelected && !playing) drawBoardHandles();
 
     /* 框被选中：高亮 + 框的缓动轨迹 */
     if (boardSelected) {
@@ -1689,7 +1860,7 @@ import { composer } from './composer.js';
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#ffff00';
-      ctx.font = S(15) + 'px FZXS, Consolas, monospace';
+      ctx.font = S(15) + 'px ' + canvasFamily;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
       ctx.lineWidth = S(3);
@@ -1698,7 +1869,10 @@ import { composer } from './composer.js';
       ctx.fillText(msg('战斗框'), r.x, r.y - S(6));
       ctx.restore();
       drawPath(boardPath());
+      if (!playing) drawBoardHandles();
     }
+
+    presetParameterUI.preview(curTime);
 
     /* 框选 */
     if (drag && drag.mode === 'marquee') {
@@ -1817,7 +1991,7 @@ import { composer } from './composer.js';
     return tweenValue(b, prop, dt, speed) + modOffset(b, prop, dt);
   }
 
-  function drawSolid(v, alpha) {
+  function forEachSolidEdge(v, visit) {
     const b = v.src;
     const mesh = SOLID_MESHES[boneParam(b, 'shape')] || SOLID_MESHES[0];
     const rotations = ['X', 'Y', 'Z'].map(function (axis) {
@@ -1838,27 +2012,41 @@ import { composer } from './composer.js';
     for (const [start, end] of edges) {
       const [dx, dy, dz] = end.map(function (value, axis) { return value - start[axis]; });
       const length = Math.max(0, Math.hypot(dx, dy) + 10 - gap - Math.hypot(dx, dy, dz) / (Math.abs(dz) / 50 + 5));
-      drawBone(Object.assign({}, v, {
+      visit(Object.assign({}, v, {
         x: v.x + (start[0] + end[0]) / 2,
         y: v.y + (start[1] + end[1]) / 2,
         angle: Math.atan2(dy, dx) * 180 / Math.PI,
         length
-      }), alpha);
+      }));
     }
+  }
+
+  function insideBullet(b) {
+    return !isEmitter(b) && !!boneMode(b).definition.parameters.out && !boneParam(b, 'out');
+  }
+
+  function insideBoardOnly(b) {
+    return b.kind === 'platform' || insideBullet(b);
   }
 
   function drawBoneGroup(v, alpha) {
     if (playing && previewRemoved.has(v.id)) return;
-    const b = v.src;
-    const inside = b.kind === 'platform' || (!isEmitter(b) && boneMode(b).definition.parameters.out && !boneParam(b, 'out'));
-    if (!$('tl-board-mask').checked || !inside) {
+    const fade = boardFade.checked && insideBullet(v.src);
+    if (!fade && (!boardMask.checked || !insideBoardOnly(v.src))) {
       drawBoneContents(v, alpha);
       return;
     }
+    const board = drawingBoard || playableBoard();
     ctx.save();
-    clipToBoard(boardView());
+    clipToBoard(board);
     drawBoneContents(v, alpha);
     ctx.restore();
+    if (fade) {
+      ctx.save();
+      clipToBoard(board, true);
+      drawBoneContents(v, alpha * 0.5);
+      ctx.restore();
+    }
   }
 
   function drawBoneContents(v, alpha) {
@@ -1868,6 +2056,7 @@ import { composer } from './composer.js';
       return;
     }
     if (isEmitter(b)) {
+      if (playing || pausedOnHit || (!selected.has(b.id) && b.id !== 0)) return;
       ctx.save();
       ctx.globalAlpha = alpha;
       diamond(ctx, v.x, v.y, S(8), '#292929', '#a7d0ff');
@@ -1883,27 +2072,31 @@ import { composer } from './composer.js';
       ctx.restore();
       return;
     }
-    const mode = boneMode(b);
-    if (mode.pair) {
-      pairViews(v).forEach(function (part) {
-        if (playing && previewRemoved.has(part.id + ':' + part.key)) return;
-        drawBone(part, alpha);
-      });
-      return;
-    }
     if (b.kind === 'bullet') {
       ctx.save();
       ctx.globalAlpha = alpha;
       ctx.translate(v.x, v.y);
       ctx.rotate(v.angle * Math.PI / 180);
       ctx.scale(animatedField(b, 'scaleX', v.dt), animatedField(b, 'scaleY', v.dt));
-      const image = b.gmlAsset && textureImage({ assetName: b.gmlAsset + '.png' });
-      if (image?.naturalWidth) ctx.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
+      const sprite = bulletSprite(b);
+      if (sprite) ctx.drawImage(spritePixels(sprite, b.type), -sprite.xorigin, -sprite.yorigin);
       else {
         ctx.fillStyle = TYPE_COLORS[b.type] || '#fff';
         ctx.fillRect(-5, -5, 10, 10);
       }
       ctx.restore();
+      return;
+    }
+    forEachBonePart(v, part => drawBone(part, alpha, part.anchored));
+  }
+
+  // Rendering, hitbox display and play testing all use the same child poses.
+  function forEachBonePart(v, visit) {
+    const b = v.src;
+    if (boneMode(b).pair) {
+      for (const part of pairViews(v)) {
+        if (!previewRemoved.has(part.id + ':' + part.key)) visit(part);
+      }
       return;
     }
     if (b.kind === 'circle') {
@@ -1924,23 +2117,54 @@ import { composer } from './composer.js';
         const bearing = b.roting === 0 || b.roting === false
           ? Math.atan2(radiusY * Math.sin(initial), radiusX * Math.cos(initial)) : Math.atan2(y, x);
         const angle = bearing * 180 / Math.PI - tilt;
-        drawBone(Object.assign({}, v, { x: v.x + x, y: v.y + y, angle }), alpha);
+        visit({ ...v, x: v.x + x, y: v.y + y, angle });
       }
       return;
     }
     if (b.kind === 'solid') {
-      drawSolid(v, alpha);
+      forEachSolidEdge(v, visit);
       return;
     }
     if (b.kind === 'arrow') {
       const length = v.length * animatedField(b, 'scale', v.dt);
       const tilt = animatedField(b, 'extraAngle', v.dt);
-      drawBone(v, alpha, v.anchored);
-      drawBone(Object.assign({}, v, { length, angle: v.angle + tilt }), alpha, v.anchored);
-      drawBone(Object.assign({}, v, { length, angle: v.angle - tilt }), alpha, v.anchored);
+      visit(v);
+      visit({ ...v, length, angle: v.angle + tilt });
+      visit({ ...v, length, angle: v.angle - tilt });
       return;
     }
-    drawBone(v, alpha, v.anchored);
+    if (b.kind === 'roundWall' || b.kind === 'boneWall') {
+      if (v.dt < b.pause) return;
+      if (b.kind === 'roundWall') {
+        const a = boardView(b.time);
+        const radius = (a.left + a.right + a.up + a.down) / 2;
+        const count = Math.max(1, Math.round(radius / 11));
+        const age = v.dt - b.pause;
+        const factor = clamp(age / 16, 0, 1) - (b.duration < 0 ? 0 : clamp((age - 16 - b.duration) / 16, 0, 1));
+        const length = Math.max(0, 2 * (radius - b.radius - 5) * factor);
+        for (let i = 0; i < count; i++) {
+          const angle = i * 360 / count + b.rotate * v.dt;
+          const point = rotatePoint(radius, 0, angle);
+          visit({ ...v, x: v.x + point.x, y: v.y + point.y, angle: -angle, length });
+        }
+        return;
+      }
+      const { span } = wallGeometry(b, b.time + v.dt);
+      const age = Math.floor(v.dt) - b.pause;
+      const rise = clamp((age + 1) / 8, 0, 1);
+      const retreat = b.duration < 0 ? 0 : clamp((age - b.duration - 15) / 16, 0, 1);
+      const y = b.length / 2 + 5 - b.length * rise + b.length * 2 * retreat;
+      const vertical = b.side === 1 || b.side === 2;
+      const reversed = b.side === 2 || b.side === 3;
+      const shake = [2, 2, -1, -1, 1, 1, 0][age - 8] ?? 0;
+      for (let i = vertical ? 0 : -3; i < span + HEAD_H + 1; i += HEAD_H + 1) {
+        const offset = i - span / 2 + shake;
+        const p = rotatePoint(reversed ? -offset : offset, y, -v.angle);
+        visit({ ...v, x: v.x + p.x, y: v.y + p.y, angle: v.angle - 90, length: b.length });
+      }
+      return;
+    }
+    visit(v);
   }
 
   function wallGeometry(b, time = curTime) {
@@ -1987,6 +2211,10 @@ import { composer } from './composer.js';
   }
 
   function blasterPose({ src: b, dt }) {
+    if (b.presetBlasterMotion) {
+      const { source, origin, angle } = b.presetBlasterMotion;
+      return transformObjectPose(blasterPose({ src: source, dt }), { ...origin, angle });
+    }
     const frame = Math.floor(dt);
     const entry = (from, to) => blasterEntry(from, to, frame, twBase(b, 'moveTime'));
     const direction = entry(b.angle, twBase(b, 'targetAngle'));
@@ -2065,13 +2293,13 @@ import { composer } from './composer.js';
     // The exported turn ends at total. A pause or an A/B stop before it keeps the rails.
     if (b.kind === 'soulPurple' && frame < timelineTotal()) {
       const { xs, ys } = p.rails || railsFor(b, p);
-      clipToBoard(boardView(frame));
+      clipToBoard(drawingBoard || playableBoard(frame));
       ctx.strokeStyle = '#400040'; ctx.lineWidth = 2; ctx.beginPath();
       for (const x of xs) { ctx.moveTo(x - 1, -1000); ctx.lineTo(x - 1, 1480); }
       for (const y of ys) { ctx.moveTo(-1000, y - 1); ctx.lineTo(1640, y - 1); }
       ctx.stroke();
     } else if (b.kind === 'soulGreen' || b.kind === 'soulAqua' && b.aquaMode === 0) {
-      clipToBoard(boardView(frame));
+      clipToBoard(drawingBoard || playableBoard(frame));
       ctx.translate(p.x, p.y); ctx.strokeStyle = color; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.arc(0, 0, 30, 0, 2 * Math.PI); ctx.stroke();
       if (b.kind === 'soulGreen') {
@@ -2096,6 +2324,11 @@ import { composer } from './composer.js';
 
   function drawSpecialObject(v, alpha) {
     const b = v.src;
+    if (isBoardLayer(b)) {
+      ctx.save(); ctx.globalAlpha = alpha;
+      drawLayerOutline(v, b.kind === 'boardCut' ? '#ff976d' : '#55eacf');
+      ctx.restore(); return;
+    }
     ctx.save();
     ctx.globalAlpha = alpha;
     if (b.kind === 'camera') {
@@ -2103,9 +2336,10 @@ import { composer } from './composer.js';
         const scale = cameraScaleAt(b, v.dt);
         const width = GAME_W / scale, height = GAME_H / scale;
         const selectedCamera = selected.has(b.id);
-        diamond(ctx, v.x, v.y, S(8), '#204d60', '#8be8ff');
+        const focus = cameraFocus(curTime);
+        diamond(ctx, focus?.x ?? v.x, focus?.y ?? v.y, S(8), '#204d60', '#8be8ff');
         if (selectedCamera || b.id === 0) {
-          ctx.translate(v.x + GAME_W / 2, v.y + GAME_H / 2);
+          ctx.translate(focus?.x ?? v.x + GAME_W / 2, focus?.y ?? v.y + GAME_H / 2);
           ctx.rotate(v.angle * Math.PI / 180);
           ctx.strokeStyle = '#8be8ff';
           ctx.lineWidth = S(1);
@@ -2117,7 +2351,7 @@ import { composer } from './composer.js';
       if (!playing) {
         diamond(ctx, v.x, v.y, S(8), b.kind === 'loop' ? '#493969' : '#26475b', '#c1cce6');
         ctx.fillStyle = '#dbe3f7';
-        ctx.font = S(12) + 'px FZXS, sans-serif';
+        ctx.font = S(12) + 'px ' + canvasFamily;
         ctx.fillText(b.kind === 'loop' ? msg('循环') : msg('父'), v.x + S(12), v.y);
       }
     } else if (b.kind === 'presetInstance') {
@@ -2135,50 +2369,20 @@ import { composer } from './composer.js';
       ctx.translate(v.x, v.y);
       ctx.rotate(v.angle * Math.PI / 180);
       drawGmSprite('spr_arrow', b.type ? 2 : playing && soulPreview?.frontArrow === b.id ? 1 : 0);
-    } else if (b.kind === 'roundWall') {
-      const a = boardView(b.time);
-      const radius = (a.left + a.right + a.up + a.down) / 2;
-      const count = Math.max(1, Math.round(radius / 11));
-      clipToBoard(boardView());
-      if (v.dt < b.pause) {
+    } else if (b.kind === 'roundWall' || b.kind === 'boneWall') {
+      clipToBoard(drawingBoard || playableBoard(b.time + v.dt));
+      if (v.dt >= b.pause) {
+        forEachBonePart(v, part => drawBone(part, alpha));
+      } else if (b.kind === 'roundWall') {
         ctx.strokeStyle = Math.floor(v.dt / 5) % 2 ? '#ffff00' : '#ff0000';
         ctx.beginPath(); ctx.arc(v.x, v.y, b.radius, 0, Math.PI * 2); ctx.stroke();
       } else {
-        const age = v.dt - b.pause;
-        const factor = clamp(age / 16, 0, 1) - (b.duration < 0 ? 0 : clamp((age - 16 - b.duration) / 16, 0, 1));
-        const length = Math.max(0, 2 * (radius - b.radius - 5) * factor);
-        for (let i = 0; i < count; i++) {
-          const angle = i * 360 / count + b.rotate * v.dt;
-          const point = rotatePoint(radius, 0, angle);
-          drawBone({ ...v, x: v.x + point.x, y: v.y + point.y, angle: -angle, length }, alpha);
-        }
-      }
-    } else if (b.kind === 'boneWall') {
-      const { span } = wallGeometry(b);
-      clipToBoard(boardView());
-      ctx.translate(v.x, v.y);
-      ctx.rotate(v.angle * Math.PI / 180);
-      if (v.dt < b.pause) {
+        const { span } = wallGeometry(b, b.time + v.dt);
+        ctx.translate(v.x, v.y);
+        ctx.rotate(v.angle * Math.PI / 180);
         ctx.strokeStyle = Math.floor(Math.max(0, v.dt - 10) / 5 + (v.dt >= 10 ? 1 : 0)) % 2 ? '#ffff00' : '#ff0000';
         ctx.lineWidth = 1;
         ctx.strokeRect(-span / 2, -b.length, span - 1, b.length - 1);
-      } else {
-        const age = Math.floor(v.dt);
-        const rise = clamp((age - b.pause + 1) / 8, 0, 1);
-        const retreat = b.duration < 0 ? 0 : clamp((age - b.pause - b.duration - 15) / 16, 0, 1);
-        const y = b.length / 2 + 5 - b.length * rise + b.length * 2 * retreat;
-        const vertical = b.side === 1 || b.side === 2;
-        const reversed = b.side === 2 || b.side === 3;
-        const shaker = [2, 2, -1, -1, 1, 1, 0];
-        const shake = shaker[age - b.pause - 8] ?? 0;
-        for (let i = vertical ? 0 : -3; i < span + HEAD_H + 1; i += HEAD_H + 1) {
-          const offset = i - span / 2 + shake;
-          ctx.save();
-          ctx.translate(reversed ? -offset : offset, y);
-          ctx.rotate(-Math.PI / 2);
-          drawGmBone(b.length, b.type, false);
-          ctx.restore();
-        }
       }
     } else if (b.kind === 'blaster') {
       ctx.translate(v.x, v.y);
@@ -2189,14 +2393,12 @@ import { composer } from './composer.js';
       const sx = twBase(b, 'scaleX');
       const sy = twBase(b, 'scaleY');
       const tint = b.type ? TYPE_COLORS[b.type] : null;
-      const fading = Math.max(0, frame - fade + 1);
-      if (elapsed >= 0 && fading < 20) {
-        const timer = elapsed + 1;
-        const height = sy * Math.min(timer, 9) / 5 * Math.pow(0.8, fading / 2);
+      const beam = beamAt(frame, fire, fade, sx, sy);
+      if (beam) {
         ctx.save();
-        ctx.translate(30 * sx, 0);
-        ctx.globalAlpha *= 1 - 0.05 * fading;
-        drawGmSprite('spr_gb_beam', 0, 800, height * (1 + Math.sin(timer / Math.PI) / 4), tint);
+        ctx.translate(beam.start, 0);
+        ctx.globalAlpha *= beam.alpha;
+        drawGmSprite('spr_gb_beam', 0, beam.width / 16, beam.height * (1 + Math.sin(beam.timer / Math.PI) / 4), tint);
         ctx.restore();
       }
       ctx.save();
@@ -2205,7 +2407,7 @@ import { composer } from './composer.js';
       drawGmSprite('spr_gb', elapsed < 0 ? 0 : 3, sx, sy * compression, tint);
       ctx.restore();
     } else if (isSoul(b)) {
-      const point = soulPreview?.id === b.id && playing ? soulPreview : v;
+      const point = soulPreview?.id === b.id && (playing || pausedOnHit) ? soulPreview : v;
       const color = soulColors[b.kind];
       const rotation = (point.angle != null && point === soulPreview ? point.angle : soulAngle(b)) * Math.PI / 180;
       drawSoulExtras(point, b, color);
@@ -2224,6 +2426,7 @@ import { composer } from './composer.js';
       } else if (b.kind === 'texture') {
         const image = textureImage(b);
         const scale = tweenValue(b, 'scale', v.dt);
+        ctx.scale(1, b.presetImageY ?? 1);
         if (image?.naturalWidth) ctx.drawImage(image, -image.width * scale / 2, -image.height * scale / 2,
           image.width * scale, image.height * scale);
         else diamond(ctx, 0, 0, S(8), '#274557', '#b7d0df');
@@ -2258,10 +2461,10 @@ import { composer } from './composer.js';
     const axis = boneMode(b).pair[0];
     const unlocked = b.gapLocked === false;
     const anchored = pairUsesAnchors(b);
-    const gapShift = unlocked ? 0 : tweenValue(b, 'gapPosition', v.dt);
+    const gapShift = unlocked ? 0 : tweenValue(b, 'gapPosition', v.dt) + modOffset(b, 'gapPosition', v.dt);
     return pairParts(b).flatMap(function (part, index) {
       const key = PAIR_LENGTH_KEYS[index];
-      const length = unlocked ? Math.max(0, tweenValue(b, key, v.dt)) :
+      const length = unlocked ? Math.max(0, tweenValue(b, key, v.dt) + modOffset(b, key, v.dt)) :
         part.length + (index === 0 ? gapShift : -gapShift);
       if (length < 0) return [];
       const angle = b.point_at && !b.follow && v.dt > 0 && (speedAt(b, 'hspeed', v.dt) || speedAt(b, 'vspeed', v.dt)) ? v.angle : -part.angle + v.angle;
@@ -2281,7 +2484,7 @@ import { composer } from './composer.js';
 
   function pairUsesAnchors(b) {
     return !!b.point || b.gapLocked === false || b.gapCenterOffset !== undefined ||
-      (b.tws || []).some(function (t) { return t.prop === 'gapPosition'; });
+      [...b.tws || [], ...b.mods || []].some(function (t) { return t.prop === 'gapPosition'; });
   }
 
   function drawBone(b, alpha, anchored = false) {
@@ -2313,13 +2516,14 @@ import { composer } from './composer.js';
   }
 
   function drawOutline(b, color) {
-    const h = halfVisible(b);
+    if (isBoardLayer(b.src)) { drawLayerOutline(b, color); return; }
+    const { x, y, w, h } = shaftBounds(b);
     ctx.save();
     ctx.translate(b.x, b.y);
     ctx.rotate(b.angle * Math.PI / 180);
     ctx.strokeStyle = color;
     ctx.lineWidth = S(1.5);
-    ctx.strokeRect(-h - S(1), -HEAD_H / 2 - S(1), h * 2 + S(2), HEAD_H + S(2));
+    ctx.strokeRect(x - w - S(1), y - h - S(1), w * 2 + S(2), h * 2 + S(2));
     ctx.stroke();
     ctx.restore();
   }
@@ -2432,8 +2636,13 @@ import { composer } from './composer.js';
 
   function drawSelection(b, onStage) {
     const color = onStage ? '#ffff00' : 'rgba(255,255,255,0.45)';
-    if (b.src.kind === 'soulGravity') return;
+    if (isBoardLayer(b.src)) {
+      if (!playing && !pausedOnHit) drawLayerOutline(b, b.active ? '#ffff00' : 'rgba(255,255,255,0.45)', true);
+      return;
+    }
+    if (b.src.kind === 'soulGravity' || (b.src === state.camera && cameraFocus(curTime))) return;
     if (isEmitter(b.src)) {
+      if (playing || pausedOnHit) return;
       diamond(ctx, b.x, b.y, S(11), '#292929', color);
       return;
     }
@@ -2454,9 +2663,8 @@ import { composer } from './composer.js';
     if (b.src.kind === 'bullet') {
       ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.angle * Math.PI / 180);
       ctx.strokeStyle = color; ctx.lineWidth = S(1);
-      const w = 5 * Math.abs(animatedField(b.src, 'scaleX', b.dt)) + S(2);
-      const h = 5 * Math.abs(animatedField(b.src, 'scaleY', b.dt)) + S(2);
-      ctx.strokeRect(-w, -h, w * 2, h * 2); ctx.restore(); return;
+      const { x, y, w, h } = bulletBounds(b);
+      ctx.strokeRect(x - w - S(2), y - h - S(2), w * 2 + S(4), h * 2 + S(4)); ctx.restore(); return;
     }
     drawOutline(boneCenter(b), color);
     if (b.src.kind === 'circle' || b.src.kind === 'solid') return;
@@ -2502,12 +2710,35 @@ import { composer } from './composer.js';
     ctx.strokeRect(x - h, y - h, h * 2, h * 2);
   }
 
-  function boardHandles() {
-    const a = boardView();
+  function drawLayerOutline(view, color, handles = false) {
+    const a = layerAt(view);
+    ctx.save();
+    rotateBoardCanvas(a);
+    ctx.strokeStyle=color; ctx.lineWidth=S(1.5); ctx.setLineDash([S(5),S(3)]);
+    boardPathLocal(ctx,a); ctx.stroke();
+    ctx.restore();
+    if (!handles) return;
+    const hs=boardHandles(a);
+    ctx.save(); ctx.lineWidth=S(1); ctx.strokeStyle='#000'; ctx.fillStyle=color;
+    drawBoardKnobs(hs);
+    ctx.beginPath(); ctx.arc(...hs.rotate,S(5),0,Math.PI*2); ctx.fill(); ctx.stroke();
+    diamond(ctx,a.x,a.y,S(9),'#000',color);
+    ctx.strokeStyle=color; ctx.lineWidth=S(2); ctx.beginPath();
+    ctx.moveTo(a.x-S(4),a.y); ctx.lineTo(a.x+S(4),a.y);
+    if (!a.cut) { ctx.moveTo(a.x,a.y-S(4)); ctx.lineTo(a.x,a.y+S(4)); }
+    ctx.stroke(); ctx.restore();
+  }
+
+  function boardHandles(a = boardView()) {
     const at = (x, y) => {
       const point = boardWorld(a, x, y);
       return [point.x, point.y];
     };
+    if (a.shape === 'polygon') {
+      const [x, y] = a.vertices.reduce((top, p) => p[1] < top[1] ? p : top);
+      return { move: [a.x, a.y], vertices: a.vertices.map(p => at(...p)),
+        up: at(x, y), rotate: at(x, y - S(22)) };
+    }
     return {
       move: [a.x, a.y],
       up: at(0, -a.up),
@@ -2518,17 +2749,20 @@ import { composer } from './composer.js';
     };
   }
 
+  function drawBoardKnobs(hs) {
+    const size = S(4);
+    for (const [x, y] of hs.vertices || [hs.up, hs.down, hs.left, hs.right]) {
+      ctx.fillRect(x - size, y - size, size * 2, size * 2);
+      ctx.strokeRect(x - size, y - size, size * 2, size * 2);
+    }
+  }
+
   function drawBoardHandles() {
     const hs = boardHandles();
     ctx.fillStyle = '#ffff00';
     ctx.strokeStyle = '#0b0b0f';
     ctx.lineWidth = S(1);
-    ['up', 'down', 'left', 'right'].forEach(function (k) {
-      const p = hs[k];
-      ctx.beginPath();
-      ctx.rect(p[0] - S(4), p[1] - S(4), S(8), S(8));
-      ctx.fill(); ctx.stroke();
-    });
+    drawBoardKnobs(hs);
     /* 中心移动手柄 */
     const m = hs.move, s = S(4);
     ctx.fillRect(m[0] - s, m[1] - s, s * 2, s * 2);
@@ -2558,8 +2792,32 @@ import { composer } from './composer.js';
 
   function hitBoneTest(b, px, py) {
     b = boneCenter(b);
+    if (isBoardLayer(b.src)) {
+      const a=layerAt(b), p=boardLocal(a,px,py);
+      if (Math.hypot(p.x,p.y)<=S(10)) return true;
+      const q=limitLocal(a,p.x,p.y);
+      if (q) return Math.hypot(q.x-p.x,q.y-p.y)<=S(5);
+      return selected.has(b.id) || [[-5,0],[5,0],[0,-5],[0,5]].some(([x,y])=>limitLocal(a,p.x+S(x),p.y+S(y)));
+    }
     if (b.src.kind === 'soulGravity' || b.src.kind === 'attack') return false;
-    if (isEmitter(b.src) || ['presetInstance', 'parent', 'loop'].includes(b.src.kind)) return Math.hypot(px - b.x, py - b.y) <= S(12);
+    if (b.src.kind === 'presetInstance') {
+      if (Math.hypot(px - b.x, py - b.y) <= S(12)) return true;
+      for (const child of emissionSchedule().presetInstances.get(b.id) || []) {
+        const view = boneView(child);
+        if (!view.active || !view.alpha || child.hidden) continue;
+        if (['bullet', 'blaster', 'texture', 'audio'].includes(child.kind) || isSoul(child)) {
+          if (hitBoneTest(view, px, py)) return true;
+        } else {
+          let hit = false;
+          forEachBonePart(view, part => {
+            if (hitBoneTest({ ...part, src: { ...child, kind: 'normal' } }, px, py)) hit = true;
+          });
+          if (hit) return true;
+        }
+      }
+      return false;
+    }
+    if (isEmitter(b.src) || ['parent', 'loop'].includes(b.src.kind)) return Math.hypot(px - b.x, py - b.y) <= S(12);
     if (b.src.kind === 'boneWall') {
       const pos = wallGeometry(b.src);
       return Math.hypot(px - pos.x, py - pos.y) <= S(14);
@@ -2573,8 +2831,10 @@ import { composer } from './composer.js';
     const dx = px - b.x, dy = py - b.y;
     const lx = dx * c + dy * s;
     const ly = -dx * s + dy * c;
-    if (b.src.kind === 'bullet') return Math.abs(lx) <= 5 * Math.abs(animatedField(b.src, 'scaleX', b.dt)) + S(3) &&
-      Math.abs(ly) <= 5 * Math.abs(animatedField(b.src, 'scaleY', b.dt)) + S(3);
+    if (b.src.kind === 'bullet') {
+      const { x, y, w, h } = bulletBounds(b);
+      return Math.abs(lx - x) <= w + S(3) && Math.abs(ly - y) <= h + S(3);
+    }
     if (b.src.kind === 'guardArrow') return lx >= -S(3) && lx <= 25 + S(3) && Math.abs(ly) <= 7 + S(3);
     if (b.src.kind === 'roundWall') return Math.hypot(lx, ly) <= S(14);
     if (b.src.kind === 'texture') {
@@ -2584,10 +2844,18 @@ import { composer } from './composer.js';
         Math.abs(ly) <= Math.max(S(10), (image?.naturalHeight || 0) * scale / 2);
     }
     if (isSoul(b.src) || ['audio', 'camera'].includes(b.src.kind)) return Math.hypot(lx, ly) <= S(12);
-    return Math.abs(lx) <= halfVisible(b) + S(2) && Math.abs(ly) <= HEAD_H / 2 + S(3);
+    const { x, y, w, h } = shaftBounds(b);
+    return Math.abs(lx - x) <= w + S(2) && Math.abs(ly - y) <= h + S(3);
   }
 
   function hitHandle(b, px, py) {
+    if (isBoardLayer(b.src)) {
+      const hs = boardHandles(layerAt(b));
+      for (const k of hs.vertices ? ['rotate'] : ['rotate','left','right','up','down']) {
+        if (Math.hypot(px-hs[k][0],py-hs[k][1])<=S(7)) return 'layer-'+k;
+      }
+      return null;
+    }
     if (isEmitter(b.src) || b.src.kind === 'bullet' || b.src.kind === 'circle' || b.src.kind === 'solid') return null;
     if (specialKinds.has(b.src.kind) && b.src.kind !== 'platform') return null;
     const unused = unusedBoneFields(b.src);
@@ -2606,11 +2874,33 @@ import { composer } from './composer.js';
     return null;
   }
 
+  function hitVertex(view, px, py, bone = null) {
+    if (view.shape !== 'polygon') return null;
+    const p = boardLocal(view, px, py);
+    let nearest = S(7), hit = null;
+    view.vertices.forEach(([x, y], index) => {
+      const distance = Math.hypot(p.x - x, p.y - y);
+      if (distance <= nearest) {
+        nearest = distance;
+        hit = { kind: 'vertex', view, index, bone };
+      }
+    });
+    return hit;
+  }
+
   function hitTest(px, py) {
+    if (boardSelected) {
+      const vertex = hitVertex(boardView(), px, py);
+      if (vertex) return vertex;
+    }
     if (selected.size === 1) {
       const b = primaryBone();
       if (b && (b !== state.camera || b.movable)) {
         const view = boneView(b);
+        if (isBoardLayer(b)) {
+          const vertex = hitVertex(layerAt(view), px, py, b);
+          if (vertex) return vertex;
+        }
         const pair = boneMode(b).pair;
         if (pair && b.gapLocked === false) {
           const part = pairViews(view).sort(function (a, b) {
@@ -2634,10 +2924,12 @@ import { composer } from './composer.js';
       }
     }
     let templateHit = null;
-    const bones = selected.has('camera') && state.camera.movable ? [...state.bones, state.camera] : state.bones;
+    const bones = selected.has('camera') && state.camera.movable && !cameraFocus(curTime) ? [...state.bones, state.camera] : state.bones;
     for (let i = bones.length - 1; i >= 0; i--) {
       const b = bones[i];
+      if (isEmitter(b) && !selected.has(b.id)) continue;
       const view = boneView(b);
+      if (!$('tl-ghosts').checked && !view.active && !selected.has(b.id)) continue;
       const parts = boneMode(b).pair ? pairViews(view) : [view];
       if (parts.some(function (part) { return hitBoneTest(part, px, py); })) {
         if (!b.emitTemplate || selected.has(b.id)) return { kind: 'bone', bone: b };
@@ -2645,8 +2937,14 @@ import { composer } from './composer.js';
       }
     }
     if (templateHit) return templateHit;
-    const hs = boardHandles();
-    for (const k of boardSelected ? ['rotate', 'move', 'up', 'down', 'left', 'right'] : ['move', 'up', 'down', 'left', 'right']) {
+    const main = boardView(), hs = boardHandles(main);
+    if (!boardSelected && hs.vertices) {
+      const vertex = hitVertex(main, px, py);
+      if (vertex) return vertex;
+    }
+    const parts = hs.vertices ? ['move'] : ['move', 'up', 'down', 'left', 'right'];
+    if (boardSelected) parts.unshift('rotate');
+    for (const k of parts) {
       if (Math.hypot(px - hs[k][0], py - hs[k][1]) <= S(7)) return { kind: 'board', part: k };
     }
     return null;
@@ -2671,9 +2969,20 @@ import { composer } from './composer.js';
     const p = toGame(e);
     const hit = hitTest(p.x, p.y);
 
+    if (hit?.kind === 'vertex') {
+      if (!hit.bone && !boardSelected) selectBoardInspector('board');
+      const start = boardWorld(hit.view, ...hit.view.vertices[hit.index]);
+      drag = { mode: 'vertex', ...hit, dx: start.x - p.x, dy: start.y - p.y, pushed: false };
+      cv.style.cursor = 'grabbing';
+      return;
+    }
+
     if (hit && hit.kind === 'handle') {
       boardSelected = false;
-      if (hit.handle === 'pair-length') {
+      if (hit.handle.startsWith('layer-')) {
+        drag = { mode:'layer-handle', bone:hit.bone, part:hit.handle.slice(6), view:layerAt(boneView(hit.bone)),
+          sx:p.x, sy:p.y, pushed:false };
+      } else if (hit.handle === 'pair-length') {
         const b = hit.bone;
         const key = hit.part.key;
         const tracks = (b.tws || []).filter(function (t) { return t.prop === key; })
@@ -2719,7 +3028,9 @@ import { composer } from './composer.js';
           const xt = xTw(bb), yt = yTw(bb);
           const bound = bindingTransform(bb, curTime);
           const follow = followTransform(bb, curTime);
-          const transform = bound && follow ? { angle: bound.angle + follow.angle } : bound || follow;
+          // A layer drag translates the entire motion, including explicit tween starts.
+          const transform = bound && follow ? { angle: bound.angle + follow.angle } : bound || follow ||
+            (isBoardLayer(bb) ? { angle: 0 } : null);
           const followsSelection = transform && (selected.has(bb.parentBinding?.id) || selected.has(followInstance(bb)?.id));
           return {
             ...(transform && { transform, followsSelection, tracks: bb.tws.filter(track => ['x', 'y'].includes(track.prop))
@@ -2764,11 +3075,22 @@ import { composer } from './composer.js';
 
     if (!drag) {
       const hit = hitTest(p.x, p.y);
-      if (hit?.handle === 'pair-length') cv.style.cursor = Math.abs(hit.part.dx) >= Math.abs(hit.part.dy) ? 'ew-resize' : 'ns-resize';
+      if (hit?.kind === 'vertex') cv.style.cursor = 'grab';
+      else if (hit?.handle === 'pair-length') cv.style.cursor = Math.abs(hit.part.dx) >= Math.abs(hit.part.dy) ? 'ew-resize' : 'ns-resize';
       else if (hit && hit.kind === 'handle') cv.style.cursor = 'crosshair';
       else if (hit && hit.kind === 'bone') cv.style.cursor = 'move';
       else if (hit && hit.kind === 'board') cv.style.cursor = 'pointer';
       else cv.style.cursor = 'default';
+      return;
+    }
+
+    if (drag.mode === 'vertex') {
+      const local = boardLocal(drag.view, snapV(p.x + drag.dx, 'x'), snapV(p.y + drag.dy, 'y'));
+      const polygonPoints = moveVertex(drag.view, drag.index, local);
+      if (!drag.pushed) { pushUndo(); drag.pushed = true; }
+      if (drag.bone) drag.bone.polygonPoints = polygonPoints;
+      else writeShape({ polygonPoints });
+      renderAll();
       return;
     }
 
@@ -2837,8 +3159,7 @@ import { composer } from './composer.js';
       const v = boneView(b);
       const rad = v.angle * Math.PI / 180;
       const proj = Math.abs((p.x - v.x) * Math.cos(rad) + (p.y - v.y) * Math.sin(rad));
-      const raw = Math.max(0, proj * (v.anchored ? 1 : 2) - 10);
-      const wantLen = snapAbs(raw);
+      const wantLen = snappedLength(v, proj * (v.anchored ? 1 : 2));
       /* 当前帧在长度缓动内时，改的是整条缓动曲线（生成值与目标一起平移），不直接覆盖 length */
       const dl = wantLen - v.length;
       b.length += dl;
@@ -2880,14 +3201,12 @@ import { composer } from './composer.js';
         uy = Math.sin(drag.rad);
         dist = (px - drag.ox) * ux + (py - drag.oy) * uy;
       }
-      dist = Math.max(10, dist);
-      /* length 跟随吸附，且不小于 0；缓动期间按差值平移整条长度曲线 */
-      const raw = Math.max(0, dist - 10);
-      const wantLen = snapAbs(raw);
+      /* 缓动期间按差值平移整条长度曲线 */
+      const wantLen = snappedLength(v, dist);
       const dl = wantLen - v.length;
       b.length += dl;
       shiftTw(b, 'length', dl);
-      dist = v.anchored ? 0 : wantLen + 10;
+      dist = v.anchored ? 0 : wantLen + endCapWidth(v);
       /* 原点：按显示位置的差值平移（无缓动时直接落在 b.x/b.y；有缓动时连曲线一起平移） */
       const wantX = drag.ox + ux * dist / 2;
       const wantY = drag.oy + uy * dist / 2;
@@ -2900,6 +3219,22 @@ import { composer } from './composer.js';
       return;
     }
 
+    if (drag.mode === 'layer-handle') {
+      if (!drag.pushed) { pushUndo(); drag.pushed=true; }
+      const b=drag.bone, a=drag.view, v=layerAt(boneView(b));
+      if (drag.part==='rotate') {
+        const wanted = a.angle - angleDelta(pointDir(a.x,a.y,drag.sx,drag.sy),pointDir(a.x,a.y,p.x,p.y));
+        const delta = angleDelta(v.angle, settings.angleSnap ? snapAngle(wanted) : Math.round(wanted));
+        b.angle+=delta; shiftTw(b,'angle',delta);
+      } else {
+        const local=rotatePoint(p.x-drag.sx,p.y-drag.sy,-a.angle);
+        const key=uniformLayer(b) || ['left','right'].includes(drag.part) ? 'radiusX':'radiusY';
+        const delta={left:-local.x,right:local.x,up:-local.y,down:local.y}[drag.part];
+        const change=Math.max(1,snapAbs(a[drag.part]+delta))-v[drag.part];
+        b[key]=Math.max(1,b[key]+change); shiftTw(b,key,change);
+      }
+      renderAll(); return;
+    }
     if (drag.mode === 'rotate') {
       const b = drag.bone;
       if (!b) return;
@@ -2975,6 +3310,7 @@ import { composer } from './composer.js';
   function endDrag() {
     canvasSnap = false;
     if (!drag) return;
+    if (drag.mode === 'vertex') cv.style.cursor = 'grab';
     if (drag.mode === 'marquee') {
       const x1 = Math.min(drag.sx, drag.cx), x2 = Math.max(drag.sx, drag.cx);
       const y1 = Math.min(drag.sy, drag.cy), y2 = Math.max(drag.sy, drag.cy);
@@ -3068,7 +3404,7 @@ import { composer } from './composer.js';
       edge: edge && [edge[0], edge[1].side, -edge[1].inwardSign, definition.parameters.angle.default],
       pair,
       extra: parameters.filter(([key, field]) => !standardBoneKeys.has(key) && field.editable !== false &&
-        key !== 'gapLocked' && !PAIR_LENGTH_KEYS.includes(key)),
+        key !== 'follow' && !key.startsWith('follow_') && key !== 'gapLocked' && !PAIR_LENGTH_KEYS.includes(key)),
       argumentFields: new Map(parameters.map(([key, field]) => [field.gmlArgument || key, [key, field]]))
     }];
   }));
@@ -3157,12 +3493,20 @@ import { composer } from './composer.js';
       (values.angle ?? 0);
     else if (host.kind === 'solid') host.angleZ += shot.emissionAngle;
     else host.angle += shot.emissionAngle;
+    presetAnimation.transform(host, shot.emissionBase, sampled => {
+      const result = emissionHost({ ...shot, emissionBase: sampled }, values);
+      const extra = (host.tws || []).filter(t => !(shot.emissionBase.tws || []).includes(t));
+      result.tws = [...result.tws || [], ...extra];
+      if (!host.templateMotion) delete result.templateMotion;
+      return result;
+    });
     return host;
   }
 
   function emissionTweens(host, tweens) {
     const props = new Set(boneTweenProps(host).map(([key]) => key));
-    return (tweens || []).filter((t) => props.has(t?.prop));
+    return (tweens || []).filter((t) => props.has(t?.prop))
+      .map(t => isCustom(t.type) ? normalizeCustom(host, { ...t }) : t);
   }
 
   function emissionPhase(emitter) {
@@ -3174,10 +3518,8 @@ import { composer } from './composer.js';
     return emitter.emitPhase === undefined ? emitter.emitOffset : emissionPhase(emitter);
   }
 
-  function scheduledEmissionCount(emitter, first = firstEmissionFrame(emitter)) {
-    if (emitter.duration < 0) return emitter.emitCount;
-    const available = Math.ceil((emitter.duration - first) / emitter.emitInterval);
-    return clamp(available, 0, emitter.emitCount);
+  function scheduledEmissionCount(emitter, first = firstEmissionFrame(emitter), start = emitter.time) {
+    return emissionCount(emitter, first, emitter.emitCount === -1 ? timelineTotal() : Infinity, start);
   }
 
   function templateOffset(emitter, axis) {
@@ -3192,10 +3534,12 @@ import { composer } from './composer.js';
   function templateMotionValue(motion, prop, dt) {
     const { host, origin, angle } = motion;
     if (prop === 'x' || prop === 'y') {
-      const point = rotatePoint(tweenValue(host, 'x', dt, 'hspeed'), tweenValue(host, 'y', dt, 'vspeed'), angle);
+      const point = rotatePoint(tweenValue(host, 'x', dt, 'hspeed') + modOffset(host, 'x', dt),
+        tweenValue(host, 'y', dt, 'vspeed') + modOffset(host, 'y', dt), angle);
       return origin[prop] + point[prop];
     }
-    const speed = rotatePoint(tweenValue(host, 'hspeed', dt), tweenValue(host, 'vspeed', dt), angle);
+    const speed = rotatePoint(tweenValue(host, 'hspeed', dt) + modOffset(host, 'hspeed', dt),
+      tweenValue(host, 'vspeed', dt) + modOffset(host, 'vspeed', dt), angle);
     return speed[prop === 'hspeed' ? 'x' : 'y'];
   }
 
@@ -3232,11 +3576,15 @@ import { composer } from './composer.js';
   }
 
   function instantiatePresetBone(source, origin, angle, time, id, bone = {}) {
+    const authoredTime = source.time;
+    source = seedCreationHost(source, id, time);
+    time += source.time - authoredTime;
     const point = rotatePoint(source.x, source.y, angle);
     const speed = rotatePoint(source.hspeed, source.vspeed, angle);
     Object.assign(bone, source, { id, time, x: origin.x + point.x, y: origin.y + point.y,
       hspeed: speed.x, vspeed: speed.y, tws: source.tws.map(t => ({ ...t })) });
     if (source.mods) bone.mods = source.mods.map(mod => ({ ...mod }));
+    if (source.repeatEffect) bone.presetSourcePlacement = { source, origin, angle, timeOffset: time - source.time };
     const mode = boneMode(bone);
     if (mode.edge || mode.pair) bone.emissionAngle = angle + (source.emissionAngle ?? 0);
     else if (bone.kind === 'solid') bone.angleZ -= angle;
@@ -3251,16 +3599,25 @@ import { composer } from './composer.js';
       bone.targetX = target.x;
       bone.targetY = target.y;
       bone.targetAngle = twBase(source, 'targetAngle') + angle;
+      if (angle % 90 !== 0) bone.presetBlasterMotion = { source, origin, angle };
     }
     shiftTw(bone, 'angle', angle);
     shiftTw(bone, 'angleZ', bone.kind === 'solid' ? -angle : angle);
     if (angle % 360 === 0) {
       shiftTw(bone, 'x', origin.x);
       shiftTw(bone, 'y', origin.y);
-    } else if (source.tws.some((t) => isMotionProperty(t.prop))) {
-      bone.templateMotion = { host: source, origin, angle };
+    } else if (source.tws.some((t) => isMotionProperty(t.prop)) || source.mods?.some(m => isMotionProperty(m.prop))) {
+      let host = source;
+      if (presetAnimation.has(source)) {
+        // Local tracks keep their age; parameter sampling and time references use scene time.
+        host = { ...source, time };
+        presetAnimation.transform(host, source, sampled => ({ ...sampled, time }));
+      }
+      bone.templateMotion = { host, origin, angle };
       bone.tws = bone.tws.filter((t) => !isMotionProperty(t.prop));
+      if (bone.mods) bone.mods = bone.mods.filter(m => !isMotionProperty(m.prop));
     }
+    presetAnimation.transform(bone, source, sampled => instantiatePresetBone(sampled, origin, angle, time, id));
     return bone;
   }
 
@@ -3281,20 +3638,25 @@ import { composer } from './composer.js';
 
   function attachedLoop(host) {
     if (!host.repeatEffect || host.emitTemplate) return null;
-    const source = { ...host, x: 0, y: 0, time: 0, tws: host.tws.map(track => ({ ...track })) };
-    for (const key of ['repeatEffect', 'parentBinding', 'parentFollower', 'outerBindingHost', 'boundInstance',
-      'templateMotion', 'hidden', 'solo']) delete source[key];
-    shiftTw(source, 'x', -host.x);
-    shiftTw(source, 'y', -host.y);
+    const localSource = base => {
+      const source = { ...base, x: 0, y: 0, time: 0, tws: base.tws.map(track => ({ ...track })) };
+      for (const key of ['repeatEffect', 'parentBinding', 'parentFollower', 'outerBindingHost', 'boundInstance',
+        'templateMotion', 'hidden', 'solo']) delete source[key];
+      shiftTw(source, 'x', -base.x);
+      shiftTw(source, 'y', -base.y);
+      return source;
+    };
+    const source = localSource(host);
+    presetAnimation.transform(source, host, localSource);
     return { ...host.repeatEffect, kind: 'loop', id: host.id, loopRoot: host.loopRoot ?? host.id,
-      x: host.x, y: host.y, angle: host.angle, time: host.time, track: host.track,
+      x: host.x, y: host.y, angle: host.angle - (host.presetMirrorAngle ?? 0), time: host.time, track: host.track,
       duration: -1, loopTemplate: source, effectHost: host };
   }
 
   function loopPatternData(pattern) {
     const mode = pattern?.mode ?? 'formula';
     if (!Object.hasOwn(LOOP_PATTERN_FIELDS, mode)) throw new Error(msg('未知的循环排列。'));
-    const result = { mode };
+    const result = { mode, mirrorAngleOffset: pattern?.mirrorAngleOffset === 180 ? 180 : 0 };
     for (const [key, label, fallback] of LOOP_PATTERN_FIELDS[mode]) {
       const value = pattern?.[key] ?? fallback;
       const valid = typeof fallback === 'boolean' ? typeof value === 'boolean' : Number.isFinite(value);
@@ -3322,7 +3684,7 @@ import { composer } from './composer.js';
     if (pattern.mode === 'radial') {
       const full = pattern.sweep !== 0 && pattern.sweep % 360 === 0;
       const heading = pattern.start + pattern.sweep * i / Math.max(1, full ? n : n - 1);
-      return { ...rotatePoint(pattern.radius, 0, heading), angle: i * pattern.angle + (pattern.orient ? heading : 0) };
+      return { ...rotatePoint(pattern.radius, 0, heading), angle: i * pattern.angle + (pattern.orient ? heading - (pattern.mirrorAngleOffset ?? 0) : 0) };
     }
     const values = { i, n, pi: Math.PI, e: Math.E, base: 0 };
     const evaluate = key => evalFormulaAst(formulas[key], { var: name => values[name], random: loopFormulaRandom(id, i, key) });
@@ -3346,6 +3708,7 @@ import { composer } from './composer.js';
       if (result === source) result = { ...source };
       result[key] = value;
     }
+    presetAnimation.transform(result, source, sampled => loopFormulaSource(sampled, formulas, fields, i, n, id));
     return result;
   }
 
@@ -3398,6 +3761,65 @@ import { composer } from './composer.js';
     }));
   }
 
+  // A regular emitter is a clock and a spawn template. Keep one rule per
+  // independent projectile. Individually edited firings use the normal exporter.
+  function periodicPlans(root) {
+    if (!isEmitter(root) || root.loopRoot != null || root.emitCount === 1) return null;
+    const preset = presetById(presetTargetId(root.emitTarget));
+    const sources = preset ? presetParameters.resolve(preset) : [null];
+    const period = root.emitInterval, first = firstEmissionFrame(root);
+    const count = scheduledEmissionCount(root, first);
+    if (!count || !sources.length) return null;
+    const skip = new Set(Object.keys(root.emitOverrides || {}).map(path => Number(path.split('.')[0]))
+      .filter(i => Number.isSafeInteger(i) && i >= 0 && i < count));
+    const plans = [];
+    for (const [part, source] of sources.entries()) {
+      const kind = source?.kind ?? root.emitTarget;
+      if (kind === 'blaster' && source && (root.rotate || root.tws.some(t => t.prop === 'angle') || root.mods?.length)) return null;
+      if (!['normal','bullet','blaster','top','bottom','left','right','arrow','circle','solid','pairH','pairV',
+        'platform','boneWall','roundWall'].includes(kind) ||
+          source && (source.repeatEffect || source.follow || hasPoseParent(source) || source.timelineCut != null ||
+            source.mods?.some(mod => spawnMod(source, mod)) || exclusiveProps(source).size || copyChildAlpha(source) || source.tws.some(t => isMotionProperty(t.prop)) &&
+            (root.angle || root.rotate || root.tws.length || root.mods?.length || hasPoseParent(root)))) return null;
+      const start = root.time + first + (source?.time || 0);
+      const key = root.id + '_' + part;
+      const make = i => {
+        const dt = first + i * period, time = start + i * period;
+        const position = emitterPosition(root, dt, root, 0);
+        const turn = tweenValue(root, 'angle', dt, 'rotate') + modOffset(root, 'angle', dt);
+        const pose = transformObjectPose({ ...position, angle: -turn }, bindingTransform(root, root.time + dt));
+        const angle = -pose.angle, id = 'em_' + key + '_' + i;
+        const emissionPath = source ? i + '.' + part : String(i);
+        const base = source ? instantiatePresetBone(source, pose, angle, time, id) :
+          { ...makeBone(pose.x, pose.y, kind, id), x: pose.x, y: pose.y, time };
+        const shot = { kind, time, emissionPath, emissionRoot: root.id, emissionSource: root.id,
+          emissionBase: base, useBaseValues: !!source, emissionAngle: source ? 0 : angle };
+        const bone = source ? base : emissionHost(shot);
+        bone.emissionRoot = root.id;
+        bone.emissionPath = emissionPath;
+        return { shot, bone };
+      };
+      const { bone } = make(0);
+      if (exclusiveProps(bone).size || copyChildAlpha(bone) || bone.presetBlasterMotion) return null;
+      const end = bulletEndFrame(bone);
+      const linear = !root.tws.length && !root.mods?.length && !hasPoseParent(root) && !(source && root.rotate);
+      // GB retreat can start anywhere on screen. After acceleration it exits
+      // within sqrt(room diagonal + sprite margins) ticks in any direction.
+      let life = objectLifespan(bone);
+      if (kind === 'blaster') life += 15 + Math.ceil(Math.sqrt(GAME_W + GAME_H + 60 * (bone.scaleX + bone.scaleY)));
+      const arrayStart = boneMode(bone).pair ? 0 : kind === 'boneWall' ? 1 : null;
+      plans.push({ key, emitter: root, start, period, count, skip, make, linear, life, arrayStart,
+        expire: end === null ? null : end - start, cache: new Map(), sample: bone });
+    }
+    return plans;
+  }
+
+  function previewEmissions(from, to) {
+    const { bones, periodic } = emissionSchedule();
+    if (!periodic.length) return bones;
+    return bones.concat(periodic.flatMap(plan => shotsBetween(plan, from, to)));
+  }
+
   function emissionSchedule() {
     if (emissionCache) return emissionCache;
     emissionBuilding = true;
@@ -3415,19 +3837,38 @@ import { composer } from './composer.js';
 
   function buildEmissionSchedule() {
     if (emissionCache) return emissionCache;
-    const emitters = new Map(projectEmitters().map((b) => [b.id, b]));
+    presetAnimation.reset();
+    const authoredBones = state.bones.map(creationHost);
+    const emitters = new Map(projectEmitters().map(creationHost).map((b) => [b.id, b]));
     let bones = [];
     const shots = [];
+    const periodic = [];
     const errors = new Map();
     let steps = 0;
     let overflow = false;
-    const roots = new Map(state.bones.map(b => [b.id, b]));
-    const scheduled = state.bones.filter(b => !b.repeatEffect && (isEmitter(b) || b.kind === 'presetInstance'));
+    const roots = new Map(authoredBones.map(b => [b.id, b]));
+    const sourceObjects = [...objectTemplates([sceneState, ...presetLibrary].flatMap(workspace => workspace.bones))];
+    const sourceById = new Map(sourceObjects.map(bone => [bone.id, bone]));
+    const presetOwners = new Map(presetLibrary.flatMap(p => p.bones.map(b => [b.id, p])));
+    const scheduled = authoredBones.filter(b => !b.repeatEffect && (isEmitter(b) || b.kind === 'presetInstance'));
     function expandLoops(seeds, onInstance, errorId) {
       const loopQueue = seeds.map(b => attachedLoop(b) || b)
         .filter(b => b.kind === 'loop' && b.loopTemplate).reverse();
       while (loopQueue.length && !overflow) {
-        const loop = loopQueue.pop();
+        let loop = loopQueue.pop();
+        const placedHost = loop.effectHost;
+        const placement = placedHost?.presetSourcePlacement;
+        if (placement) {
+          const local = attachedLoop({ ...placement.source, id: placedHost.id });
+          loop = { ...local, loopRoot: loop.loopRoot };
+        }
+        const placeChild = child => {
+          if (!placement) return child;
+          const placed = instantiatePresetBone(child, placement.origin, placement.angle,
+            child.time + placement.timeOffset, child.id);
+          if (hasPoseParent(placedHost)) placed.outerBindingHost = placedHost;
+          return placed;
+        };
         const loopRoot = loop.loopRoot ?? loop.id;
         try {
           if (loop.sequence) {
@@ -3435,7 +3876,11 @@ import { composer } from './composer.js';
             const count = loop.sequence.count * loop.sequence.waves;
             if (steps + count > EMISSION_LIMIT) throw Error(msg('循环和发射事件合计超过 ') + EMISSION_LIMIT + msg(' 个。'));
             steps += count;
-            const children = Array.from({ length: count }, (_, k) => ({ ...make(k), id: 'sq_' + loop.id + '_' + k, loopRoot }));
+            const children = Array.from({ length: count }, (_, k) => {
+              const child = { ...make(k), id: 'sq_' + loop.id + '_' + k, loopRoot };
+              presetAnimation.transform(child, loop.effectHost, sampled => compileSequence(sampled, loop.sequence, sequenceApi)(k));
+              return placeChild(child);
+            });
             for (const child of children) onInstance(child);
             continue;
           }
@@ -3468,14 +3913,16 @@ import { composer } from './composer.js';
               const rotated = rotatePoint(pivot.x, pivot.y, child.angle);
               child.loopWallTransform = { x: child.x - rotated.x, y: child.y - rotated.y, angle: child.angle };
             }
-            if (child.kind === 'loop' || child.repeatEffect) loopQueue.push(attachedLoop(child) || child);
-            else if (child.kind !== 'parent') onInstance(child);
+            const placed = placeChild(child);
+            if (placed.kind === 'loop' || placed.repeatEffect) loopQueue.push(attachedLoop(placed) || placed);
+            else if (placed.kind !== 'parent') onInstance(placed);
           }
         } catch (error) { errors.set(errorId ?? loopRoot, error.message); }
       }
     }
     loopSpans.clear();
-    expandLoops(state.bones, child => {
+    expandLoops(authoredBones, child => {
+      child = creationHost(child);
       roots.set(child.id, child);
       if (isEmitter(child) || child.kind === 'presetInstance') scheduled.push(child);
       else bones.push(child);
@@ -3484,6 +3931,57 @@ import { composer } from './composer.js';
       if (overflow) break;
       if (root.emitTemplate) continue;
       const presetRoot = root.kind === 'presetInstance';
+      const resolved = new Map();
+      const sourcesFor = preset => {
+        if (resolved.has(preset.id)) return resolved.get(preset.id);
+        const own = presetRoot && preset.id === root.presetId;
+        if (own) presetAnimation.validate(root);
+        const resolve = presetParameters.compile(preset);
+        const sources = resolve(own ? presetAnimation.evaluate(root, root.time) : undefined);
+        resolved.set(preset.id, sources);
+        if (own && presetAnimation.animated(root)) {
+          let sampledTime, sampledBones;
+          const sample = time => {
+            if (sampledTime !== time) {
+              sampledBones = resolve(presetAnimation.evaluate(root, time));
+              sampledTime = time;
+            }
+            return sampledBones;
+          };
+          for (const [i, source] of sources.entries()) {
+            // Do not register the authored object when resolve had no bindings.
+            if (source === preset.bones[i]) continue;
+            presetAnimation.register(source, time => sample(time)[i], error => errors.set(root.id, error.message));
+          }
+        }
+        return sources;
+      };
+      const parameterSource = bone => {
+        const owner = presetOwners.get(bone?.id);
+        return owner ? sourcesFor(owner).find(b => b.id === bone.id) : bone;
+      };
+      let rules;
+      try {
+        if (presetRoot && presetById(root.presetId)) sourcesFor(presetById(root.presetId));
+        // Validate dependencies before expanding so invalid bindings never produce a partial pattern.
+        const pending = [presetRoot ? 'preset:' + root.presetId : root.emitTarget], checked = new Set();
+        while (pending.length) {
+          const target = pending.pop();
+          if (checked.has(target)) continue;
+          checked.add(target);
+          const preset = presetById(presetTargetId(target));
+          const child = emitters.get(emitterTargetId(target));
+          const templates = preset ? sourcesFor(preset) : child ? [parameterSource(child)] : [];
+          for (const bone of objectTemplates(templates)) if (isEmitter(bone)) pending.push(bone.emitTarget);
+        }
+        rules = periodicPlans(root);
+      } catch (error) { errors.set(root.id, error.message); continue; }
+      const reflect = presetMirror(presetRoot && !!root.mirrorX, presetRoot && !!root.mirrorY,
+        boneDefinitions, id => parameterSource(sourceById.get(id)));
+      const mirror = source => {
+        const result = reflect(source);
+        return presetAnimation.transform(result, source, sample => reflect(sample));
+      };
       const target = presetRoot ? 'preset:' + root.presetId : root.emitTarget;
       if (wouldCycle(root, target, emitters)) {
         errors.set(root.id, msg('发射器存在循环引用。'));
@@ -3491,8 +3989,10 @@ import { composer } from './composer.js';
       }
       const seed = { emitter: root, time: root.time, x: root.x, y: root.y, angle: 0, path: '', index: 0,
         scopes: [{ overrides: root.emitOverrides, prefix: 0, angle: 0 }] };
-      const stack = [presetRoot ? { ...seed, emitter: { ...root, kind: 'emitter', emitTarget: target,
-        emitOffset: 0, emitPhase: 0, emitInterval: 1, emitCount: 1, duration: -1 } } : seed];
+      if (rules) periodic.push(...rules);
+      const stack = rules ? [...rules[0].skip].map(index => ({ ...seed, index, single: true })) :
+        [presetRoot ? { ...seed, emitter: { ...root, kind: 'emitter', emitTarget: target,
+          emitOffset: 0, emitPhase: 0, emitInterval: 1, emitCount: 1, duration: -1 } } : seed];
       while (stack.length) {
         const job = stack.pop();
         if (job.presetBone) {
@@ -3535,7 +4035,7 @@ import { composer } from './composer.js';
         }
         const { emitter, index } = job;
         const first = firstEmissionFrame(emitter);
-        const count = scheduledEmissionCount(emitter, first);
+        const count = scheduledEmissionCount(emitter, first, job.time);
         if (index >= count) continue;
         if (++steps > EMISSION_LIMIT) {
           overflow = true;
@@ -3543,7 +4043,7 @@ import { composer } from './composer.js';
           break;
         }
         const targetId = emitterTargetId(emitter.emitTarget);
-        const child = targetId === null ? null : emitters.get(targetId);
+        const child = targetId === null ? null : mirror(parameterSource(emitters.get(targetId)));
         if (targetId !== null && !child) {
           errors.set(root.id, msg('目标发射器已删除。'));
           break;
@@ -3562,7 +4062,7 @@ import { composer } from './composer.js';
           x = pose.x; y = pose.y; angle = -pose.angle;
         }
         const path = job.path ? job.path + '.' + index : String(index);
-        if (index + 1 < count) stack.push({ ...job, index: index + 1 });
+        if (!job.single && index + 1 < count) stack.push({ ...job, index: index + 1 });
         const preset = presetById(presetTargetId(emitter.emitTarget));
         if (emitter.emitTarget?.startsWith('preset:')) {
           if (!preset) {
@@ -3572,14 +4072,15 @@ import { composer } from './composer.js';
           // 先建立整份预设的实例映射，再解析预设内部的父子关系。
           const instances = new Map();
           const jobs = [];
-          for (const [i, source] of preset.bones.entries()) {
+          for (const [i, original] of sourcesFor(preset).entries()) {
+            const childPath = path + '.' + i;
+            const source = seedCreationHost(mirror(original), 'em_' + root.id + '_p_' + childPath.replaceAll('.', '_'), time + original.time);
             if (isEmitter(source) && source.emitTemplate) continue;
             if (++steps > EMISSION_LIMIT || !Number.isSafeInteger(time + source.time)) {
               overflow = true;
               errors.set(root.id, msg('预设发射事件过多或生成帧超出范围。'));
               break;
             }
-            const childPath = path + '.' + i;
             const instance = instantiatePresetBone(source, { x, y }, angle, time + source.time,
               'em_' + root.id + '_p_' + childPath.replaceAll('.', '_'));
             instances.set(source.id, instance);
@@ -3620,8 +4121,9 @@ import { composer } from './composer.js';
           else stack.push(...jobs.reverse());
           continue;
         }
-        const kind = child ? 'emitter' :
-          (Object.hasOwn(BONE_MODES, emitter.emitTarget) ? emitter.emitTarget : 'normal');
+        const defaultSource = child ? null : mirror(makeBone(0, 0,
+          Object.hasOwn(BONE_MODES, emitter.emitTarget) ? emitter.emitTarget : 'normal', 'em_' + root.id + '_' + steps));
+        const kind = child ? 'emitter' : defaultSource.kind;
         const stored = root.emitOverrides?.[path];
         const override = stored?.kind === kind && !stored.local ? stored : null;
         const authored = job.scopes.map((scope) =>
@@ -3645,7 +4147,7 @@ import { composer } from './composer.js';
           }) : job.scopes;
           stack.push({ emitter: instance, time, x: x + offset.x, y: y + offset.y, angle, path, scopes, index: 0 });
         } else {
-          shot.emissionBase = Object.assign(makeBone(x, y, kind, 'em_' + root.id + '_' + steps), { x, y });
+          shot.emissionBase = { ...defaultSource, x, y };
           const bone = emissionHost(shot, override?.values);
           bone.tws = emissionTweens(bone, override?.tws);
           if (authored) {
@@ -3691,7 +4193,7 @@ import { composer } from './composer.js';
       if (parent?.loopRoot != null && roots.get(parent.loopRoot)?.repeatEffect) {
         presetInstances.get(parent.loopRoot)?.push(bone);
       }
-      if (parent?.kind === 'presetInstance' && parent.mods?.length && supportsPresetPose(bone)) {
+      if (parent?.kind === 'presetInstance' && parent.mods?.some(mod => ['x','y','angle'].includes(mod.prop)) && supportsPresetPose(bone)) {
         bone.presetModHost = parent;
       }
     }
@@ -3721,7 +4223,7 @@ import { composer } from './composer.js';
       if (Number.isSafeInteger(offset)) cue.time = Math.max(0, cue.time + offset);
     }
     const attacks = new Map();
-    for (const host of state.bones) {
+    for (const host of authoredBones) {
       if (host.kind !== 'attack') continue;
       try {
         const plan = attackPlan(host);
@@ -3732,7 +4234,8 @@ import { composer } from './composer.js';
         attacks.set(host.id, plan);
       } catch (error) { errors.set(host.id, error.message); }
     }
-    emissionCache = { bones, shots, errors, presetInstances, soulCues, attacks, steps };
+    for (const [host, message] of creationErrors) errors.set(host.id, message);
+    emissionCache = { bones, shots, periodic, errors, presetInstances, soulCues, attacks, steps };
     return emissionCache;
   }
 
@@ -3781,8 +4284,12 @@ import { composer } from './composer.js';
   function placeObject(p, kind, time, asset) {
     pushUndo();
     const b = makeBone(p.x, p.y, kind, nextId++);
+    if (isBoardLayer(b)) {
+      b.boardDepth = state.bones.reduce((d,item) => isBoardLayer(item) ? Math.min(d,item.boardDepth-1) : d, -1);
+    }
     if (!specialKinds.has(kind)) b.duration = 60;
-    if (asset) {
+    if (asset && kind === 'bullet') assignBulletImage(b, asset);
+    else if (asset) {
       b.assetId = asset.id;
       b.assetName = asset.name;
       b.gmlAsset = asset.name.replace(/\.[^.]+$/, '');
@@ -3797,6 +4304,16 @@ import { composer } from './composer.js';
     renderAll();
     save();
   }
+
+  $('layer-mode').addEventListener('click', e => {
+    const kind=e.target.dataset.layer;
+    if (!['boardAdd','boardCut'].includes(kind)) return;
+    const layers=state.bones.filter(b=>selected.has(b.id) && isBoardLayer(b) && b.kind!==kind);
+    if (!layers.length) return;
+    pushUndo();
+    for (const b of layers) b.kind=kind;
+    renderAll(); save();
+  });
 
   function startPlacement(mode) {
     if (playing) setPlaying(false);
@@ -3830,6 +4347,7 @@ import { composer } from './composer.js';
   /* 内置资源按类型分组，保留虚拟路径供本地资源库引用。 */
   const RESOURCE_FOLDERS = [
     { path: 'objects', name: '内置对象' },
+    { path: 'objects/boards', name: '战斗框' },
     { path: 'objects/bones', name: '骨头' },
     { path: 'objects/bones/basic', name: '普通' },
     { path: 'objects/bones/edges', name: '贴边' },
@@ -3847,14 +4365,16 @@ import { composer } from './composer.js';
     ['objects/bones/groups', ['pairH', 'pairV']],
     ['objects/bones/special', ['circle', 'solid', 'arrow']],
     ['objects/emitter', ['emitter']],
+    ['objects/boards', ['boardAdd','boardCut']],
     ['objects/souls', [...soulKinds, 'soulGravity']],
     ['objects/patterns', ['boneWall', 'roundWall', 'guardArrow', 'blaster', 'platform']],
     ['objects/groups', ['parent']]
   ];
-  const openResourceFolders = new Set(['objects', 'objects/bones', 'objects/bones/basic', 'objects/emitter', 'objects/groups']);
+  const openResourceFolders = new Set(['objects', 'objects/bones', 'objects/bones/basic', 'objects/emitter', 'objects/boards', 'objects/groups']);
   const knownAssetFolders = new Set();
   let activeResourceFolder = 'imports';
   let resourceEntries = [];
+  const imagesById = new Map(), imagesByName = new Map();
   let resourceDatabase;
 
   function libraryRequest(mode, action) {
@@ -3877,13 +4397,21 @@ import { composer } from './composer.js';
   async function reloadLibrary() {
     try {
       resourceEntries = await libraryRequest('readonly', (store) => store.getAll());
+      imagesById.clear();
+      imagesByName.clear();
       for (const entry of resourceEntries) {
+        if (isImageAsset(entry)) {
+          imagesById.set(entry.id, entry);
+          // Only relink by filename when there is exactly one candidate.
+          imagesByName.set(entry.name, imagesByName.has(entry.name) ? null : entry);
+        }
         if (entry.kind !== 'file' || !entry.folder.startsWith('imports/') || knownAssetFolders.has(entry.folder)) continue;
         knownAssetFolders.add(entry.folder);
         openResourceFolders.add(entry.folder);
       }
       renderResources();
-      if (state.bones.some(isMediaObject)) draw();
+      syncBulletImage(primaryBone());
+      draw();
     } catch {
       $('resource-message').textContent = msg('无法访问本地资源库。');
     }
@@ -4004,6 +4532,85 @@ import { composer } from './composer.js';
     return textureImages.get(asset.id);
   }
 
+  function isImageAsset(asset) {
+    return asset?.kind === 'file' && resourcePreviewMime(asset.name, asset.blob.type).startsWith('image/');
+  }
+
+  function boundImage(b) {
+    return imagesById.get(b.assetId) || imagesByName.get(b.assetName || (b.gmlAsset && b.gmlAsset + '.png'));
+  }
+
+  function refreshBulletImage() {
+    syncBulletImage(primaryBone());
+    draw();
+  }
+
+  function imageEntry(asset) {
+    return spriteEntry(asset, typedMediaBlob, refreshBulletImage);
+  }
+
+  function bulletSprite(b) {
+    const asset = boundImage(b);
+    return asset && imageEntry(asset).sprite;
+  }
+
+  function bulletBounds(v, opaque = false) {
+    return spriteRect(bulletSprite(v.src), animatedField(v.src, 'scaleX', v.dt), animatedField(v.src, 'scaleY', v.dt), opaque);
+  }
+
+  function bulletImageName(asset) {
+    return 'spr_uteu_' + suggestName(asset.name.replace(/\.[^.]+$/, '')) + '_' + asset.id.slice(5, 13);
+  }
+
+  function assignBulletImage(b, asset) {
+    if (!asset) {
+      delete b.assetId; delete b.assetName; delete b.gmlAsset;
+      return;
+    }
+    // Keep manual sprite names and preserve the project reference when relinking.
+    const oldAsset = imagesById.get(b.assetId);
+    const keepName = b.gmlAsset && b.gmlAsset !== 'spr_default' &&
+      (!oldAsset || asset.id === oldAsset.id || b.gmlAsset !== bulletImageName(oldAsset));
+    const name = keepName ? b.gmlAsset : bulletImageName(asset);
+    Object.assign(b, { assetId: asset.id, assetName: asset.name, gmlAsset: name });
+  }
+
+  function syncBulletImage(b) {
+    const panel = $('bullet-sprite');
+    panel.hidden = b?.kind !== 'bullet';
+    if (panel.hidden) return;
+    const input = $('bullet-image');
+    if (input.assets !== resourceEntries || input.lang !== document.documentElement.lang) {
+      input.assets = resourceEntries;
+      input.lang = document.documentElement.lang;
+      const options = [...imagesById.values()].map(a => {
+        const label = a.diskName || a.name;
+        return new Option(imagesByName.get(a.name) ? label : label + ' · ' + a.id.slice(5, 13), a.id);
+      });
+      input.replaceChildren(new Option(msg('默认或按名称引用'), ''), ...options);
+    }
+    const linked = !!(b.assetId || b.assetName);
+    const asset = linked && boundImage(b);
+    input.value = asset?.id || '';
+    $('bullet-reset').disabled = !linked && (!b.gmlAsset || b.gmlAsset === 'spr_default');
+    const entry = asset && imageEntry(asset);
+    const sprite = entry?.sprite;
+    const info = $('bullet-image-info');
+    const missing = linked && (!asset || entry.failed);
+    info.classList.toggle('warn', missing);
+    info.textContent = missing ? msg('请重新绑定弹幕贴图') + ' · ' + (b.assetName || b.gmlAsset) :
+      sprite ? sprite.width + ' × ' + sprite.height + ' px · ' + asset.name : msg('可拖入图片或从资源库选择');
+    const icon = $('bullet-thumbnail').getContext('2d');
+    icon.clearRect(0, 0, 44, 44);
+    icon.imageSmoothingEnabled = false;
+    if (sprite) {
+      const scale = 40 / Math.max(sprite.width, sprite.height), w = sprite.width * scale, h = sprite.height * scale;
+      icon.drawImage(sprite.canvas, (44 - w) / 2, (44 - h) / 2, w, h);
+    } else if (!linked) {
+      icon.fillStyle = '#fff'; icon.fillRect(17, 17, 10, 10);
+    }
+  }
+
   function previewResource(asset) {
     const type = resourcePreviewMime(asset.name, asset.blob.type);
     if (!type) {
@@ -4025,6 +4632,7 @@ import { composer } from './composer.js';
       message.hidden = false;
     });
     $('resource-preview-title').textContent = asset.name;
+    $('resource-make-bullet').hidden = !isImageAsset(asset);
     $('resource-preview-content').replaceChildren(media);
     media.src = previewUrl;
     resourcePreview.showModal();
@@ -4072,6 +4680,10 @@ import { composer } from './composer.js';
         entry.dataset.kind = kind;
         entry.draggable = true;
         entry.textContent = OBJECT_LABELS[kind];
+        if (path === 'objects/boards') {
+          entry.textContent = msg(kind === 'boardAdd' ? '＋ 加框' : '− 减框');
+          entry.title = msg(kind === 'boardAdd' ? '在当前帧扩大灵魂活动范围' : '在当前帧挖去一块活动区域');
+        }
         entry.setAttribute('aria-pressed', String(resourceKind === kind));
         elements.get(path).append(entry);
       }
@@ -4084,7 +4696,8 @@ import { composer } from './composer.js';
       entry.textContent = asset.name;
       const type = resourcePreviewMime(asset.name, asset.blob.type);
       entry.draggable = !!type;
-      entry.title = type ? msg('点击预览，拖到画布或时间轴创建对象') : msg('下载已导入的资源');
+      entry.title = isImageAsset(asset) ? msg('点击预览或新建弹幕，按住 Shift 拖出可放置通用弹幕') :
+        type ? msg('点击预览，拖到画布或时间轴创建对象') : msg('下载已导入的资源');
       (elements.get(asset.folder) || elements.get('imports')).append(entry);
     }
   }
@@ -4127,31 +4740,52 @@ import { composer } from './composer.js';
     const item = e.target.closest('.resource-entry');
     if (!item?.draggable || !e.dataTransfer) return;
     finishPlacement(null);
+    if (isBoardLayer(item.dataset)) {
+      if (playing) setPlaying(false);
+      placement = { mode: 'drop', kind: item.dataset.kind };
+      placementPoint = null;
+    }
     e.dataTransfer.effectAllowed = 'copy';
     if (item.dataset.kind) e.dataTransfer.setData(resourceDragType, item.dataset.kind);
     else e.dataTransfer.setData(mediaDragType, item.dataset.asset);
   });
 
   function registerResourceDrop(zone, apply, acceptMedia = false) {
-    function clear() { zone.classList.remove('resource-drop'); }
+    function clear() {
+      zone.classList.remove('resource-drop');
+      if (zone === cv && placement?.mode === 'drop' && placementPoint) {
+        placementPoint = null;
+        draw();
+      }
+    }
     zone.addEventListener('dragover', function (e) {
       const types = e.dataTransfer?.types;
       if (!types?.includes(resourceDragType) && !(acceptMedia && types?.includes(mediaDragType))) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
       zone.classList.add('resource-drop');
+      if (zone === cv && placement?.mode === 'drop') {
+        placementPoint = toGame(e);
+        canvasSnap = e.ctrlKey;
+        draw();
+        canvasSnap = false;
+      }
     });
     zone.addEventListener('dragleave', function (e) {
       if (!zone.contains(e.relatedTarget)) clear();
     });
-    zone.addEventListener('drop', function (e) {
+    zone.addEventListener('drop', async function (e) {
       clear();
+      if (placement?.mode === 'drop') finishPlacement(null);
       if (acceptMedia && e.dataTransfer?.types.includes(mediaDragType)) {
         e.preventDefault();
         const asset = resourceEntries.find((entry) => entry.id === e.dataTransfer.getData(mediaDragType));
         if (asset) {
           const type = resourcePreviewMime(asset.name, asset.blob.type);
-          if (type) apply(type.startsWith('audio/') ? 'audio' : 'texture', e, asset);
+          if (!type) return;
+          const kind = type.startsWith('audio/') ? 'audio' : e.shiftKey ? 'bullet' : 'texture';
+          if (kind === 'bullet' && !await imageEntry(asset).ready) { invalidBulletImage(); return; }
+          apply(kind, e, asset);
         }
         return;
       }
@@ -4163,6 +4797,9 @@ import { composer } from './composer.js';
     document.addEventListener('dragend', clear);
   }
 
+  document.addEventListener('dragend', () => {
+    if (placement?.mode === 'drop') finishPlacement(null);
+  });
   registerResourceDrop(cv, function (kind, e, asset) {
     if (playing) setPlaying(false);
     canvasSnap = e.ctrlKey;
@@ -4221,8 +4858,8 @@ import { composer } from './composer.js';
     return name || fallback;
   }
 
-  async function importResourceFiles(files) {
-    if (!files.length) return;
+  async function importResourceFiles(files, bulletOnly = false) {
+    if (!files.length) return [];
     const project = assetPathSegment($('export-name').value.trim().replace(/\.json$/i, ''), 'bone_layout');
     const folder = 'imports/' + project;
     const entries = [];
@@ -4230,9 +4867,15 @@ import { composer } from './composer.js';
     const useDisk = desktop.available;
     for (const file of files) {
       try {
-        const diskName = useDisk ? await desktop.storeAsset(project, assetPathSegment(file.name, 'resource', 155), file) : null;
-        entries.push({ id: 'file:' + crypto.randomUUID(), kind: 'file', folder, name: file.name, blob: file, diskName });
-      } catch {
+        const entry = { id: 'file:' + crypto.randomUUID(), kind: 'file', folder, name: file.name, blob: file };
+        if (bulletOnly) {
+          if (file.size > 32 * 1024 * 1024) throw Error(msg('单个文件不能超过 32 MiB'));
+          if (!isImageAsset(entry) || !await imageEntry(entry).ready) { invalidBulletImage(); return []; }
+        }
+        entry.diskName = useDisk ? await desktop.storeAsset(project, assetPathSegment(file.name, 'resource', 155), file) : null;
+        entries.push(entry);
+      } catch (error) {
+        if (bulletOnly) { notify(error.message, true); return []; }
         failures++;
       }
     }
@@ -4250,12 +4893,69 @@ import { composer } from './composer.js';
 
       $('resource-message').textContent = msg('已导入 ') + entries.length + msg(' 个文件到 ') + location +
         (failures ? '，' + failures + msg(' 个文件写入失败。') : '。');
+      return entries;
     } catch {
       $('resource-message').textContent = msg('无法更新本地资源列表。');
+      if (bulletOnly) notify($('resource-message').textContent, true);
+      return [];
     }
   }
 
   const resourcePanel = $('resources');
+  function invalidBulletImage() {
+    notify(msg('请选择一张可读取且非全透明的图片（最多 1677 万像素）。'), true);
+  }
+
+  async function changeBulletImage(asset, file) {
+    const targets = state.bones.filter(b => selected.has(b.id) && b.kind === 'bullet');
+    if (!targets.length) return;
+    if (file) {
+      [asset] = await importResourceFiles([file], true);
+      if (!asset) return;
+    } else if (asset !== null && (!isImageAsset(asset) || !await imageEntry(asset).ready)) {
+      syncBulletImage(primaryBone());
+      invalidBulletImage();
+      return;
+    }
+    if (!targets.every(b => state.bones.includes(b) && selected.has(b.id))) return;
+    pushUndo();
+    for (const b of targets) assignBulletImage(b, asset);
+    renderAll(); save();
+  }
+
+  $('bullet-import').onclick = () => $('bullet-file').click();
+  $('bullet-file').onchange = function () {
+    const file = this.files[0];
+    this.value = '';
+    if (file) changeBulletImage(null, file);
+  };
+  $('bullet-reset').onclick = () => changeBulletImage(null);
+  $('bullet-image').onchange = function () {
+    changeBulletImage(this.value ? imagesById.get(this.value) : null);
+  };
+  const bulletDrop = $('bullet-sprite');
+  registerResourceDrop(bulletDrop, (_, e, asset) => { if (asset) changeBulletImage(asset); }, true);
+  bulletDrop.ondragover = e => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    bulletDrop.classList.add('resource-drop');
+  };
+  bulletDrop.ondrop = e => {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    if (e.dataTransfer.files.length === 1) changeBulletImage(null, e.dataTransfer.files[0]);
+    else invalidBulletImage();
+  };
+  $('resource-make-bullet').onclick = async () => {
+    const asset = previewAsset;
+    if (!isImageAsset(asset) || !await imageEntry(asset).ready) { invalidBulletImage(); return; }
+    if (asset !== previewAsset) return;
+    resourcePreview.close();
+    if (playing) setPlaying(false);
+    placeObject(boardView(), 'bullet', curTime, asset);
+    tlReveal(primaryBone().id);
+  };
+
   resourcePanel.addEventListener('dragover', function (event) {
     if (!event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
@@ -4295,6 +4995,11 @@ import { composer } from './composer.js';
       delete child.parentBinding;
     }
     state.bones = state.bones.filter((b) => !isSelectedForDeletion(b));
+    if (presetsView && state.parameterBindings) {
+      const remaining = new Set(state.bones.map(b => b.id));
+      state.parameterBindings = state.parameterBindings.filter(binding => binding.objectId === '*' || remaining.has(binding.objectId));
+    }
+    if (selected.has(state.camera.target)) state.camera.target = '';
     selected = new Set(state.bones.filter((b) => selected.has(b.id)).map((b) => b.id));
     renderAll();
     save();
@@ -4311,7 +5016,7 @@ import { composer } from './composer.js';
     const host = twqHost();
     if (!host) return;
     const tweens = structuredClone(copiedTweens).filter(tween => twPropAllowed(host, tween.prop) &&
-      (tween.type !== 'CUSTOM' || customAllowed(host, tween.prop)));
+      (!isCustom(tween.type) || customAllowed(host, tween.prop)));
     if (!tweens.length) return;
     pushUndo();
     const origin = Math.min(...tweens.map(tween => twSpan(tween).s));
@@ -4442,6 +5147,15 @@ import { composer } from './composer.js';
     });
   }
   $('scene-board').addEventListener('click', function () { selectBoardInspector('board'); });
+  function selectCameraInspector() {
+    boardSelected = false;
+    twSel = modSel = null;
+    selectSingle('camera');
+    openInspector('properties');
+    renderAll();
+    document.querySelector('.inspector-body').scrollTop = 0;
+  }
+  $('scene-camera').addEventListener('click', selectCameraInspector);
   /* 灵魂按钮：选中当前灵魂（位置缓动在灵魂轨下方的缓动子轨里编辑），没有灵魂时用默认红色灵魂 */
   $('scene-soul').addEventListener('click', function () {
     const seeded = soulAtTime(curTime) === fallbackSoul && ensureDefaultSoul();
@@ -4582,9 +5296,7 @@ import { composer } from './composer.js';
     for (const button of list.querySelectorAll('[data-preset-id]')) {
       button.setAttribute('aria-pressed', String(Number(button.dataset.presetId) === active?.id));
     }
-    $('preset-place').disabled = !active?.bones.length;
-    $('preset-save').disabled = !active;
-    $('preset-delete').disabled = !active;
+    $('quick-save').title = (presetsView ? msg('保存预设') : msg('保存项目 JSON')) + ' · Ctrl+S';
     $('preset-name').disabled = $('preset-group').disabled = !active;
     setVal('preset-name', active?.name ?? '');
     setVal('preset-group', active ? presetGroup(active) : '');
@@ -4613,7 +5325,7 @@ import { composer } from './composer.js';
       alert(msg('此预设仍被 ') + refs.map(emitterLabel).join('、') + msg(' 引用。请先更改它们的发射对象。'));
       return;
     }
-    if (!confirm(msg('删除预设「') + label + '」？')) return;
+    if (!confirm(msg('删除预设「{name}」？').replace('{name}', () => label))) return;
     if (playing) setPlaying(false);
     pushUndo();
     presetLibrary = presetLibrary.filter((item) => item.id !== id);
@@ -4639,7 +5351,7 @@ import { composer } from './composer.js';
 
   /* 重命名分组：把该分组下所有预设的 group 改成新名字（改成已有分组名即为合并） */
   function renamePresetGroup(group) {
-    const name = prompt(msg('重命名分组「') + group + '」', group);
+    const name = prompt(msg('重命名分组「{name}」').replace('{name}', () => group), group);
     if (name == null) return;
     const next = name.trim();
     pushUndo();
@@ -4781,14 +5493,11 @@ import { composer } from './composer.js';
     pushUndo();
     const preset = newPresetData();
     choosePreset(preset.id);
+    if (!presetsView) switchWorkspace(true);
     renderAll();
     save();
   }
   $('preset-add').addEventListener('click', addPreset);
-  $('preset-delete').addEventListener('click', function () {
-    const preset = presetById(presetId) || presetLibrary[0];
-    if (preset) deletePreset(preset.id);
-  });
   $('preset-manage').addEventListener('click', function () {
     renderPresetManager();
     $('preset-manager').showModal();
@@ -4844,10 +5553,17 @@ import { composer } from './composer.js';
   function placePresetInstance(preset, position, time = Math.round(curTime)) {
     if (!preset?.bones.length) return;
     if (presetsView) return;
+    try {
+      presetParameters.resolve(preset);
+    } catch (error) { $('preset-message').textContent = error.message; return; }
+    $('preset-message').textContent = '';
     pushUndo();
     if (playing) setPlaying(false);
     const instance = makeBone(position.x, position.y, 'presetInstance', nextId++);
     instance.presetId = preset.id;
+    instance.angle = normAngle($('preset-place-angle').valueAsNumber || 0);
+    instance.mirrorX = +$('preset-place-mirror-x').checked;
+    instance.mirrorY = +$('preset-place-mirror-y').checked;
     instance.time = clamp(time, 0, timelineTotal());
     state.bones.push(instance);
     selected = new Set([instance.id]);
@@ -4857,12 +5573,6 @@ import { composer } from './composer.js';
     renderAll();
     save();
   }
-
-  $('preset-place').addEventListener('click', function () {
-    const preset = presetById(presetId) || presetLibrary[0];
-    if (presetsView) switchWorkspace(false);
-    placePresetInstance(preset, state.board);
-  });
 
   function registerPresetInstanceDrop(zone, placement) {
     zone.addEventListener('dragover', (e) => {
@@ -4932,6 +5642,12 @@ import { composer } from './composer.js';
       Number.isSafeInteger(value) && value >= min && value <= max;
     const invalid = () => { throw new Error(project ? msg('项目包含无效的战斗框、对象、缓动或引用。') : msg('预设文件格式无效。')); };
     function readObjectMetadata(bone, entry) {
+      if (entry.presetValues !== undefined) {
+        if (bone.kind !== 'presetInstance' || !isObject(entry.presetValues) ||
+            Object.keys(entry.presetValues).length > 64 || !Object.entries(entry.presetValues).every(([key, value]) =>
+              /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(key) && Number.isFinite(value))) invalid();
+        bone.presetValues = { ...entry.presetValues };
+      }
       if (bone.kind === 'attack') {
         if (!project || entry.parentBinding || entry.repeatEffect || entry.timelineCut != null) invalid();
         bone.attack = readAttack(entry.attack);
@@ -5014,11 +5730,13 @@ import { composer } from './composer.js';
           !isIntegerIn(t.delay, 0) || !TWQ_TYPES.includes(t.type) || !TWQ_EASES.includes(t.ease)) invalid();
         const { prop, from, to, dur, delay, type, ease } = t;
         const tween = { prop, from, to, dur, delay, type, ease };
-        if (type === 'CUSTOM' && Array.isArray(t.bez)) tween.bez = t.bez.slice(0, 4);
-        return tween;
+        if (type === 'POINTS' && (!validPoints(t.points) || t.smooth !== undefined && typeof t.smooth !== 'boolean')) invalid();
+        return Object.assign(tween, curveData(t));
       });
     }
 
+    const importedParameterProps = entry => presetAnimation.props(entry, data.workspaces?.find(w => w.id === entry.presetId)?.customParameters || [])
+      .map(([key]) => key);
     const emitterProps = boneTweenProps({ kind: 'emitter' }).map(([key]) => key);
     function readBone(entry) {
       if (!isObject(entry) || !isIntegerIn(entry.id, 1) ||
@@ -5037,16 +5755,26 @@ import { composer } from './composer.js';
           if (!Number.isFinite(value) && typeof value !== 'boolean') invalid();
           bone[key] = value;
         }
+        if (entry.kind === 'presetInstance' && ['mirrorX', 'mirrorY'].some(key =>
+          entry[key] !== undefined && ![0, 1, false, true].includes(entry[key]))) invalid();
         Object.assign(bone, { x: entry.x, y: entry.y, time: entry.time, duration: entry.duration });
-        bone.tws = readTweens(entry.tws, definition.tweenable).map(t => normalizeCustom(bone, t));
-        if (entry.mods) bone.mods = normalizedMods(entry, modHostProps(bone));
+        if (isBoardLayer(bone) && (!isIntegerIn(bone.boardShape,0,layerShapes.length-1) ||
+            !isIntegerIn(bone.sides,3,32) || !Number.isFinite(bone.boardDepth) || bone.duration < -1 ||
+            ['radiusX','radiusY','corner'].some(k=>!Number.isFinite(bone[k]) || bone[k]<1))) invalid();
+        if (isBoardLayer(bone) && entry.polygonPoints !== undefined) {
+          if (layerShape(bone) !== 'polygon' || !validPolygon(entry.polygonPoints, bone.sides)) invalid();
+          bone.polygonPoints = entry.polygonPoints;
+        }
+        const props = entry.kind === 'presetInstance' ? importedParameterProps(entry) : definition.tweenable;
+        bone.tws = readTweens(entry.tws, props).map(t => entry.kind === 'presetInstance' ? t : normalizeCustom(bone, t));
+        if (entry.mods) bone.mods = normalizedMods(entry, [...modHostProps(bone), ...(entry.kind === 'presetInstance' ? props : [])]);
         for (const [key, props] of [['savedLengthTweens', PAIR_LENGTH_KEYS], ['savedGapTweens', ['gapPosition']]]) {
           if (entry[key] !== undefined) bone[key] = readTweens(entry[key], props);
         }
         return readObjectMetadata(bone, entry);
       }
       if (!isIntegerIn(entry.duration, -1) || !isIntegerIn(entry.emitInterval, 1) ||
-        !isIntegerIn(entry.emitCount, 1, EMISSION_LIMIT) || !isIntegerIn(entry.emitOffset, 0) ||
+        (entry.emitCount !== -1 && !isIntegerIn(entry.emitCount, 1, EMISSION_LIMIT)) || !isIntegerIn(entry.emitOffset, 0) ||
         (entry.emitPhase !== undefined && !isIntegerIn(entry.emitPhase, 0, entry.emitInterval - 1)) ||
         typeof entry.emitTarget !== 'string') invalid();
       const emitter = makeBone(entry.x, entry.y, 'emitter', entry.id);
@@ -5060,6 +5788,7 @@ import { composer } from './composer.js';
       }
       emitter.emitTemplate = entry.emitTemplate === true;
       emitter.tws = readTweens(entry.tws, emitterProps).map(t => normalizeCustom(emitter, t));
+      if (entry.mods) emitter.mods = normalizedMods(entry, modHostProps(emitter));
       if (entry.emitOverrides !== undefined) {
         if (!isObject(entry.emitOverrides)) invalid();
         emitter.emitOverrides = Object.fromEntries(Object.entries(entry.emitOverrides).map(([path, override]) => {
@@ -5073,6 +5802,7 @@ import { composer } from './composer.js';
           if (kind === 'emitter') {
             for (const [key, min, max] of [['duration', -1], ['emitInterval', 1], ['emitCount', 1, EMISSION_LIMIT],
               ['emitOffset', 0], ['emitPhase', 0]]) {
+              if (key === 'emitCount' && values[key] === -1) continue;
               if (values[key] !== undefined && !isIntegerIn(values[key], min, max)) invalid();
             }
           }
@@ -5113,16 +5843,22 @@ import { composer } from './composer.js';
       }
       Object.assign(board, readShapes(entry.board, invalid));
       board.tws = readTweens(entry.board.tws, BOARD_PROPS).map(t => normalizeCustom(board, t, true));
-      if (entry.board.mods) board.mods = normalizedMods(entry.board, BOARD_PROPS);
+      if (entry.board.mods) board.mods = normalizedMods(entry.board, [...BOARD_PROPS, 'corner', 'sides']);
       if (entry.total !== undefined && !isIntegerIn(entry.total, 10, 60000)) invalid();
       const workspace = { id: entry.id, name: entry.name.slice(0, 60), board,
         bones: entry.bones.map(readBone), total: entry.total ?? DEFAULT_TIMELINE_TOTAL,
         soulHidden: entry.soulHidden === true, trackNames: readTrackNames(entry.trackNames), ...timelineAnnotations(entry) };
+      if (entry.customParameters !== undefined || entry.parameterBindings !== undefined) {
+        workspace.customParameters = presetParameters.definitions(entry.customParameters);
+        workspace.parameterBindings = presetParameters.bindingData({ parameterBindings: entry.parameterBindings });
+        // Keep invalidated associations editable when reopening a project or a saved preset.
+      }
       let camera = null;
       if (entry.camera !== undefined) {
         if (!isObject(entry.camera)) invalid();
         camera = defaultCamera();
         Object.assign(camera, cameraPoseData(entry.camera));
+        camera.target = entry.camera.target;
         camera.movable = entry.camera.movable !== false;
         if (entry.camera.tws !== undefined && !Array.isArray(entry.camera.tws)) invalid();
         camera.tws = readTweens(cameraTracks(entry.camera.tws), boneDefinitions.camera.tweenable);
@@ -5180,7 +5916,7 @@ import { composer } from './composer.js';
     return workspaces;
   }
 
-  $('preset-save').addEventListener('click', async function () {
+  async function savePreset() {
     const preset = presetById(presetId) || presetLibrary[0];
     if (!preset) return;
     const message = $('preset-message');
@@ -5215,10 +5951,14 @@ import { composer } from './composer.js';
       const data = { format: presetFileFormat, version: 2, workspaces: [...workspaces], dependencies: [...dependencies] };
       const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || msg('预设');
       message.textContent = await saveLibraryFile('presets', name + '.json', data);
+      notify(message.textContent);
+      flashStage('save');
+      playEditorSound('snd_save.wav');
     } catch (error) {
       message.textContent = error.message;
+      notify(error.message, true);
     }
-  });
+  }
   function addImportedPresets(workspaces) {
     const workspaceIds = new Map(workspaces.map((workspace) => [workspace.id, nextId++]));
     const bones = workspaces.flatMap((workspace) => workspace.bones);
@@ -5240,6 +5980,12 @@ import { composer } from './composer.js';
     }
     for (const workspace of workspaces) {
       workspace.id = workspaceIds.get(workspace.id);
+      for (const binding of workspace.parameterBindings || []) {
+        if (binding.objectId !== '*') binding.objectId = newIds.get(binding.objectId);
+        binding.expr = binding.expr.replace(/\bb(\d+)\./g, (ref, id) =>
+          newIds.has(Number(id)) ? 'b' + newIds.get(Number(id)) + '.' : ref);
+      }
+      if (Number.isSafeInteger(workspace.camera?.target)) workspace.camera.target = newIds.get(workspace.camera.target) ?? '';
       for (const host of [workspace.board, ...workspace.bones]) {
         for (const mod of host.mods || []) {
           if (mod.kind !== 'formula') continue;
@@ -5291,9 +6037,11 @@ import { composer } from './composer.js';
     interval.parentElement.firstChild.nodeValue = msg('周期 a（') + timeUnitLabel() + '）';
     phase.parentElement.firstChild.nodeValue = msg('余数 b（') + timeUnitLabel() + '）';
     setVal('emitter-count', b.emitCount);
+    $('emitter-unlimited').checked = b.emitCount === -1;
+    $('emitter-to-end').checked = b.duration === -1;
     const target = $('emitter-target');
     const items = Object.entries(OBJECT_LABELS).filter(([kind]) =>
-      !['emitter', 'texture', 'audio', 'camera', 'presetInstance', 'loop', 'parent', 'attack'].includes(kind));
+      !['emitter', 'texture', 'audio', 'camera', 'presetInstance', 'loop', 'parent', 'attack','boardAdd','boardCut'].includes(kind));
     const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
     for (const other of state.bones) {
       if (!isEmitter(other) || other === b || wouldCycle(b, 'emitter:' + other.id, project)) continue;
@@ -5365,11 +6113,26 @@ import { composer } from './composer.js';
     const first = firstEmissionFrame(b);
     const count = scheduledEmissionCount(b, first);
     const last = first + (count - 1) * b.emitInterval;
-    const shots = editableEmissionShots(b);
+    const schedule = emissionSchedule();
     const timing = count === 0 ? msg('首发帧已达到持续时间，实际发射 0 次。') :
       msg('首发 +') + timeText(first, b.time) + msg(' · 末次 +') + timeText(last, b.time) + msg(' · 实际发射 ') + count + msg(' 次');
-    $('emitter-status').textContent = emissionSchedule().errors.get(b.id) || timing;
-    $('edit-emissions').disabled = !shots.length;
+    $('emitter-status').textContent = schedule.errors.get(b.id) || (b.emitCount === -1 ? '∞ · ' + msg('本回合') + ' ' : '') + timing;
+    $('edit-emissions').disabled = !schedule.periodic.some(plan => plan.emitter === b) && !editableEmissionShots(b).length;
+  }
+
+  const previousLimits = new WeakMap();
+  for (const [id, key, fallback] of [['emitter-unlimited', 'emitCount', 10], ['emitter-to-end', 'duration', 60]]) {
+    $(id).addEventListener('change', function () {
+      const b = primaryBone();
+      if (!b || !isEmitter(b)) return;
+      pushUndo();
+      const limits = previousLimits.get(b) || {};
+      if (this.checked) limits[key] = b[key];
+      previousLimits.set(b, limits);
+      b[key] = this.checked ? -1 : limits[key] ?? fallback;
+      renderAll();
+      save();
+    });
   }
 
   for (const [id, key] of [['emitter-interval', 'emitInterval'], ['emitter-count', 'emitCount'], ['emitter-phase', 'emitPhase']]) {
@@ -5379,10 +6142,11 @@ import { composer } from './composer.js';
       if (!b || !isEmitter(b)) return;
       const value = key === 'emitCount' ? this.valueAsNumber : readTimeValue(this.value, b.time);
       const max = key === 'emitPhase' ? b.emitInterval - 1 : Infinity;
-      if (!this.checkValidity() || !Number.isSafeInteger(value) || value < (key === 'emitPhase' ? 0 : 1) || value > max) return;
+      if (!this.checkValidity() || !Number.isSafeInteger(value) || value > max ||
+          (value < (key === 'emitPhase' ? 0 : 1) && !(key === 'emitCount' && value === -1))) return;
       const updated = { ...b, [key]: value };
       if (key === 'emitInterval') updated.emitPhase = Math.min(emissionPhase(b), value - 1);
-      const last = firstEmissionFrame(updated) + (updated.emitCount - 1) * updated.emitInterval;
+      const last = firstEmissionFrame(updated) + Math.max(0, updated.emitCount - 1) * updated.emitInterval;
       if (!Number.isSafeInteger(last + 1)) return;
       Object.assign(b, updated);
       renderAll();
@@ -5396,7 +6160,7 @@ import { composer } from './composer.js';
   function setEmitterTarget(target) {
     const b = primaryBone();
     if (!b || !isEmitter(b) || b.emitTarget === target || wouldCycle(b, target)) return;
-    if (['texture', 'audio', 'camera', 'presetInstance'].includes(target)) return;
+    if (['texture', 'audio', 'camera', 'presetInstance','boardAdd','boardCut'].includes(target)) return;
     pushUndo();
     if (target === 'emitter') {
       const child = makeBone(b.x, b.y, 'emitter', nextId++);
@@ -5437,7 +6201,7 @@ import { composer } from './composer.js';
   const emitterDrop = $('emitter-target-drop');
   function setEmitterObject(source) {
     const emitter = primaryBone();
-    if (!source || !emitter || !isEmitter(emitter) || isSoul(source) || source.kind === 'camera') return;
+    if (!source || !emitter || !isEmitter(emitter) || isSoul(source) || isBoardLayer(source) || source.kind === 'camera') return;
     if (isEmitter(source)) { setEmitterTarget('emitter:' + source.id); return; }
     if (source.kind === 'presetInstance') { setEmitterTarget('preset:' + source.presetId); return; }
     const copy = structuredClone(source);
@@ -5457,7 +6221,8 @@ import { composer } from './composer.js';
   registerResourceDrop(emitterDrop, (kind, e, asset) => {
     if (!asset) { setEmitterTarget(kind); return; }
     const source = makeBone(0, 0, kind, 0);
-    Object.assign(source, { assetId: asset.id, assetName: asset.name, gmlAsset: asset.name.replace(/\.[^.]+$/, ''), name: asset.name });
+    if (kind === 'bullet') assignBulletImage(source, asset);
+    else Object.assign(source, { assetId: asset.id, assetName: asset.name, gmlAsset: asset.name.replace(/\.[^.]+$/, ''), name: asset.name });
     setEmitterObject(source);
   }, true);
   emitterDrop.addEventListener('dragover', (e) => {
@@ -5503,7 +6268,7 @@ import { composer } from './composer.js';
         ['duration', { label: msg('持续帧数（-1 为不限）'), type: 'integer', default: base.duration, minimum: -1 }],
         ['emitInterval', { label: msg('周期 a（帧）'), type: 'integer', default: base.emitInterval, minimum: 1 }],
         ['emitPhase', { label: msg('余数 b'), type: 'integer', default: emissionPhase(base), minimum: 0 }],
-        ['emitCount', { label: msg('发射次数'), type: 'integer', default: base.emitCount, minimum: 1, maximum: EMISSION_LIMIT }],
+        ['emitCount', { label: msg('发射次数（-1 为不限）'), type: 'integer', default: base.emitCount, minimum: -1, maximum: EMISSION_LIMIT }],
       ];
     }
     const mode = boneMode(shot);
@@ -5596,18 +6361,44 @@ import { composer } from './composer.js';
   $('edit-emissions').addEventListener('click', function () {
     const root = primaryBone();
     if (!root || !isEmitter(root)) return;
-    const shots = editableEmissionShots(root).sort((a, b) => a.time - b.time);
-    if (!shots.length) return;
+    const rules = emissionSchedule().periodic.filter(p => p.emitter === root);
+    const explicit = editableEmissionShots(root);
+    if (!rules.length && !explicit.length) return;
     if (playing) setPlaying(false);
-    emissionEditor = { template: !!root.emitTemplate, shots };
+    const size = Math.max(1, Math.floor(250 / Math.max(1, rules.length)));
+    const count = rules[0]?.count ?? 0;
+    const pages = Math.max(1, Math.ceil(count / size));
+    const page = $('emission-page');
+    $('emission-page-label').hidden = pages === 1;
+    page.replaceChildren(...Array.from({ length: pages }, (_, i) =>
+      new Option((i * size + 1) + ' – ' + Math.min(count, (i + 1) * size), i)));
+    page.value = String(rules.length ? clamp(Math.floor((curTime - rules[0].start) / (size * root.emitInterval)), 0, pages - 1) : 0);
+    emissionEditor = { template: !!root.emitTemplate, explicit, rules, size };
+    renderEmissionPage();
+    emissionDialog.showModal();
+  });
+
+  function renderEmissionPage() {
+    const { rules, size, explicit } = emissionEditor;
+    const first = Number($('emission-page').value) * size;
+    const shots = explicit.filter(shot => {
+      const index = Number(shot.emissionPath.split('.')[0]);
+      return !rules.length || (index >= first && index < first + size);
+    });
+    for (const plan of rules) {
+      for (let i = first; i < Math.min(plan.count, first + size); i++) {
+        if (!plan.skip.has(i)) shots.push(plan.make(i).shot);
+      }
+    }
+    emissionEditor.shots = shots.sort((a, b) => a.time - b.time);
     $('emission-shot').replaceChildren(...shots.map((shot, i) =>
-      new Option('#' + (i + 1) + ' · ' + timeText(shot.time) + ' · ' + OBJECT_LABELS[shot.kind] +
+      new Option('#' + (first * rules.length + i + 1) + ' · ' + timeText(shot.time) + ' · ' + OBJECT_LABELS[shot.kind] +
         (emissionEditor.template ? msg(' · 来自发射器 #') + shot.emissionRoot : ''), emissionOptionValue(shot))));
     const current = shots.find((shot) => shot.time >= curTime);
     $('emission-shot').value = emissionOptionValue(current || shots[shots.length - 1]);
     renderEmissionEditor();
-    emissionDialog.showModal();
-  });
+  }
+  $('emission-page').addEventListener('change', renderEmissionPage);
   $('emission-shot').addEventListener('change', renderEmissionEditor);
   $('emission-fields').addEventListener('change', function (e) {
     if (e.target.dataset.emissionKey === 'gapLocked') {
@@ -5697,22 +6488,42 @@ import { composer } from './composer.js';
     const row = e.target.closest('.twq-row');
     if (!row) return;
     const host = emissionHost(selectedEmission(), readEmissionValues());
-    updateTweenFromInput(emissionEditor.tws[Number(row.dataset.i)], host, e.target);
-    if (e.target.classList.contains('twq-prop')) renderEmissionTweens();
+    const tw = emissionEditor.tws[Number(row.dataset.i)];
+    updateTweenFromInput(tw, host, e.target);
+    normalizeCustom(host, tw);
+    if (e.target.matches('select')) renderEmissionTweens();
   });
   $('emission-twq-list').addEventListener('click', function (e) {
+    const row = e.target.closest('.twq-row');
+    if (!row) return;
+    const index = Number(row.dataset.i);
+    if (e.target.closest('.curve-edit')) {
+      const host = emissionHost(selectedEmission(), readEmissionValues());
+      const tw = emissionEditor.tws[index];
+      editCurve(tw, {
+        title: propertyName(host, tw.prop), canCustomize: () => customAllowed(host, tw.prop),
+        apply(data) { Object.assign(tw, data); renderEmissionTweens(); }
+      });
+      return;
+    }
     if (!e.target.classList.contains('twq-del')) return;
-    emissionEditor.tws.splice(Number(e.target.closest('.twq-row').dataset.i), 1);
+    emissionEditor.tws.splice(index, 1);
     renderEmissionTweens();
   });
   $('emission-form').addEventListener('submit', function (e) {
     e.preventDefault();
     const values = readEmissionValues();
+    if (values.emitCount === 0) {
+      notify(msg('发射次数（-1 为不限）'), true);
+      return;
+    }
     const host = emissionHost(selectedEmission(), values);
     saveEmissionOverride(values, emissionTweens(host, emissionEditor.tws));
   });
 
   function canFollowTarget(target, child) {
+    target = creationHost(target);
+    child = creationHost(child);
     return target && !target.repeatEffect && !specialKinds.has(target.kind) && !isEmitter(target) &&
       !boneMode(target).pair && target.time <= child.time && target.time + objectLifespan(target) > child.time;
   }
@@ -5734,8 +6545,62 @@ import { composer } from './composer.js';
     return search(parent);
   }
 
+  // The inspector exposes one target. Keep the existing two encodings so old
+  // projects and UTEU's runtime follow links round-trip without conversion.
+  function supportsNativeFollow(b) {
+    return !isEmitter(b) && !!boneMode(b).definition.parameters.follow;
+  }
+
+  function followSelection() {
+    return state.bones.filter(b => selected.has(b.id) && (canBindObject(b) || supportsNativeFollow(b)));
+  }
+
+  function nativeTarget(b) {
+    return b.follow_board ? 'board' : b.follow_target === -1 ? 'soul' : String(b.follow_target || 'fixed');
+  }
+
+  function followTarget(b) {
+    if (b.parentBinding && b.follow) return 'stacked';
+    return b.follow ? nativeTarget(b) : String(b.parentBinding?.id ?? '');
+  }
+
+  function followOptions(children, target, object = boneById(Number(target))) {
+    const scene = isSceneParent(target);
+    const relative = children.every(canBindObject) && (scene ? children.every(b => b.kind !== 'audio') :
+      object && canBindObject(object));
+    const native = children.every(b => supportsNativeFollow(b) && (scene || target === 'fixed' ||
+      (!b.repeatEffect?.sequence && canFollowTarget(object, b))));
+    return { relative, native };
+  }
+
+  function syncTargetPicker(control, special, groups, target) {
+    const unavailable = Number(target) > 0 && !groups.some(([, bones]) => bones.some(b => b.id === Number(target)));
+    if (unavailable) special.push([msg('跟随目标不可用') + ' #' + target, target]);
+    const signature = JSON.stringify([special, groups.map(([lane, bones]) => [trackLabel(lane), bones.map(b => [b.id, objectLabel(b)])])]);
+    if (control.dataset.choices !== signature) {
+      control.dataset.choices = signature;
+      control.replaceChildren(...special.map(([label, id]) => {
+        const option = new Option(label, id);
+        option.disabled = id === 'mixed' || id === 'stacked' || (unavailable && id === target);
+        return option;
+      }), ...objectTrackOptions(groups));
+      renderGroupedObjectPicker(control);
+    }
+    control.value = target;
+    syncGroupedObjectPicker(control);
+    return unavailable;
+  }
+
+  $('camera-target').addEventListener('change', ({ target }) => {
+    const id = isSceneParent(target.value) ? target.value : Number(target.value) || '';
+    if (id === state.camera.target) return;
+    pushUndo();
+    state.camera.target = id;
+    renderAll(); save();
+  });
+
   function syncParentControls() {
-    const children = state.bones.filter(b => selected.has(b.id) && canBindObject(b));
+    const children = followSelection();
     $('parent-binding-panel').hidden = !children.length;
     const host = selectedLoopHost();
     $('loop-tab').disabled = !host;
@@ -5747,29 +6612,76 @@ import { composer } from './composer.js';
     }
     if (!children.length) return;
     const control = $('parent-binding');
-    const groups = objectTrackGroups(parent => canBindObject(parent) &&
-      children.every(child => !bindingWouldCycle(child, parent)));
-    const special = children.some(child => child.kind === 'audio') ? [] : [[msg('战斗框'), 'board'], [msg('灵魂'), 'soul']];
-    const value = children.every(child => child.parentBinding?.id === children[0].parentBinding?.id)
-      ? String(children[0].parentBinding?.id ?? '') : 'mixed';
-    const signature = JSON.stringify([special, groups.map(([lane, bones]) => [trackLabel(lane), bones.map(b => [b.id, objectLabel(b)])])]);
-    if (control.dataset.choices !== signature) {
-      control.dataset.choices = signature;
-      control.replaceChildren(new Option(msg('无'), ''), new Option(msg('多个父物体'), 'mixed'),
-        ...special.map(([label, id]) => new Option(label, id)), ...objectTrackOptions(groups));
-      renderGroupedObjectPicker(control);
+    const first = children[0];
+    const target = children.every(b => followTarget(b) === followTarget(first)) ? followTarget(first) : 'mixed';
+    const groups = objectTrackGroups(parent => {
+      const { relative, native } = followOptions(children, String(parent.id), parent);
+      return (relative || native) && children.every(child => !bindingWouldCycle(child, parent));
+    });
+    const special = [[msg('无'), ''], [msg('多个目标'), 'mixed']];
+    if (target === 'stacked') special.push([msg('旧版叠加跟随'), 'stacked']);
+    const boardModes = followOptions(children, 'board');
+    if (boardModes.relative || boardModes.native) special.push([msg('战斗框'), 'board'], [msg('灵魂'), 'soul']);
+    if (followOptions(children, 'fixed').native) special.push([msg('固定中心'), 'fixed']);
+    const modes = followOptions(children, target);
+    const unavailable = syncTargetPicker(control, special, groups, target);
+    const sameMode = children.every(b => !!b.follow === !!first.follow);
+    const mode = sameMode ? (first.follow ? 'native' : 'relative') : 'mixed';
+    const invalidNative = children.some(b => b.follow) && !modes.native && Number(target) > 0;
+    $('follow-mode-row').hidden = !modes.relative || (!modes.native && !invalidNative) || unavailable;
+    $('follow-mode').value = mode;
+    $('follow-mode').querySelector('[value=native]').disabled = !modes.native;
+    $('follow-center').hidden = target !== 'fixed';
+    if (target === 'fixed') {
+      for (const input of $('follow-center').querySelectorAll('input')) {
+        setVal(input, boneParam(first, input.dataset.key));
+      }
     }
-    control.value = value;
-    syncGroupedObjectPicker(control);
+    let hint = '';
+    if (target === 'stacked') {
+      const name = id => special.find(([, key]) => key === String(id))?.[0] ||
+        (boneById(Number(id)) ? objectLabel(boneById(Number(id))) : '#' + id);
+      const pair = children.length === 1 ? name(first.parentBinding.id) + ' + ' + name(nativeTarget(first)) + ' · ' : '';
+      hint = pair + msg('重新选择目标会替换两层跟随。');
+    } else if (invalidNative || unavailable) hint = msg('跟随目标不可用');
+    else if (target === 'soul' && mode !== 'mixed') {
+      hint = mode === 'native' ? msg('导出后实时跟随玩家。') : msg('导出后跟随时间轴中的灵魂轨迹。');
+    }
+    $('follow-hint').hidden = !hint;
+    $('follow-hint').textContent = hint;
   }
 
-  $('parent-binding').addEventListener('change', event => {
-    if (event.target.value === 'mixed') return;
-    const id = event.target.value;
+  $('parent-binding').addEventListener('change', () => setFollowTarget($('parent-binding').value));
+  $('follow-mode').addEventListener('change', () => setFollowTarget($('parent-binding').value, $('follow-mode').value));
+
+  function setFollowTarget(target, requestedMode) {
+    const children = followSelection();
+    if (!children.length || target === 'mixed' || target === 'stacked') return;
+    const { relative, native } = followOptions(children, target);
+    // Retarget a selection in its current mode when possible. A new soul
+    // link should track the player at runtime, not a sampled timeline path.
+    const preferNative = children.every(b => b.follow && !b.parentBinding) ||
+      (target === 'soul' && !children.every(b => b.parentBinding && !b.follow));
+    const mode = requestedMode || (native && (!relative || preferNative) ? 'native' : 'relative');
+    const useNative = !!target && mode === 'native';
+    if (target && !(useNative ? native : relative)) return;
+    const id = isSceneParent(target) ? target : Number(target);
     const sceneParent = isSceneParent(id);
-    const parent = id && !sceneParent ? boneById(Number(id)) : null;
-    const children = state.bones.filter(b => selected.has(b.id) && canBindObject(b));
-    if (!children.length || children.some(child => sceneParent ? child.kind === 'audio' : bindingWouldCycle(child, parent))) return;
+    const parent = id && !sceneParent ? boneById(id) : null;
+    if (parent && children.some(child => bindingWouldCycle(child, parent))) return;
+    if (children.every(b => followTarget(b) === target && !!b.follow === useNative)) return;
+    if (useNative) {
+      pushUndo();
+      for (const child of children) {
+        delete child.parentBinding;
+        child.follow = 1;
+        child.follow_board = Number(target === 'board');
+        child.follow_target = target === 'soul' ? -1 : parent?.id ?? 0;
+      }
+      renderAll();
+      save();
+      return;
+    }
     const parentStart = parent?.time ?? 0;
     const frame = Math.round(curTime);
     const plans = children.map(child => {
@@ -5794,13 +6706,16 @@ import { composer } from './composer.js';
         const dx = pose.x - local.x, dy = pose.y - local.y, da = local.angle - pose.angle;
         shiftBoundPose(child, dx, dy, da);
       }
+      if (supportsNativeFollow(child)) {
+        child.follow = child.follow_board = child.follow_target = 0;
+      }
       if (relation) child.parentBinding = relation;
       else delete child.parentBinding;
       if (child.kind === 'audio') lastBoundAudioTime.set(child, child.time);
     }
     renderAll();
     save();
-  });
+  }
 
   const loopForm = $('loop-form');
   let editedLoop = null;
@@ -6036,6 +6951,8 @@ import { composer } from './composer.js';
 
     const b = primaryBone();
     const attack = b?.kind === 'attack' && selected.size === 1;
+    presetParameterUI.sync();
+    propsEl.classList.toggle('preset-properties', b?.kind === 'presetInstance');
     $('wave-props').hidden = !attack;
     $('seq-edit').hidden = !b?.repeatEffect?.sequence;
     propsEl.classList.toggle('attack-properties', b?.kind === 'attack');
@@ -6046,6 +6963,14 @@ import { composer } from './composer.js';
     }
     syncParentControls();
     propsEl.classList.toggle('camera-properties', b === state.camera);
+    $('camera-target-row').hidden = b !== state.camera;
+    if (b === state.camera) {
+      syncTargetPicker($('camera-target'), [[msg('无'), ''], [msg('灵魂'), 'soul'], [msg('战斗框'), 'board']],
+        objectTrackGroups(canTargetCameraObject), String(b.target || ''));
+    }
+    propsEl.classList.toggle('layer-properties', isBoardLayer(b));
+    $('layer-mode').hidden = !isBoardLayer(b);
+    for (const button of $('layer-mode').children) button.setAttribute('aria-pressed', String(button.dataset.layer === b?.kind));
     if (b) boardSelected = false;
 
     for (const id of ['i-speed', 'i-direction']) $(id).closest('label').hidden = !hasFreeVelocity(b);
@@ -6054,12 +6979,14 @@ import { composer } from './composer.js';
       setVal('i-direction', moveDirection(b));
     }
     const bullet = b?.kind === 'bullet';
+    syncBulletImage(b);
     $('media-binding').hidden = !b || !(isMediaObject(b) || bullet);
     $('media-binding').firstChild.nodeValue = msg(bullet ? '精灵资源名' : 'GameMaker 资源名');
     if (b && (isMediaObject(b) || bullet)) setVal('media-gml-name', b.gmlAsset ?? (bullet ? 'spr_default' : ''));
     $('path-binding').hidden = !b || !supportsPath(b);
     setVal('path-function', b?.path_function || '');
     $('scene-board').setAttribute('aria-pressed', String(boardSelected));
+    $('scene-camera').setAttribute('aria-pressed', String(b === state.camera));
     $('scene-soul').setAttribute('aria-pressed', String(!!b && isSoul(b)));
     propsEl.disabled = !b;
     const colored = b && soulKinds.includes(b.kind);
@@ -6160,7 +7087,8 @@ import { composer } from './composer.js';
       if (b.kind === 'blaster' && GB_TARGET_LABELS[key]) text.nodeValue = GB_TARGET_LABELS[key];
       if (isEmitter(b) && key === 'rotate' && text?.nodeType === Node.TEXT_NODE) text.nodeValue = msg('角速度（°/帧）');
       input.disabled = unused.includes(key) || (b === state.camera && key === 'time');
-      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key) || (isSoul(b) || b.kind === 'attack') && unused.includes(key);
+      label.hidden = b === state.camera && !['x', 'y', 'angle'].includes(key) ||
+        (isSoul(b) || ['attack', 'presetInstance'].includes(b.kind) || isBoardLayer(b)) && unused.includes(key);
       label.title = input.disabled ? msg('此骨头类型的生成方式固定了该属性') : '';
       if (isEmitter(b) && key === 'duration') label.title = msg('-1 为不限，发射次数仍有效');
       if (isNumberControl(input)) input.placeholder = input.disabled ? '—' : '';
@@ -6170,24 +7098,12 @@ import { composer } from './composer.js';
       const key = input.dataset.key;
       const offset = b.kind === 'blaster' && GB_OFFSET_LABELS[key];
       const value = twBase(b, key);
-      if (key === 'follow_target' && b.follow && !b.follow_board) {
-        const choices = Object.entries(params.follow_target.options);
-        for (const target of state.bones) {
-          if (selected.has(target.id) || !canFollowTarget(target, b) || bindingWouldCycle(b, target)) continue;
-          choices.push([String(target.id), objectLabel(target)]);
-        }
-        if (value > 0 && !choices.some(([id]) => Number(id) === value)) {
-          choices.push([String(value), msg('跟随目标不可用') + ' #' + value]);
-        }
-        const stamp = JSON.stringify(choices);
-        if (input.dataset.choices !== stamp) {
-          input.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
-          input.dataset.choices = stamp;
-        }
+      input.parentElement.hidden = key === 'angle_offset' && !b.point_at;
+      if (isBoardLayer(b)) {
+        input.parentElement.hidden = (key === 'radiusY' && uniformLayer(b)) ||
+          (key === 'sides' && layerShape(b) !== 'polygon') || (key === 'corner' && layerShape(b) !== 'round');
+        if (key === 'radiusX') input.parentElement.firstChild.nodeValue = msg(uniformLayer(b) ? '半径' : '横向半径');
       }
-      input.parentElement.hidden = (key === 'angle_offset' && !b.point_at) ||
-        (key === 'follow_board' && !b.follow) || (key === 'follow_target' && (!b.follow || !!b.follow_board)) ||
-        (['follow_angle', 'follow_x', 'follow_y'].includes(key) && (!b.follow || !!b.follow_board || !!b.follow_target));
       input.disabled = (key === 'point_at' || key === 'angle_offset') && !!b.follow ||
         key === 'point' && !!pair && pairUsesAnchors({ ...b, point: 0 });
       if (input.disabled && key === 'point') input.value = '1';
@@ -6207,17 +7123,20 @@ import { composer } from './composer.js';
     let hint = isSoul(b) ? msg('播放时用方向键移动，按住 X 或 Shift 慢走。') :
       isMediaObject(b) ? msg('导出时按 GameMaker 资源名引用。') : boneMode(b).fn || '';
     if (b.kind === 'attack') hint = msg('双击时间轴上的攻击段可编辑每波参数。');
+    if (isBoardLayer(b)) hint = msg('主框深度 0，数值越小越靠前。持续时长 -1 表示到回合结束。');
+    if (isEmitter(b)) hint = msg('周期发射，位置和角度只决定生成时的姿态。');
     if (b.kind === 'bullet') hint = msg('基础弹幕触发受击事件，默认不扣血或回血。自定义精灵和路径请在游戏中确认。');
     if (b.kind === 'guardArrow') hint = msg('切换到绿色灵魂，用护盾挡住箭矢。');
     if (b.kind === 'audio') {
       const end = audioEndFrame(b);
       hint = msg('实际播放 ') + timeText(end - b.time, b.time) + msg(' · 在 ') + timeText(end) + msg(' 停止');
     }
-    if (b.kind === 'camera') hint = msg('摄像机轨道的显隐只控制画布上能否拖动。');
+    if (b.kind === 'camera') hint = b.target ? msg('目标存在时镜头跟随目标，否则使用 X、Y。') : msg('摄像机轨道的显隐只控制画布上能否拖动。');
     if (b.kind === 'parent') hint = msg('空父物体的位移和旋转会传给子物体。');
     if (b.kind === 'loop') hint = emissionSchedule().errors.get(b.id) ||
       (b.loopTemplate ? msg('同帧生成 ') + b.loopCount + msg(' 份') : msg('在「重复」中选择模板。'));
-    if (b.kind === 'presetInstance') hint = msg('引用预设 · ') + (presetById(b.presetId)?.name || msg('预设不可用'));
+    if (b.kind === 'presetInstance') hint = emissionSchedule().errors.get(b.id) ||
+      msg('引用预设 · ') + (presetById(b.presetId)?.name || msg('预设不可用'));
     if (soulHints[b.kind]) hint = msg(soulHints[b.kind]);
     if (b.kind === 'soulBlue') hint = msg('播放时沿垂直于重力的方向移动，按反重力方向键跳跃。');
     if (b.kind === 'soulGravity') hint = msg('在生成帧向当前位置施加重力冲击。');
@@ -6247,7 +7166,8 @@ import { composer } from './composer.js';
   }
 
   function isNumberControl(input) {
-    return input instanceof HTMLInputElement && (input.type === 'number' || input.classList.contains('number-control'));
+    return input instanceof HTMLInputElement && (input.classList.contains('number-control') ||
+      input.type === 'number' && !input.closest('.curve-coordinates'));
   }
 
   const numericLiteral = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
@@ -6280,7 +7200,7 @@ import { composer } from './composer.js';
   const nativeInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
 
   function installNumberControl(input) {
-    if (input.classList.contains('number-control')) return;
+    if (input.classList.contains('number-control') || input.closest('.curve-coordinates')) return;
     input.type = 'text';
     input.classList.add('number-control');
     input.autocomplete = 'off';
@@ -6480,6 +7400,14 @@ import { composer } from './composer.js';
     const b = primaryBone();
     if (!b || !(isMediaObject(b) || b.kind === 'bullet')) return;
     b.gmlAsset = this.value.trim();
+    if (b.kind === 'bullet') {
+      if (!b.gmlAsset && b.assetName) {
+        const asset = boundImage(b);
+        b.gmlAsset = asset ? bulletImageName(asset) : 'spr_uteu_' + suggestName(b.assetName);
+        this.value = b.gmlAsset;
+      }
+      syncBulletImage(b); emissionCache = null; draw();
+    }
     save();
   });
 
@@ -6510,7 +7438,7 @@ import { composer } from './composer.js';
         b.gap = (far.anchor - near.anchor - firstLength - secondLength) / 2;
         b.gapCenterOffset = near.anchor + firstLength + b.gap;
         b.savedLengthTweens = (b.tws || []).filter(function (t) { return PAIR_LENGTH_KEYS.includes(t.prop); });
-        b.tws = (b.tws || []).filter(function (t) { return !PAIR_LENGTH_KEYS.includes(t.prop); });
+        replacePresetTracks(b, 'tws', (b.tws || []).filter(function (t) { return !PAIR_LENGTH_KEYS.includes(t.prop); }));
         if (b.savedGapTweens?.length) {
           const shift = tweenValue({ tws: b.savedGapTweens }, 'gapPosition', dt);
           b.tws.push(...b.savedGapTweens.map(function (t) {
@@ -6520,7 +7448,7 @@ import { composer } from './composer.js';
         }
       } else {
         b.savedGapTweens = (b.tws || []).filter(function (t) { return t.prop === 'gapPosition'; });
-        b.tws = (b.tws || []).filter(function (t) { return t.prop !== 'gapPosition'; });
+        replacePresetTracks(b, 'tws', (b.tws || []).filter(function (t) { return t.prop !== 'gapPosition'; }));
         b.tws = (b.tws || []).concat(b.savedLengthTweens || []);
         delete b.savedLengthTweens;
       }
@@ -6533,6 +7461,16 @@ import { composer } from './composer.js';
 
   const GB_TARGET_LABELS = { x: '目标 X', y: '目标 Y', angle: '目标角度' };
   const GB_OFFSET_LABELS = { targetX: '入场 X 偏移', targetY: '入场 Y 偏移', targetAngle: '入场角度偏移' };
+
+  $('follow-center').addEventListener('focusin', pushUndo);
+  $('follow-center').addEventListener('input', ({ target }) => {
+    if (!Number.isFinite(target.valueAsNumber)) return;
+    for (const child of followSelection()) {
+      if (followTarget(child) === 'fixed') child[target.dataset.key] = target.valueAsNumber;
+    }
+    renderAll();
+    save();
+  });
 
   $('bone-extra').addEventListener('focusin', pushUndo);
   $('bone-extra').addEventListener('input', function (e) {
@@ -6547,8 +7485,11 @@ import { composer } from './composer.js';
       : input.tagName === 'SELECT' ? number : clamp(input.step === '1' ? Math.round(number) : number,
       input.min === '' ? -Infinity : Number(input.min), input.max === '' ? Infinity : Number(input.max));
     for (const other of [...state.bones, state.camera]) {
-      if (selected.has(other.id) && other.kind === b.kind &&
+      if (selected.has(other.id) && (other.kind === b.kind || isBoardLayer(b) && isBoardLayer(other)) &&
           (other.gapLocked === false) === (b.gapLocked === false)) {
+        if (isBoardLayer(other) && (key === 'sides' || key === 'boardShape') && other[key] !== value) {
+          delete other.polygonPoints;
+        }
         if (other.kind === 'blaster' && GB_OFFSET_LABELS[key]) {
           if (key === 'targetAngle') other.angle = twBase(other, key) + value;
           else {
@@ -6567,26 +7508,27 @@ import { composer } from './composer.js';
   const TWQ_PROPS_BONE = [['x', '横坐标'], ['y', '纵坐标'], ['angle', '角度'], ['length', '长度'],
     ['hspeed', '水平速度'], ['vspeed', '垂直速度'], ['rotate', '自旋']];
   const TWQ_PROPS_BOARD = [['x', '中心 X'], ['y', '中心 Y'], ['angle', '角度'], ['up', '上边距'], ['down', '下边距'], ['left', '左边距'], ['right', '右边距']];
-  const curveLabels = { LINEAR: '线性', SINE: '正弦', QUAD: '二次', CUBIC: '三次', QUART: '四次', QUINT: '五次',
-    EXPO: '指数', CIRC: '圆形', BACK: '回退', ELASTIC: '弹性', BOUNCE: '弹跳', CUSTOM: '贝塞尔',
-    IN: '缓入', OUT: '缓出', IN_OUT: '缓入缓出' };
   function curveName(tween) {
-    return curveLabels[tween.type] + (tween.type === 'CUSTOM' ? '' : ' · ' + curveLabels[tween.ease]);
+    return curveLabels[tween.type] + (isCustom(tween.type) ? '' : ' · ' + curveLabels[tween.ease]);
   }
+  const htmlText = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll(String.fromCharCode(34), '&quot;');
   function propertyName(host, key) {
     const props = host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host);
-    return props.find(([id]) => id === key)?.[1] || key;
+    return props.find(([id]) => id === key)?.[1] || modPropertyFields(host)[key]?.label || key;
   }
-  const TWQ_TYPES = ['LINEAR', 'SINE', 'QUAD', 'CUBIC', 'QUART', 'QUINT', 'EXPO', 'CIRC', 'BACK', 'ELASTIC', 'BOUNCE', 'CUSTOM'];
-  const TWQ_EASES = ['IN', 'OUT', 'IN_OUT'];
   function boneTweenProps(b) {
+    if (b.kind === 'presetInstance') return presetAnimation.props(b);
     if (isEmitter(b)) return TWQ_PROPS_BONE.filter(([key]) => key !== 'length')
       .map(([key, label]) => [key, key === 'rotate' ? msg('角速度') : label]);
     const { gml, parameters, tweenable } = boneMode(b).definition;
     return tweenable.filter(function (key) {
+      if (isBoardLayer(b) && (key === 'radiusY' && uniformLayer(b) || key === 'corner' && layerShape(b) !== 'round')) {
+        // Keep dormant tracks editable so switching shape never silently retargets them to X.
+        return b.tws?.some(t => t.prop === key) || b.mods?.some(m => m.prop === key);
+      }
       const condition = gml.tweenConditions?.[key];
       return !condition || condition.gapLocked === (b.gapLocked !== false);
-    }).map((key) => [key, parameters[key].label]);
+    }).map((key) => [key, isBoardLayer(b) && key === 'radiusX' && uniformLayer(b) ? msg('半径') : parameters[key].label]);
   }
 
   function boneTweenSummary(b) {
@@ -6635,8 +7577,8 @@ import { composer } from './composer.js';
     const isCamera = host === state.camera;
     editMods.hidden = !isPresetObject && !isEmitterObject && !isCamera;
     editMods.textContent = isCamera ? msg('编辑摄像机调制') : isEmitterObject ? msg('编辑发射器调制') : msg('编辑预设对象调制');
-    $('twq-heading').hidden = isPresetObject;
-    listEl.hidden = isPresetObject;
+    $('twq-heading').hidden = false;
+    listEl.hidden = false;
     $('btn-twq-add').disabled = !host || !twqProps().length;
     $('props-stagger').hidden = $('twq-stagger').hidden = !staggerTargets().length;
     if (!host) {
@@ -6649,7 +7591,7 @@ import { composer } from './composer.js';
     badge.textContent = boardSelected
       ? msg('战斗框')
       : (selected.size > 1 ? (msg('已选 ') + selected.size + msg(' 根')) : ('#' + host.id));
-    $('twq-hint').textContent = isPresetObject ? msg('调制作用于场景中的这个预设对象。') : boardSelected
+    $('twq-hint').textContent = isPresetObject ? msg('缓动和调制作用于预设属性；整体调制支持 X、Y 和角度。') : boardSelected
       ? msg('拖块体或两端改时间。起点留空时使用战斗框当前值。')
       : isSoul(host) ? msg('灵魂位置缓动会覆盖坐标，拖动子轨可调整时间。')
       : msg('起点留空时使用生成值。位置缓动结束后恢复原速度。');
@@ -6663,7 +7605,7 @@ import { composer } from './composer.js';
       const { s, e } = twTimes(t, host);
       const label = props.find(([prop]) => prop === t.prop)?.[1] || t.prop;
       return '<details class="twq-fold' + (picked ? ' is-picked' : '') + '" data-card="' + i + '"' +
-        (opened.has(t) ? ' open' : '') + '><summary>' + label + ' · ' + timeText(s) + '–' + timeText(e) +
+        (opened.has(t) ? ' open' : '') + '><summary>' + htmlText(label) + ' · ' + timeText(s) + '–' + timeText(e) +
         '<button class="mini twq-del twq-collapsed-delete" type="button" aria-label="' + msg('删除这条缓动') + '">×</button></summary>' +
         tweenRow(host, props, t, i, picked) + '</details>';
     }).join('');
@@ -6674,11 +7616,11 @@ import { composer } from './composer.js';
       return list.map(function (v) {
         const val = Array.isArray(v) ? v[0] : v;
         const lab = Array.isArray(v) ? v[1] : curveLabels[v] || v;
-        return '<option value="' + val + '"' + (val === cur ? ' selected' : '') + '>' + lab + '</option>';
+        return '<option value="' + val + '"' + (val === cur ? ' selected' : '') + '>' + htmlText(lab) + '</option>';
       }).join('');
     };
     const id = name => popup ? ' id="tw-pop-' + name + '"' : '';
-    return '<label>' + msg('属性') + '<select class="twq-prop"' + id('prop') + '>' + opts(props, t.prop) + '</select></label>' +
+    const fields = '<label>' + msg('属性') + '<select class="twq-prop"' + id('prop') + '>' + opts(props, t.prop) + '</select></label>' +
       '<label>' + msg('起点') + '<input class="twq-from"' + id('from') + ' type="number" step="any" title="' + msg('留空取生成值') + '" placeholder="' +
       fmt(twBase(host, t.prop)) + '" value="' + (typeof t.from === 'number' ? t.from : '') + '"></label>' +
       '<label>' + msg('终点') + '<input class="twq-to"' + id('to') + ' type="number" step="any" value="' + Number(t.to) + '"></label>' +
@@ -6686,10 +7628,11 @@ import { composer } from './composer.js';
       ' type="number" min="0" step="any" value="' + timeInputValue(t.dur, twHostStart(host) + t.delay) + '"></label>' +
       '<label><span' + id('delay-label') + '>' + (host === state.board || host === state.camera ? msg('开始时间') : msg('延迟')) + '</span>' +
       '<input class="twq-delay"' + id('delay') + ' type="number" min="0" step="any" value="' +
-      timeInputValue(t.delay, twHostStart(host)) + '"></label>' +
-      '<label class="tween-curve">' + msg('曲线') + '<select class="twq-type"' + id('type') + '>' +
-      opts(customAllowed(host, t.prop) ? TWQ_TYPES : TWQ_TYPES.filter(type => type !== 'CUSTOM'), t.type) + '</select></label>' +
-      '<label class="tween-ease">' + msg('方向') + '<select class="twq-ease"' + id('ease') + (t.type === 'CUSTOM' ? ' disabled' : '') + '>' +
+      timeInputValue(t.delay, twHostStart(host)) + '"></label>';
+    if (popup) return fields;
+    return fields + '<label class="tween-curve">' + msg('曲线') + '<select class="twq-type">' +
+      opts(customAllowed(host, t.prop) ? TWQ_TYPES : nativeCurves, t.type) + '</select></label>' +
+      '<label class="tween-ease">' + msg('方向') + '<select class="twq-ease"' + (isCustom(t.type) ? ' disabled' : '') + '>' +
       opts(TWQ_EASES, t.ease) + '</select></label>';
   }
 
@@ -6697,8 +7640,7 @@ import { composer } from './composer.js';
     return '<div class="twq-row' + (isSel ? ' sel' : '') + '" data-i="' + i + '">' +
       tweenFields(host, props, t) +
       '<button class="mini twq-del" type="button" title="' + msg('删除这条') + '">×</button>' +
-      (t.type === 'CUSTOM' ? '<button class="mini twq-bez" type="button">' + msg('编辑贝塞尔') + '</button>' : '') +
-      '</div>';
+      curveButton(t) + '</div>';
   }
 
   function twqForEach(i, fn) {
@@ -6751,9 +7693,21 @@ import { composer } from './composer.js';
     }
   }
 
+  function modDurationLabel(host, mod) {
+    if (spawnMod(host, mod)) return msg('生成时计算');
+    const frames = mod.kind === 'shaker' ? shakerFrames(mod) : mod.dur || Infinity;
+    return Number.isFinite(frames) ? timeText(frames, twHostStart(host) + mod.delay) : msg('至结束');
+  }
+
+  function showShakerInfo(host, mod) {
+    const interval = mod.shake_speed ? msg('每 {n} 帧换值').replace('{n}', mod.shake_speed + 1) : msg('每帧换值');
+    $('shaker-info').textContent = interval + ' · ' + modDurationLabel(host, mod);
+  }
+
   function modQueueLabel(host, mod) {
+    if (spawnMod(host, mod)) return MOD_LABELS[mod.kind] + ' · ' + propertyName(host, mod.prop) + ' · ' + msg('生成时计算');
     return MOD_LABELS[mod.kind] + ' · ' + propertyName(host, mod.prop) + ' · ' + timeText(mod.delay, twHostStart(host)) + ' / ' +
-      (mod.dur ? timeText(mod.dur, twHostStart(host) + mod.delay) : msg('至结束'));
+      modDurationLabel(host, mod);
   }
 
   function renderModQueue() {
@@ -6794,6 +7748,11 @@ import { composer } from './composer.js';
       summary.append(remove);
       card.append(summary);
       if (card.open) {
+        for (const option of modForm.elements.prop.options) option.text = propertyName(host, option.value);
+        if (mod.kind === 'shaker') {
+          configureTimeInput(modForm.elements.delay, mod.delay, twHostStart(host));
+          showShakerInfo(host, mod);
+        }
         card.append(formulaDock);
         const expandedRemove = remove.cloneNode(true);
         expandedRemove.className = 'mini';
@@ -6807,11 +7766,16 @@ import { composer } from './composer.js';
 
   let modSel = null;
 
+  function replacePresetTracks(host, key, tracks) {
+    if (presetsView && state.bones.includes(host)) presetParameters.replaceTracks(state, host, key, tracks);
+    host[key] = tracks;
+  }
+
   function deleteMod(host, id) {
     const index = (host?.mods || []).findIndex(mod => mod.id === id);
     if (index < 0) return false;
     pushUndo();
-    host.mods.splice(index, 1);
+    replacePresetTracks(host, 'mods', host.mods.filter((_, i) => i !== index));
     modSel = null;
     renderAll();
     save();
@@ -6880,16 +7844,18 @@ import { composer } from './composer.js';
   }
 
   function refreshFormulaPreview() {
+    resetCreationValues();
     emissionCache = null;
     draw();
     drawTimeline();
+    if (formulaEditor) $('mod-pop-err').textContent = creationErrors.get(formulaEditor.host) || parseFormula(formulaInput.value, formulaEditor.host).err || '';
   }
 
   function updateFormulaPreview() {
     const edit = formulaEditor;
     if (!edit) return false;
     const text = formulaInput.value;
-    const { err } = parseFormula(text);
+    const { err } = parseFormula(text, edit.host);
     $('mod-pop-err').textContent = err || '';
     if (err) formulaDrafts.set(edit.mod, text);
     else {
@@ -7007,20 +7973,24 @@ import { composer } from './composer.js';
     modSel = { key: twHostKey(host), id: mod.id };
     renderList();
     syncInputs();
-    $('tw-pop').style.display = 'none';
-    $('mod-pop-title').textContent = MOD_LABELS[mod.kind] + msg('调制');
+    $('mod-pop-title').textContent = mod.kind === 'shaker' ? 'UTEU Shaker' : MOD_LABELS[mod.kind] + msg('调制');
+    modForm.classList.toggle('is-shaker', mod.kind === 'shaker');
     const prop = modForm.elements.prop;
-    const labels = new Map(host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host));
-    prop.replaceChildren(...modHostProps(host).map(name => new Option(labels.get(name) || name, name)));
-    for (const field of modForm.querySelectorAll('[name]')) {
+    const choices = mod.kind === 'shaker' ? modRuntimeProps(host) : modHostProps(host);
+    prop.replaceChildren(...choices.map(name => new Option(propertyName(host, name), name)));
+    for (const group of modForm.querySelectorAll('[data-mod-kind]')) {
+      group.hidden = !group.dataset.modKind.split(' ').includes(mod.kind);
+      for (const field of group.querySelectorAll('[name]')) field.disabled = group.hidden;
+    }
+    for (const field of modForm.querySelectorAll('[name]:enabled')) {
       const key = field.name;
       if (['delay', 'dur', 'fadein', 'fadeout', 'interval', 'smooth'].includes(key)) {
         configureTimeInput(field, mod[key], twHostStart(host) + (key === 'delay' ? 0 : mod.delay));
       } else field.value = mod[key] ?? '';
     }
-    for (const group of modForm.querySelectorAll('[data-mod-kind]')) group.hidden = group.dataset.modKind !== mod.kind;
     $('mod-pop-err').textContent = '';
     modEditor = { host, mod, committed: mod.expr, before: null };
+    syncModSampling();
     formulaDock.append(modForm);
     modForm.hidden = false;
     formulaDock.hidden = false;
@@ -7028,13 +7998,32 @@ import { composer } from './composer.js';
     if (mod.kind === 'formula') {
       formulaEditor = modEditor;
       formulaInput.value = formulaDrafts.get(mod) ?? mod.expr;
-      $('mod-pop-err').textContent = parseFormula(formulaInput.value).err || '';
+      $('mod-pop-err').textContent = parseFormula(formulaInput.value, host).err || '';
       formulaInput.parentElement.classList.add('is-highlighted');
       paintFormula();
     }
     renderModQueue();
     formulaDock.parentElement.scrollIntoView({ block: 'nearest' });
     drawTimeline();
+  }
+
+  function syncModSampling() {
+    if (!modEditor) return;
+    const { host, mod } = modEditor;
+    const spawn = spawnMod(host, mod);
+    const sample = modForm.elements.sample;
+    sample.value = spawn ? 'spawn' : 'frame';
+    sample.disabled = mod.kind === 'shaker' || !modRuntimeProps(host).includes(mod.prop);
+    sample.closest('label').hidden = mod.kind === 'shaker';
+    for (const key of ['delay', 'dur', 'fadein', 'fadeout', 'interval', 'smooth']) {
+      const input = modForm.elements[key];
+      input.closest('label').hidden = spawn;
+      input.disabled = spawn || !!input.closest('[data-mod-kind]')?.hidden;
+    }
+    $('mod-sampling-hint').textContent = spawn ?
+      msg('生成时计算一次并叠加到初始值；t 为 0，time 为原始生成帧。开关按 0/非 0，整数四舍五入，枚举须为有效选项。') :
+      msg('每帧叠加到属性的缓动值；base 为初始值。随机初始值请选择生成时计算。');
+    $('mod-random-hint').textContent = spawn ? msg('生成时的随机取值在拖动、重载和导出后保持一致。') : msg('随机函数在预览和实机中各自采样。');
   }
 
   function applyModFields(requireValidFormula) {
@@ -7044,11 +8033,12 @@ import { composer } from './composer.js';
     const original = host.mods[index];
     const raw = { ...original, ...Object.fromEntries(new FormData(modForm)) };
     for (const key of ['delay', 'dur', 'fadein', 'fadeout', 'interval', 'smooth']) {
+      if (modForm.elements[key].disabled) continue;
       raw[key] = readTimeValue(raw[key], twHostStart(host) + (key === 'delay' ? 0 : original.delay), original[key]);
     }
     if (raw.kind === 'formula' && !requireValidFormula) raw.expr = original.expr;
     if (raw.kind === 'formula' && requireValidFormula) {
-      const { err } = parseFormula(raw.expr);
+      const { err } = parseFormula(raw.expr, host);
       $('mod-pop-err').textContent = err || '';
       if (err) return;
     }
@@ -7057,6 +8047,9 @@ import { composer } from './composer.js';
     if (JSON.stringify(next) !== JSON.stringify(original)) {
       pushUndo();
       Object.assign(original, next);
+      if (!next.sample) delete original.sample;
+      syncModSampling();
+      if (original.kind === 'shaker') showShakerInfo(host, original);
       const label = formulaDock.parentElement.querySelector('summary')?.firstChild;
       if (label) label.textContent = modQueueLabel(host, original);
       refreshFormulaPreview();
@@ -7068,7 +8061,8 @@ import { composer } from './composer.js';
     applyModFields(true);
   });
   modForm.addEventListener('change', event => {
-    if (event.target !== formulaInput) applyModFields(false);
+    if (event.target === formulaInput || !modForm.checkValidity()) return;
+    applyModFields(false);
   });
   $('mod-pop-close').onclick = () => { closeFormulaInspector(); renderModQueue(); };
 
@@ -7079,7 +8073,9 @@ import { composer } from './composer.js';
       if (!prop) return;
       const id = (host.mods || []).reduce((max, mod) => Math.max(max, mod.id), 0) + 1;
       pushUndo();
-      host.mods = normalizedMods({ mods: [...(host.mods || []), { id, prop, kind: button.dataset.modAdd }] }, modHostProps(host));
+      const kind = button.dataset.modAdd;
+      const delay = kind === 'shaker' ? Math.max(0, curTime - twHostStart(host)) : 0;
+      host.mods = normalizedMods({ mods: [...(host.mods || []), { id, prop, kind, delay }] }, modHostProps(host));
       twOpenState[twHostKey(host)] = true;
       renderAll();
       save();
@@ -7107,16 +8103,32 @@ import { composer } from './composer.js';
     if (!row && !deleting) return;
     const i = Number(row?.dataset.i ?? card?.dataset.card);
     if (!Number.isInteger(i)) return;
-    if (e.target.classList.contains('twq-bez')) {
+    if (e.target.closest('.curve-edit')) {
       const host = twqHost();
-      if (host) openTwPop({ host, key: twHostKey(host), index: i, tw: host.tws[i] });
+      if (!host) return;
+      const targets = twqTargets();
+      if (targets.length === 1) openTwPop({ host, key: twHostKey(host), index: i });
+      else {
+        if (playing) setPlaying(false);
+        const matching = targets.filter(b => b.tws?.[i]);
+        editCurve(host.tws[i], {
+          title: msg('缓动') + ' #' + (i + 1) + ' · ' + matching.length + msg(' 个对象'),
+          canCustomize: () => matching.every(b => customAllowed(b, b.tws[i].prop)),
+          apply(data) {
+            pushUndo();
+            for (const b of matching) Object.assign(b.tws[i], structuredClone(data));
+            renderAll();
+            save();
+          }
+        });
+      }
       return;
     }
     if (deleting) {
       e.preventDefault();
       pushUndo();
       twqTargets().forEach(function (bb) {
-        if (Array.isArray(bb.tws)) bb.tws.splice(i, 1);
+        if (Array.isArray(bb.tws)) replacePresetTracks(bb, 'tws', bb.tws.filter((_, j) => i !== j));
       });
       twSel = null;
       renderAll();
@@ -7168,7 +8180,7 @@ import { composer } from './composer.js';
 
   // One velocity vector, two input formats. Keep the heading if the speed is zero.
   function hasFreeVelocity(b) {
-    return b && ['bullet', 'normal', 'arrow', 'circle', 'solid', 'pairH', 'pairV'].includes(b.kind);
+    return isBoardLayer(b) || b && ['bullet', 'normal', 'arrow', 'circle', 'solid', 'pairH', 'pairV'].includes(b.kind);
   }
   function moveDirection(b) {
     return b.hspeed || b.vspeed ? normAngle(Math.atan2(-b.vspeed, b.hspeed) * 180 / Math.PI) : b.direction ?? 0;
@@ -7305,17 +8317,25 @@ import { composer } from './composer.js';
       return button;
     }));
   }
-  function changeShape(edit) {
-    if (playing) setPlaying(false);
-    pushUndo();
+  function writeShape(edit) {
     const a = state.board, frame = Math.floor(curTime);
-    const value = { ...shapeAt(a, frame), ...edit };
-    if (!frame) Object.assign(a, value);
+    const current = shapeAt(a, frame);
+    const value = { ...current, ...edit };
+    if (value.shape !== current.shape || value.sides !== current.sides) delete value.polygonPoints;
+    if (!frame) {
+      delete a.polygonPoints;
+      Object.assign(a, value);
+    }
     else {
       a.shapeKeys = (a.shapeKeys || []).filter(k => k.time !== frame);
       if (edit) a.shapeKeys.push({ ...value, time: frame });
       a.shapeKeys.sort((l, r) => l.time - r.time);
     }
+  }
+  function changeShape(edit) {
+    if (playing) setPlaying(false);
+    pushUndo();
+    writeShape(edit);
     renderAll(); save();
   }
   $('a-shape').onchange = e => changeShape({ shape: e.target.value });
@@ -7350,6 +8370,7 @@ import { composer } from './composer.js';
   }
 
   function objectLabel(b) {
+    if (isBoardLayer(b)) return (b.kind === 'boardCut' ? '− ' : '+ ') + (b.name?.trim() || OBJECT_LABELS[b.kind] + ' · ' + msg(shapes[layerShape(b)]) + ' #' + b.id);
     return b.name?.trim() || (b.kind === 'attack' && msg(attackNames[b.attack?.mode] || '攻击段') + ' #' + b.id) || (b.kind === 'presetInstance' && presetById(b.presetId)?.name) ||
       b.assetName || (OBJECT_LABELS[b.kind] || msg('骨头')) + ' #' + b.id;
   }
@@ -7398,7 +8419,7 @@ import { composer } from './composer.js';
     }
     for (const item of control.children) {
       if (item instanceof HTMLOptionElement) {
-        if (item.value !== 'mixed') options.append(choice(item));
+        if (!item.disabled && item.value !== 'mixed') options.append(choice(item));
         continue;
       }
       const track = document.createElement('details');
@@ -7450,6 +8471,7 @@ import { composer } from './composer.js';
 
   function renderList() {
     $('scene-board').querySelector('span').textContent = state.trackNames?.board || msg('战斗框');
+    $('scene-camera').querySelector('span').textContent = trackLabel('camera');
     $('scene-soul').querySelector('span').textContent = trackLabel('soul');
     const soulVisible = !state.soulHidden;
     const soulToggle = $('scene-soul-vis');
@@ -7462,8 +8484,9 @@ import { composer } from './composer.js';
     if (!collapsed) collapsedObjectTracks.set(state, collapsed = new Set());
     const escape = value => value.replace(/[&<>]/g, character =>
       ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character]);
+    const bounds = settings.showOut ? playableBoard() : null;
     function item(b) {
-      const oob = (settings.showOut && boneOutOfBoard(boneView(b))) ? '<span class="oob" title="' + msg('越出战斗框') + '">⚠</span>' : '';
+      const oob = (bounds && boneOutOfBoard(boneView(b), bounds)) ? '<span class="oob" title="' + msg('越出战斗框') + '">⚠</span>' : '';
       return '<li class="row' + (selected.has(b.id) ? ' selected' : '') + (b.hidden ? ' is-hidden' : '') +
         '" data-id="' + b.id + '" draggable="true" title="' + msg('双击重命名') + '">' +
         '<span class="dot" style="background:' + (isEmitter(b) ? '#6caaf2' : (TYPE_COLORS[b.type] || '#fff')) + '"></span>' +
@@ -7683,7 +8706,7 @@ import { composer } from './composer.js';
   let tlOnlySel = false;   // 只展示选中元素的缓动
 
   function twHostKey(host) { return host === state.board ? 'board' : host === state.camera ? 'camera' : ('b' + host.id); }
-  function twHostStart(host) { return host === state.board ? 0 : (host.time || 0); }
+  function twHostStart(host) { return host === state.board ? 0 : (creationHost(host).time || 0); }
   function twHostTws(host) { return Array.isArray(host.tws) ? host.tws : []; }
   function twTimes(tw, host) {
     const s = twHostStart(host) + Math.max(0, tw.delay || 0);
@@ -7713,6 +8736,7 @@ import { composer } from './composer.js';
   }
   /* 轨道排版：手动指定的轨道优先落位，其余按开始帧自动装箱；同一轨道内不重叠 */
   function timelineBarDuration(b) {
+    b = creationHost(b);
     if (b.kind === 'camera') return 1;
     if (b.repeatEffect?.sequence) {
       const life = objectLifespan(b);
@@ -7730,7 +8754,7 @@ import { composer } from './composer.js';
   function twLanePack(list, override) {
     const meta = list.filter((b) => !isSoul(b)).map(function (b) {
       const ov = override ? override.get(b.id) : null;
-      const t = ov ? ov.t : (b.time || 0);
+      const t = ov ? ov.t : (creationHost(b).time || 0);
       const d = ov ? ov.d : timelineBarDuration(b);
       const tr = ov && ov.track !== undefined ? ov.track : b.track;
       return { b: b, t: t, end: d < 0 ? Infinity : t + d, track: typeof tr === 'number' ? tr : null };
@@ -7792,7 +8816,7 @@ import { composer } from './composer.js';
     return best;
   }
 
-  const MOD_COLORS = { formula: '#e7a66b', random: '#c391cf' };
+  const MOD_COLORS = { formula: '#e7a66b', random: '#c391cf', shaker: '#89dcd1' };
 
   function pushModRows(rows, host) {
     (host.mods || []).forEach((mod, index) => {
@@ -7801,6 +8825,7 @@ import { composer } from './composer.js';
   }
 
   function modTimes(row) {
+    if (spawnMod(row.host, row.mod)) { const s = twHostStart(row.host); return { s, e: s + 1 }; }
     const start = twHostStart(row.host) + row.mod.delay;
     return { s: start, e: Math.max(start, Math.min(timelineTotal(), start + modDuration(row.mod, row.host))) };
   }
@@ -7819,7 +8844,7 @@ import { composer } from './composer.js';
     g.globalAlpha = 0.72;
     g.fillRect(left, y + 2, width, height - 4);
     g.globalAlpha = 1;
-    if (row.mod.kind === 'random') {
+    if (row.mod.kind === 'random' || row.mod.shake_random) {
       g.save();
       g.beginPath();
       g.rect(left, y + 2, width, height - 4);
@@ -7946,15 +8971,6 @@ import { composer } from './composer.js';
     if (host === state.board) return BOARD_PROPS.includes(prop);
     return boneTweenProps(host).some(function ([key]) { return key === prop; });
   }
-  function twRowIndex(key, index) {
-    const rows = twRows();
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      if (r.kind === 'tw' && r.key === key && r.clips.some(clip => clip.index === index)) return i;
-    }
-    return -1;
-  }
-
   const BEATS_PER_BAR = 4;
 
   function beatGridStep(m) {
@@ -8064,7 +9080,7 @@ import { composer } from './composer.js';
     /* 尺子 */
     g.fillStyle = '#191919';
     g.fillRect(0, 0, m.w, TL_RULER);
-    g.font = '16px FZXS, monospace';
+    g.font = labelFont;
     g.textBaseline = 'middle';
     g.textAlign = 'left';
     g.strokeStyle = 'rgba(255,255,255,0.3)';
@@ -8081,6 +9097,14 @@ import { composer } from './composer.js';
     /* 发射器子弹存活到发射结束之后的尾段：按发射器 id 汇总最晚消失帧 */
     const bulletTail = new Map();
     if (state.bones.some(isEmitter)) {
+      for (const plan of emissionSchedule().periodic) {
+        let i = plan.count - 1;
+        while (plan.skip.has(i)) i--;
+        if (i < 0) continue;
+        const last = plan.last ??= plan.make(i).bone;
+        const id = plan.emitter.id;
+        bulletTail.set(id, Math.max(bulletTail.get(id) ?? 0, last.time + objectLifespan(last)));
+      }
       for (const shot of emissionSchedule().shots) {
         if (shot.lifeEnd === undefined) continue;   // 嵌套发射器实例，不算子弹
         if (shot.emissionRoot !== shot.emissionSource) continue;
@@ -8111,7 +9135,7 @@ import { composer } from './composer.js';
           if (hasShapes(host)) {
             const keys = [{ ...shapeAt(host, 0), time: 0 }, ...(host.shapeKeys || [])];
             g.save(); g.globalAlpha = 1;
-            g.font = '14px FZXS, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'middle';
+            g.font = '14px ' + canvasFamily; g.textAlign = 'left'; g.textBaseline = 'middle';
             keys.forEach((k, i) => {
               const x = tlX(k.time, m), end = tlX(keys[i + 1]?.time ?? m.total, m);
               if (end < m.x0 || x > m.w || end <= x) return;
@@ -8167,8 +9191,15 @@ import { composer } from './composer.js';
         g.globalAlpha = sel ? 0.85 : 0.55;
         g.fillStyle = col;
         const lineY = y + bh / 2;
-        g.fillRect(x0, lineY - 2, w, 4);
-        g.globalAlpha = 1;
+        if (w >= 28 && bh >= 14) {
+          g.globalAlpha = sel ? 0.22 : 0.12;
+          g.fillRect(x0, y, w, bh);
+          g.globalAlpha = 1;
+          if (x1 >= m.x0 && x0 <= m.w) drawCurveClip(g, tw, x0, y, w, bh, sel ? '#ff0' : col);
+        } else {
+          g.fillRect(x0, lineY - 2, w, 4);
+          g.globalAlpha = 1;
+        }
 
         /* 超出骨头存活时长的部分：暗色遮罩 */
         if (host !== state.board && host.duration >= 0) {
@@ -8193,7 +9224,7 @@ import { composer } from './composer.js';
 
     if (!state.bones.length && m.h - TL_RULER - rows.length * TL_LANE >= 28) {
       g.fillStyle = 'rgba(255,255,255,0.52)';
-      g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
+      g.font = labelFont;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText(msg('拖动资源到此处添加弹幕'), (m.w + m.x0) / 2, TL_RULER + rows.length * TL_LANE + 18);
@@ -8228,7 +9259,7 @@ import { composer } from './composer.js';
         g.fillStyle = 'rgba(20,22,28,0.9)';
         g.fillRect(hx + 3, 1, 38, 15);
         g.fillStyle = '#cfd4df';
-        g.font = '10px FZXS, Consolas, monospace';
+        g.font = '10px ' + canvasFamily;
         g.textAlign = 'left';
         g.textBaseline = 'middle';
         g.fillText(String(tlHover.f), hx + 6, 9);
@@ -8286,7 +9317,7 @@ import { composer } from './composer.js';
           const label = tlDrag.targetLane === -1 ? trackLabel('soul') + ' · ' + timeText(pa.t) :
             (tlDrag.invalid ? msg('⚠ 重叠 · ') : '') + trackLabel(tlDrag.targetLane ?? 0) + ' · '
               + timeText(pa.t) + ' → ' + (pa.d < 0 ? '∞' : timeText(pa.t + pa.d)) + '  (' + (pa.d < 0 ? '∞' : timeText(pa.d, pa.t)) + ')';
-          g.font = '10px FZXS, Consolas, monospace';
+          g.font = '10px ' + canvasFamily;
           const lw = g.measureText(label).width + 12;
           const fx = tlX(clamp(tlDrag.t0 + tlDrag.follow.delta, 0, m.total), m);
           const bx = clamp(fx, m.x0 + 2, Math.max(m.x0 + 2, m.w - lw - 2));
@@ -8366,6 +9397,7 @@ import { composer } from './composer.js';
 
   /* 单根骨头的轨道条 */
   function drawBoneBar(g, m, b, y, bh, soloRows, bulletTail, cueEnd) {
+    b = creationHost(b);
     if (b.kind === 'blaster' && !b.repeatEffect?.sequence) {
       drawBlasterBar(g, m, b, y, bh, b.hidden || (soloRows && !b.solo));
       return;
@@ -8386,6 +9418,7 @@ import { composer } from './composer.js';
       && (tlDrag.items || []).some(function (it) { return it.id === b.id; });
     g.globalAlpha = (sel ? 1 : (alive || isSoul(b) ? 0.8 : 0.4)) * (dimmed ? 0.35 : 1) * (dragging ? 0.35 : 1);
     g.fillStyle = sel ? '#ffff00' : b.kind === 'audio' ? '#444' : b.kind === 'presetInstance' ? '#c8c8c8' :
+      b.kind === 'boardAdd' ? '#55eacf' : b.kind === 'boardCut' ? '#ff976d' :
       isEmitter(b) ? '#adadad' : isSoul(b) ? '#424242' : (TYPE_COLORS[b.type] || '#ffffff');
     tlRect(g, x0, y, w, bh);
     g.fill();
@@ -8411,7 +9444,7 @@ import { composer } from './composer.js';
       drawAudioWaveform(g, m, b, x0, y + header, w, bh - header, t1 - t0);
       if (header && w > 16) {
         g.fillStyle = sel ? '#000' : '#fff';
-        g.font = '10px FZXS, sans-serif';
+        g.font = '10px ' + canvasFamily;
         g.textAlign = 'left';
         g.textBaseline = 'middle';
         g.fillText(label, x0 + 6, y + 7, w - 12);
@@ -8428,6 +9461,16 @@ import { composer } from './composer.js';
       g.stroke();
     }
     if (isEmitter(b)) {
+      const first = firstEmissionFrame(b), period = b.emitInterval;
+      const count = emissionCount(b, first, m.total);
+      g.fillStyle = '#111';
+      const stride = Math.max(1, Math.ceil(3 / (period * m.ppf)));
+      const begin = Math.max(0, Math.ceil((m.off - b.time - first) / period));
+      for (let i = begin; i < count; i += stride) {
+        const x = tlX(b.time + first + i * period, m);
+        if (x > m.x1) break;
+        g.fillRect(x, y, 1, 4);
+      }
       const tailX = tlX(Math.min(bulletTail.get(b.id) ?? 0, m.total), m);
       if (tailX > x1 + 0.5) {
         g.globalAlpha = 0.18;
@@ -8440,14 +9483,14 @@ import { composer } from './composer.js';
     if (w > (b.name ? 16 : 64) && b.kind !== 'audio') {
       const n = twHostTws(b).length;
       g.fillStyle = isSoul(b) && !sel ? '#fff' : '#080808';
-      g.font = '16px FZXS, monospace';
+      g.font = labelFont;
       g.textAlign = 'left';
       g.textBaseline = 'middle';
       const duration = timelineBarDuration(b);
       const label = b.name || (b.repeatEffect?.sequence ? objectLabel(b) + ' × ' + b.repeatEffect.loopCount : b.kind === 'attack' ? objectLabel(b) : b.kind === 'presetInstance' ? (presetById(b.presetId)?.name || OBJECT_LABELS[b.kind]) :
         isSoul(b) ? OBJECT_LABELS[b.kind] + (b.emissionRoot == null ? '' : msg(' · 预设/发射器')) : '#' + b.id +
         (duration >= 0 ? ' ' + timeText(duration, b.time) : ' ∞') + (n ? ' ⇢' + n : ''));
-      g.fillText(label, x0 + 9, y + bh / 2, w - 14);
+      g.fillText(isBoardLayer(b) ? objectLabel(b) : isEmitter(b) && b.emitCount === -1 ? '∞ ' + label : label, x0 + 9, y + bh / 2, w - 14);
     }
     if (presetsView && isEmitter(b)) {
       g.fillStyle = '#26445d';
@@ -8506,7 +9549,7 @@ import { composer } from './composer.js';
     g.stroke();
     if (w > 40) {
       g.fillStyle = 'rgba(0,0,0,0.66)';
-      g.font = '9px FZXS, Consolas, monospace';
+      g.font = '9px ' + canvasFamily;
       g.textAlign = 'left';
       g.textBaseline = 'middle';
       g.fillText('#' + b.id, x0 + 4, y + bh / 2 + 0.5);
@@ -8544,7 +9587,7 @@ import { composer } from './composer.js';
     g.fillRect(0, 0, m.x0, m.h);
     g.fillStyle = '#191919';
     g.fillRect(0, 0, m.x0, TL_RULER);
-    g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
+    g.font = labelFont;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#a9afb9';
@@ -8561,7 +9604,7 @@ import { composer } from './composer.js';
           g.fillStyle = '#383838'; g.fillRect(0, y, m.x0, TL_LANE);
         }
         g.fillStyle = selected.has('camera') ? '#ff0' : '#fff';
-        g.font = '16px FZXS, sans-serif';
+        g.font = labelFont;
         g.fillText(trackLabel('camera'), 9, y + TL_LANE / 2, m.x0 - 38);
         drawGutterChip(g, m.x0 - 25, y + TL_LANE / 2 - 8, row.host.movable ? 'eye' : 'eye-off', row.host.movable);
         return;
@@ -8589,7 +9632,7 @@ import { composer } from './composer.js';
       const allHidden = bones?.length && bones.every(function (b) { return b.hidden; });
       g.textAlign = 'left';
       g.textBaseline = 'middle';
-      g.font = '16px FZXS, "Microsoft YaHei", sans-serif';
+      g.font = labelFont;
       g.fillStyle = active ? '#ff0' : isTween ? '#b0b8c4' : (allHidden ? '#7b828d' : '#e0e5ec');
       g.fillText(label, isTween ? 22 : 9, y + TL_LANE / 2, m.x0 - (isTween ? 28 : 54));
       /* 轨道级「显 / 独」：控制该轨道上全部对象 */
@@ -8613,7 +9656,7 @@ import { composer } from './composer.js';
     g.lineTo(x - 4, TL_RULER - 6);
     g.closePath();
     g.fill();
-    g.font = '9px FZXS, Consolas, monospace';
+    g.font = '9px ' + canvasFamily;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillText(label, x + 5, TL_RULER - 6);
@@ -8626,7 +9669,7 @@ import { composer } from './composer.js';
     if (TL_RULER === TL_TICKS) return;
     g.fillStyle = '#252a34';
     g.fillRect(0, TL_TICKS, m.w, TL_LABEL_HEIGHT);
-    g.font = '10px FZXS, sans-serif';
+    g.font = '10px ' + canvasFamily;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#b8bfce';
@@ -8670,11 +9713,48 @@ import { composer } from './composer.js';
   }
 
   function saveTimelineAnnotations() {
+    renderTimelineMarkerList();
     drawTimeline();
     save();
   }
 
-  $('tl-add-marker').onclick = () => openTimelineMarker();
+  function renderTimelineMarkerList() {
+    const list = $('tl-marker-list');
+    if (!$('tl-marker-jump').open) return;
+    const markers = (state.markers || []).filter(marker => marker.frame <= timelineTotal());
+    list.replaceChildren();
+    if (!markers.length) {
+      const empty = document.createElement('div');
+      empty.className = 'hint';
+      empty.textContent = msg('当前时间轴没有可跳转的标签');
+      list.append(empty);
+      return;
+    }
+    for (const marker of markers) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = timeText(marker.frame) + '  ' + marker.label;
+      button.onclick = () => {
+        const menu = $('tl-marker-jump');
+        menu.open = false;
+        menu.querySelector('summary').focus();
+        setPlaying(false);
+        const m = tlMetrics();
+        if (marker.frame < m.off || marker.frame > m.off + m.viewSpan) {
+          tlOffset = marker.frame - m.viewSpan / 2;
+        }
+        seek(marker.frame);
+      };
+      list.append(button);
+    }
+  }
+
+  $('tl-marker-jump').addEventListener('toggle', renderTimelineMarkerList);
+  $('tl-add-marker').onclick = () => {
+    $('tl-marker-jump').open = false;
+    $('tl-marker-jump').querySelector('summary').focus();
+    openTimelineMarker();
+  };
   $('timeline-marker-cancel').onclick = () => markerDialog.close();
   $('timeline-marker-delete').onclick = () => {
     if (!editingMarker) return;
@@ -8896,7 +9976,7 @@ import { composer } from './composer.js';
       tlRect(g, marker.x - 6, y, 12, h);
       g.fill();
       if (h >= 9) {
-        g.font = '9px FZXS, sans-serif';
+        g.font = '9px ' + canvasFamily;
         g.textAlign = 'center';
         g.textBaseline = 'middle';
         g.fillStyle = '#111923';
@@ -8944,6 +10024,8 @@ import { composer } from './composer.js';
         const left = tlX(time.s, m), right = tlX(time.e, m);
         const reach = Math.min(TL_EDGE, Math.max(2, (right - left) / 3));
         const start = Math.abs(p.x - left), end = Math.abs(p.x - right);
+        // The decay and wait determine a shaker's length. Both ends move the clip.
+        if (row.mod.kind === 'shaker' && p.x >= left - reach && p.x <= right + reach) return { type: 'modBar', row };
         if (Math.min(start, end) <= reach) return { type: start < end ? 'modL' : 'modR', row };
         if (p.x >= left && p.x <= right) return { type: 'modBar', row };
         return { type: 'empty', t: clamp(Math.round(tf), 0, m.total) };
@@ -9148,6 +10230,8 @@ import { composer } from './composer.js';
   }
 
   function seek(t) {
+    if (pausedOnHit) setPlaying(false);
+    resetHitFeedback();
     curTime = clamp(Math.round(t), 0, timelineTotal());
     updateTimeUI();
     syncInputs(false);
@@ -9293,6 +10377,7 @@ import { composer } from './composer.js';
 
   const polygonInsets = new WeakMap();
   function confineSoul(point, board) {
+    if (board.region) return confineToRegion(point,board.region);
     if (board.vertices) {
       if (!polygonInsets.has(board)) polygonInsets.set(board, polygonForSoul(board));
       const vertices = polygonInsets.get(board);
@@ -9362,9 +10447,8 @@ import { composer } from './composer.js';
       const v = boneView(b);
       for (const part of boneMode(b).pair ? pairViews(v) : [v]) {
         const c = boneCenter(part), q = rotatePoint(point.x - c.x, point.y - c.y, c.angle);
-        const w = b.kind === 'bullet' ? 5 * Math.abs(b.scaleX ?? 1) : Math.max(5, part.length / 2);
-        const h = b.kind === 'bullet' ? 5 * Math.abs(b.scaleY ?? 1) : 5;
-        if (Math.hypot(Math.max(0, Math.abs(q.x) - w), Math.max(0, Math.abs(q.y) - h)) <= 30) return true;
+        const rect = b.kind === 'bullet' ? bulletBounds(part, true) : { x: 0, y: 0, w: Math.max(5, part.length / 2), h: 5 };
+        if (Math.hypot(Math.max(0, Math.abs(q.x - rect.x) - rect.w), Math.max(0, Math.abs(q.y - rect.y) - rect.h)) <= 30) return true;
       }
     }
     return false;
@@ -9394,6 +10478,7 @@ import { composer } from './composer.js';
         break;
       case 'soulPurple':
         stepRails(point, actor, input, p => {
+          if (board.region) return board.region.contains(p.x,p.y);
           const q = boardLocal(board, p.x, p.y);
           return !limitLocal(board, q.x, q.y);
         });
@@ -9511,7 +10596,7 @@ import { composer } from './composer.js';
       const span = twSpan(t);
       return soulDt >= span.s && soulDt <= span.e;
     });
-    const board = boardView();
+    const board = playableBoard(curTime,objects);
     const platforms = ['soulBlue', 'soulGravity'].includes(actor.kind) ? objects.filter((b) => b.kind === 'platform')
       .map((b) => ({ b, view: boneView(b) })) : [];
     while (point.frames >= 1) {
@@ -9529,58 +10614,159 @@ import { composer } from './composer.js';
     }
   }
 
-  // Preview only. Model the 640 x 480 battle room, bone shaft and default 10 px
-  // soul mask. GameMaker owns exact sprite masks, invulnerability and HP/KR.
-  function previewBulletEvents(objects) {
-    const green = soulPreview && !state.soulHidden && soulAtTime(curTime).kind === 'soulGreen';
-    if (green) soulPreview.frontArrow = null;
-    for (const b of objects) {
-      if (b.kind !== 'guardArrow' || previewRemoved.has(b.id) || !soulPreview || state.soulHidden) continue;
-      const v = boneView(b);
-      if (green && arrowBlocked(soulPreview, v)) {
-        previewRemoved.add(b.id); soulPreview.flash = 4;
-        if (soulIsVisible(soulAtTime(curTime))) playGameEffect('snd_ding');
-      } else if (Math.hypot(v.x - soulPreview.x, v.y - soulPreview.y) < 8) {
-        previewRemoved.add(b.id);
-      } else if (green && !b.type) soulPreview.frontArrow ??= b.id;
-    }
-    for (const b of objects) {
-      if (previewRemoved.has(b.id) || !(b.auto_destroy || b.disposable || b.type === 4 && (b.kind === 'bullet' || soulShots.length))) continue;
-      const v = boneView(b);
-      const pair = boneMode(b).pair;
-      for (const part of pair ? pairViews(v) : [v]) {
-        const id = pair ? b.id + ':' + part.key : b.id;
-        if (previewRemoved.has(id)) continue;
-        const center = boneCenter(part);
-        const rad = center.angle * Math.PI / 180;
-        const c = Math.abs(Math.cos(rad)), s = Math.abs(Math.sin(rad));
-        const bullet = b.kind === 'bullet';
-        const halfWidth = bullet ? 5 * Math.abs(animatedField(b, 'scaleX', v.dt)) :
-          b.kind === 'platform' ? v.length / 2 : supportsPath(b) ? Math.max(0, part.length / 2 - 1) : 0;
-        const halfHeight = bullet ? 5 * Math.abs(animatedField(b, 'scaleY', v.dt)) : supportsPath(b) ? 3 : 0;
-        const dx = halfWidth * c + halfHeight * s, dy = halfWidth * s + halfHeight * c;
-        if (b.type === 4 && soulShots.length) {
-          const hit = soulShots.findIndex(shot => {
-            const p = rotatePoint(shot.x - center.x, shot.y - center.y, center.angle);
-            return Math.abs(p.x) <= halfWidth + 4 && Math.abs(p.y) <= halfHeight + 6;
-          });
-          if (hit >= 0) {
-            soulShots.splice(hit, 1); previewRemoved.add(id); continue;
-          }
-        }
-        if (b.auto_destroy && (center.x + dx < 0 || center.x - dx >= GAME_W || center.y + dy < 0 || center.y - dy >= GAME_H)) {
-          previewRemoved.add(id);
-        } else if (soulPreview && !state.soulHidden && (b.disposable || bullet && b.type === 4)) {
-          const x = soulPreview.x - center.x, y = soulPreview.y - center.y;
-          const local = rotatePoint(x, y, center.angle);
-          const reach = 5 * (c + s);
-          if (Math.abs(x) < dx + 5 && Math.abs(y) < dy + 5 && Math.abs(local.x) < halfWidth + reach &&
-              Math.abs(local.y) < halfHeight + reach) previewRemoved.add(id);
-        }
-      }
-      if (pair && PAIR_LENGTH_KEYS.every(key => previewRemoved.has(b.id + ':' + key))) previewRemoved.add(b.id);
+  // UTEU preview masks in room space. The HUD, ghosts, warning outlines,
+  // platforms and GB heads are intentionally absent from this list.
+  function hasProjectileMask(b) {
+    return !isEmitter(b) && (!specialKinds.has(b.kind) || b.kind === 'roundWall' || b.kind === 'boneWall' ||
+      b.kind === 'blaster' || b.kind === 'guardArrow');
+  }
+
+  function forEachMask(v, visit) {
+    const b = v.src;
+    if (b.kind === 'blaster') {
+      const { fire, fade } = blasterAlarms(b);
+      const beam = beamAt(Math.floor(v.dt), fire, fade, twBase(b, 'scaleX'), twBase(b, 'scaleY'));
+      if (beam?.active) visit(maskBox(v, beam.width / 2, 7 * beam.height, beam.start + beam.width / 2), b.id);
+    } else if (b.kind === 'guardArrow') {
+      visit(maskBox(v, 12.5, 6.5, 12.5), b.id);
+    } else if (b.kind === 'bullet') {
+      const { x, y, w, h } = bulletBounds(v, true);
+      const delta = rotatePoint(x, y, -v.angle);
+      visit(maskBox({ x: v.x + delta.x, y: v.y + delta.y, angle: v.angle }, w, h), b.id);
+    } else {
+      forEachBonePart(v, part => visit(boneMask(part), part.key ? b.id + ':' + part.key : b.id));
     }
   }
+
+  const hitStatus = $('hit-status');
+  let pausedOnHit = false;
+  let hitCount = 0, lastHit = null, touching = false, lastHurtSound = -Infinity, healFrame = -Infinity;
+  function resetHitFeedback() {
+    hitCount = 0;
+    lastHit = null;
+    touching = false;
+    lastHurtSound = healFrame = -Infinity;
+    hitStatus.hidden = true;
+    hitStatus.textContent = '';
+  }
+
+  function reportContact(hit) {
+    const started = hit && !touching;
+    touching = !!hit;
+    hitStatus.toggleAttribute('data-contact', touching);
+    if (!started) return false;
+    lastHit = { frame: curTime, x: soulPreview.x, y: soulPreview.y, box: hit.box, name: objectLabel(hit.b),
+      wall: hit.b.kind === 'boneWall' || hit.b.kind === 'roundWall', inside: insideBoardOnly(hit.b) };
+    hitCount++;
+    hitStatus.textContent = msg('受击') + ' × ' + hitCount + '   ·   ' + curTime + msg('帧') + '   ·   ' + lastHit.name;
+    hitStatus.hidden = false;
+    if (curTime - lastHurtSound >= 10) {
+      playEditorSound('snd_hurt.wav');
+      lastHurtSound = curTime;
+    }
+    return $('opt-hit-pause').checked;
+  }
+
+  function outlineMask(box, color, clipped = false, width = 1) {
+    if (!box.halfWidth || !box.halfHeight) return;
+    ctx.save();
+    if (clipped) clipToBoard(drawingBoard || playableBoard());
+    ctx.transform(box.c, box.s, -box.s, box.c, box.x, box.y);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = S(width);
+    ctx.strokeRect(-box.halfWidth, -box.halfHeight, 2 * box.halfWidth, 2 * box.halfHeight);
+    ctx.restore();
+  }
+
+  function drawContactPreview(masks, point) {
+    const maskBoard = boardMask.checked;
+    if (masks) {
+      for (const v of masks) {
+        const b = v.src;
+        const clipped = b.kind === 'boneWall' || b.kind === 'roundWall' || (maskBoard && insideBoardOnly(b));
+        if (clipped) { ctx.save(); clipToBoard(drawingBoard || playableBoard()); }
+        forEachMask(v, box => outlineMask(box, b.type === 3 ? '#47ffae' : '#ff4785'));
+        if (clipped) ctx.restore();
+      }
+      if (point) outlineMask(maskBox({ x: point.x, y: point.y, angle: 0 }, soulHalfSize, soulHalfSize), '#38ffea');
+    }
+    if (!point || !(playing || pausedOnHit) || !$('opt-hits').checked) return;
+    if (pausedOnHit && lastHit) outlineMask(lastHit.box, '#ff3858', lastHit.wall || (maskBoard && lastHit.inside), 2);
+    const hurt = touching || (lastHit && curTime - lastHit.frame < 12);
+    if (!hurt && curTime - healFrame >= 10) return;
+    const marker = hurt && !touching ? lastHit : point;
+    ctx.save();
+    ctx.translate(marker.x, marker.y);
+    const size = 11 + S(2);
+    ctx.beginPath();
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+      ctx.moveTo(sx * size, sy * (size - 6));
+      ctx.lineTo(sx * size, sy * size);
+      ctx.lineTo(sx * (size - 6), sy * size);
+    }
+    ctx.lineWidth = S(4); ctx.strokeStyle = '#000'; ctx.stroke();
+    ctx.lineWidth = S(2); ctx.strokeStyle = hurt ? '#ff424d' : '#36ff87'; ctx.stroke();
+    ctx.restore();
+  }
+
+  function previewBulletEvents(objects, moving) {
+    const actor = soulAtTime(curTime);
+    const point = !state.soulHidden && soulIsVisible(actor) ? soulPreview : null;
+    const green = point && actor.kind === 'soulGreen';
+    if (green) point.frontArrow = null;
+    const feedback = point && $('opt-hits').checked;
+    let hit = null;
+    const outside = box => box.x + box.dx < 0 || box.x - box.dx >= GAME_W ||
+      box.y + box.dy < 0 || box.y - box.dy >= GAME_H;
+    for (const b of objects) {
+      if (previewRemoved.has(b.id)) continue;
+      if (b.kind === 'platform') {
+        if (b.auto_destroy) {
+          const v = boneView(b);
+          if (outside(maskBox(v, v.length / 2, 0))) previewRemoved.add(b.id);
+        }
+        continue;
+      }
+      if (!hasProjectileMask(b)) continue;
+      const arrow = b.kind === 'guardArrow';
+      const yellow = !arrow && b.type === 4;
+      if (!feedback && !arrow && !b.auto_destroy && !b.disposable && !yellow) continue;
+      const v = boneView(b);
+      if (arrow && green && arrowBlocked(point, v)) {
+        previewRemoved.add(b.id); point.flash = 4;
+        playGameEffect('snd_ding');
+        continue;
+      }
+      // Composite objects leave the room as a unit, never on the exit of one edge.
+      const composite = ['circle', 'solid', 'arrow'].includes(b.kind);
+      if (composite && b.auto_destroy && outside(maskBox(v, 0, 0))) {
+        previewRemoved.add(b.id);
+        continue;
+      }
+      forEachMask(v, (box, id) => {
+        if (previewRemoved.has(id)) return;
+        if (yellow && soulShots.length) {
+          const index = soulShots.findIndex(shot => {
+            const dx = shot.x - box.x, dy = shot.y - box.y;
+            return Math.abs(dx * box.c + dy * box.s) <= box.halfWidth + 4 &&
+              Math.abs(dy * box.c - dx * box.s) <= box.halfHeight + 6;
+          });
+          if (index >= 0) { soulShots.splice(index, 1); previewRemoved.add(id); return; }
+        }
+        if (!composite && b.auto_destroy && outside(box)) { previewRemoved.add(id); return; }
+        if (!point || !touchesSoul(box, point)) return;
+        if (feedback) {
+          if (arrow || harmful(b.type, moving)) hit ??= { b, box };
+          else if (b.type === 3) healFrame = curTime;
+        }
+        if (arrow || b.disposable || (yellow && (b.kind === 'bullet' || b.kind === 'blaster'))) previewRemoved.add(id);
+      });
+      if (arrow && green && !b.type && !previewRemoved.has(b.id)) point.frontArrow ??= b.id;
+      if (boneMode(b).pair && PAIR_LENGTH_KEYS.every(key => previewRemoved.has(b.id + ':' + key))) previewRemoved.add(b.id);
+    }
+    return reportContact(hit);
+  }
+
 
   const liveAims = new Map();
   function lockShots(objects, frame) {
@@ -9595,76 +10781,90 @@ import { composer } from './composer.js';
     if (liveAims.size) emissionCache = null;
     liveAims.clear();
   }
-  function setPlaying(v) {
+  function resetPreviewRun() {
     resetAims();
     previewRemoved.clear();
+    clearSoulPreview();
+    for (const id of playingAudio.keys()) stopPreviewAudio(id);
+    resetGameEffects();
+  }
+  function setPlaying(v, freeze = false) {
+    const resume = v && pausedOnHit;
+    if (playRequest) cancelAnimationFrame(playRequest);
+    playRequest = 0;
     playing = !!v;
+    pausedOnHit = freeze;
     $('tl-play').setAttribute('aria-pressed', String(playing));
     $('tl-play').querySelector('span').textContent = playing ? msg('暂停') : msg('播放');
     playLast = 0;
     if (!playing) {
-      clearSoulPreview();
       soulKeys.clear();
-      for (const id of playingAudio.keys()) stopPreviewAudio(id);
-      resetGameEffects();
+      if (freeze) {
+        for (const id of playingAudio.keys()) stopPreviewAudio(id);
+        resetGameEffects();
+        lastEffectFrame = curTime;
+      } else resetPreviewRun();
+      return;
     }
-    if (playing) {
-      const r = playRange();
-      if (curTime < r.a || curTime >= r.b) curTime = r.a;
-      requestAnimationFrame(playStep);
+    const r = playRange();
+    const resetTime = curTime < r.a || curTime >= r.b;
+    if (resetTime) curTime = r.a;
+    if (!resume || resetTime) {
+      resetPreviewRun();
+      resetHitFeedback();
     }
+    playRequest = requestAnimationFrame(playStep);
   }
 
   function playStep(ts) {
     if (!playing) return;
+    playRequest = 0;
     if (!playLast) playLast = ts;
     const ms = Math.min(100, ts - playLast);
     playLast = ts;
     const r = playRange();
-    let previous = curTime;
-    curTime += ms * 60 / 1000 * playSpeed;
-    if (curTime >= r.b) {
-      if ($('tl-loop').checked) {
-        curTime = previous = r.a;
-        resetAims();
-        previewRemoved.clear();
-        clearSoulPreview();
-        for (const id of playingAudio.keys()) stopPreviewAudio(id);
-        resetGameEffects();
+    const previous = curTime;
+    const target = previous + ms * 60 / 1000 * playSpeed;
+    const previewOn = previewVisibility();
+    const objectsBetween = (from, to) => state.bones.map(creationHost).filter(b => b.kind !== 'attack' && !b.repeatEffect && !isEmitter(b))
+      .concat(previewEmissions(from, to)).filter(b => previewOn(boneById(b.loopRoot ?? b.emissionRoot) || b) && !b.hidden);
+    let visible = objectsBetween(Math.floor(previous), Math.min(target, r.b - 1));
+    const active = t => visible.filter(b => t >= b.time && t - b.time < objectLifespan(b));
+    // Include the first frame and every crossed integer, even on a slow render
+    // or just before the end of an A–B loop. A hit freezes the actual player pose.
+    const step = (frame, dt) => {
+      curTime = frame;
+      const objects = active(frame);
+      const x = soulPreview?.x, y = soulPreview?.y;
+      advanceSoulPreview(objects, dt);
+      lockShots(objects, frame);
+      const moved = dt > 0 && Math.hypot(soulPreview.x - x, soulPreview.y - y) > 1e-7;
+      if (previewBulletEvents(objects, moved)) setPlaying(false, true);
+    };
+    if (!soulPreview) step(Math.floor(previous), 0);
+    for (let frame = Math.floor(previous) + 1; playing && frame <= target && frame < r.b; frame++) step(frame, 1);
+    if (playing) {
+      if (target < r.b) curTime = target;
+      else if ($('tl-loop').checked) {
+        resetPreviewRun();
+        resetHitFeedback();
+        visible = objectsBetween(r.a, r.a);
+        step(r.a, 0);
       } else {
         curTime = r.b;
         setPlaying(false);
       }
     }
     if (playing) {
-      const previewOn = previewVisibility();
-      const visible = state.bones.filter(b => b.kind !== 'attack' && !b.repeatEffect).concat(emissionSchedule().bones).filter((b) =>
-        previewOn(boneById(b.loopRoot ?? b.emissionRoot) || b) && !b.hidden);
-      // Do not skip a short cue, a shield impact or a shot when a render spans
-      // several game steps. Keep fractional time for smooth canvas playback.
-      const target = curTime;
-      const active = t => visible.filter(b => t >= b.time && t - b.time < objectLifespan(b));
-      for (let frame = Math.floor(previous) + 1; frame <= target; frame++) {
-        curTime = frame;
-        const objects = active(frame);
-        advanceSoulPreview(objects, 1);
-        lockShots(objects, frame);
-        previewBulletEvents(objects);
-      }
-      curTime = target;
-      const objects = active(target);
-      if (!soulPreview) {
-        advanceSoulPreview(objects, 0);
-        lockShots(objects, Math.floor(target));
-      }
-      syncPreviewAudio(objects);
+      syncPreviewAudio(active(curTime));
       syncGameEffects(visible);
     }
     updateTimeUI();
     draw();
     drawTimeline();
-    if (playing) requestAnimationFrame(playStep);
+    if (playing) playRequest = requestAnimationFrame(playStep);
   }
+
 
   function tlPoint(e) {
     const r = (e.target === tlRuler ? tlRuler : tlCv).getBoundingClientRect();
@@ -9805,112 +11005,50 @@ import { composer } from './composer.js';
     const cur = twCurrent();
     if (!cur) { twSel = null; return; }
     pushUndo();
-    for (const index of [...(twSel.indices || [cur.index])].sort((a, b) => b - a)) cur.host.tws.splice(index, 1);
+    const indices = new Set(twSel.indices || [cur.index]);
+    replacePresetTracks(cur.host, 'tws', cur.host.tws.filter((_, index) => !indices.has(index)));
     twSel = null;
     renderAll();
     save();
   }
 
-  /* 时间轴上就地编辑缓动 */
-  const bezInputs = [...$('tw-pop-bez').querySelectorAll('input')];
-  const bezPreset = $('bez-preset');
-  bezPreset.add(new Option(msg('选择预设'), ''));
-  BEZ_PRESETS.forEach(([label], index) => bezPreset.add(new Option(label, index)));
-  bezPreset.onchange = () => {
-    const curve = BEZ_PRESETS[Number(bezPreset.value)]?.[1];
-    if (bezPreset.value === '' || !curve) return;
-    bezInputs.forEach((input, i) => { input.value = curve[i]; });
-    pushUndo();
-    applyTwPop();
-  };
-  bezInputs.forEach(input => input.addEventListener('change', () => { pushUndo(); applyTwPop(); }));
-
-  function renderBezierControls(tw) {
-    $('tw-pop-bez').hidden = tw.type !== 'CUSTOM';
-    $('tw-pop-ease').disabled = tw.type === 'CUSTOM';
-    const custom = $('tw-pop-type').querySelector('option[value="CUSTOM"]');
-    if (custom) custom.disabled = !customAllowed(twCurrent().host, tw.prop);
-    if (tw.type !== 'CUSTOM') return;
-    const graph = $('bez-preview');
-    const ctx = graph.getContext('2d');
-    ctx.clearRect(0, 0, graph.width, graph.height);
-    ctx.strokeStyle = '#7fd4ff';
-    ctx.beginPath();
-    for (let i = 0; i <= 64; i++) {
-      const progress = i / 64;
-      ctx.lineTo(4 + (graph.width - 8) * progress, graph.height - 9 - (graph.height - 18) * twEaseValue(tw, progress));
-    }
-    ctx.stroke();
-  }
-
   function openTwPop(row) {
-    selectTw(row);
-    const el = $('tw-pop');
-    const host = row.host;
-    const tw = twHostTws(host)[row.index];
+    const { host, index } = row;
+    const tw = twHostTws(host)[index];
     if (!tw) return;
-    $('tw-pop-title').textContent = (host === state.board ? msg('战斗框') : host === state.camera ? msg('摄像机') : '#' + host.id) + ' · ' + propertyName(host, tw.prop);
+    if (playing) setPlaying(false);
+    selectTw(row);
+    const title = host === state.board ? msg('战斗框') : host === state.camera ? msg('摄像机') : '#' + host.id;
     const props = host === state.board ? TWQ_PROPS_BOARD : boneTweenProps(host);
-    $('tw-pop-fields').innerHTML = tweenFields(host, props, tw, true);
-    bezInputs.forEach((input, i) => { input.value = twBez(tw)[i]; });
-    renderBezierControls(tw);
-    el.style.display = 'block';
-    /* 定位到块附近 */
-    const m = tlMetrics();
-    const tt = twTimes(tw, host);
-    const lane = twRowIndex(row.key, row.index);
-    const cr = tlCv.getBoundingClientRect();
-    const tr = $('timeline').getBoundingClientRect();
-    let left = cr.left - tr.left + tlX(tt.s, m);
-    let top = cr.top - tr.top + TL_RULER + (lane + 1) * TL_LANE + 2;
-    left = clamp(left, 4, Math.max(4, tr.width - el.offsetWidth - 4));
-    if (top + el.offsetHeight > tr.height - 4) top = Math.max(4, top - el.offsetHeight - TL_LANE);
-    el.style.left = Math.round(left) + 'px';
-    el.style.top = Math.round(top) + 'px';
-    $('tw-pop-to').focus();
-    $('tw-pop-to').select();
+    const start = twHostStart(host);
+    function readFields() {
+      const prop = $('tw-pop-prop').value;
+      const from = $('tw-pop-from').valueAsNumber, to = $('tw-pop-to').valueAsNumber;
+      const delay = Math.max(0, readTimeValue($('tw-pop-delay').value, start, tw.delay));
+      const dur = Math.max(1, readTimeValue($('tw-pop-dur').value, start + delay, tw.dur));
+      return { prop, from: Number.isFinite(from) ? from : undefined, to: Number.isFinite(to) ? to : tw.to, delay, dur };
+    }
+    editCurve(tw, {
+      title, fields: tweenFields(host, props, tw, true),
+      canCustomize: prop => customAllowed(host, prop),
+      updateFields() { $('tw-pop-from').placeholder = fmt(twBase(host, $('tw-pop-prop').value)); },
+      duration: () => readFields().dur / 60,
+      sample(t, value) {
+        const draft = readFields();
+        const from = twStart(host, draft);
+        return timeText(t * draft.dur, start + draft.delay) + ' → ' + fmt(from + (draft.to - from) * value);
+      },
+      apply(data) {
+        pushUndo();
+        Object.assign(tw, readFields(), data);
+        if (tw.from === undefined) delete tw.from;
+        tw.delay = fitTween(host, tw, tw.delay);
+        renderAll();
+        save();
+      },
+      remove: deleteTwSel
+    });
   }
-
-  function applyTwPop() {
-    const cur = twCurrent();
-    if (!cur) return;
-    const tw = cur.tw;
-    tw.prop = $('tw-pop-prop').value;
-    const num = function (v, def) { const n = parseFloat(v); return isFinite(n) ? n : def; };
-    const fromRaw = String($('tw-pop-from').value).trim();
-    if (fromRaw === '') delete tw.from;
-    else tw.from = num(fromRaw, twBase(cur.host, tw.prop));
-    tw.to = num($('tw-pop-to').value, tw.to);
-    const start = twHostStart(cur.host);
-    const delay = readTimeValue($('tw-pop-delay').value, start, tw.delay || 0);
-    tw.dur = Math.max(1, readTimeValue($('tw-pop-dur').value, start + (tw.delay || 0), tw.dur));
-    tw.delay = fitTween(cur.host, tw, delay);
-    tw.type = $('tw-pop-type').value;
-    tw.ease = $('tw-pop-ease').value;
-    if (tw.type === 'CUSTOM') tw.bez = bezInputs.map(input => input.valueAsNumber);
-    Object.assign(tw, normalizeCustom(cur.host, tw));
-    $('tw-pop-type').value = tw.type;
-    $('tw-pop-delay').value = timeInputValue(tw.delay, start);
-    $('tw-pop-dur').value = timeInputValue(tw.dur, start + tw.delay);
-    renderBezierControls(tw);
-    renderAll();
-    save();
-  }
-
-  $('tw-pop-fields').addEventListener('change', () => {
-    pushUndo();
-    applyTwPop();
-  });
-  $('tw-pop-close').addEventListener('click', function () { $('tw-pop').style.display = 'none'; });
-  $('tw-pop-del').addEventListener('click', function () {
-    $('tw-pop').style.display = 'none';
-    deleteTwSel();
-    drawTimeline();
-  });
-  $('tw-pop').addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); pushUndo(); applyTwPop(); $('tw-pop').style.display = 'none'; drawTimeline(); }
-    else if (e.key === 'Escape') { e.preventDefault(); $('tw-pop').style.display = 'none'; }
-  });
 
   tlScroll.addEventListener('pointerdown', beginTimelinePointer);
 
@@ -9964,11 +11102,7 @@ import { composer } from './composer.js';
       return;
     }
     if (hit.type === 'cameraBar') {
-      boardSelected = false;
-      selected = new Set(['camera']);
-      twSel = null;
-      openInspector('properties');
-      renderAll();
+      selectCameraInspector();
       return;
     }
     if (hit.type === 'boardBar') {
@@ -10078,7 +11212,6 @@ import { composer } from './composer.js';
     }
     /* 空白处：拖动框选（Ctrl/Shift 追加），单击定位 */
     twSel = null;
-    $('tw-pop').style.display = 'none';
     tlDrag = {
       mode: 'marquee', x: p.x, y: p.y, curX: p.x, curY: p.y,
       add: e.ctrlKey || e.metaKey || e.shiftKey, moved: false
@@ -10175,12 +11308,13 @@ import { composer } from './composer.js';
       const snapped = Math.round(tlSnap(start + original + dF, null, m, e.altKey, edges, mod) - start);
       if (!tlDrag.moved) pushUndo();
       tlDrag.moved = true;
-      if (mode === 'modBar') mod.delay = Math.max(0, snapped);
+      if (mode === 'modBar') mod.delay = clamp(snapped, 0, 60000);
       if (mode === 'modL') {
         mod.delay = clamp(snapped, 0, end - 1);
         mod.dur = end - mod.delay;
       }
       if (mode === 'modR') mod.dur = Math.max(1, snapped - delay);
+      emissionCache = null;
       draw();
       drawTimeline();
       return;
@@ -10240,7 +11374,7 @@ import { composer } from './composer.js';
           if (item) targetHost = item.b;
         }
         tlDrag.dropKey = targetHost && targetHost !== host && twPropAllowed(targetHost, tw.prop) &&
-          (tw.type !== 'CUSTOM' || customAllowed(targetHost, tw.prop)) ? twHostKey(targetHost) : null;
+          (!isCustom(tw.type) || customAllowed(targetHost, tw.prop)) ? twHostKey(targetHost) : null;
       } else if (tlDrag.mode === 'twL') {
         const target = tlSnap(hostT + tlDrag.delay0 + dF, null, m, tlDrag.alt, [0], tw);
         let nd = Math.round(target - hostT);
@@ -10657,7 +11791,23 @@ import { composer } from './composer.js';
   window.addEventListener('resize', function () { applyTlHeight(false); drawTimeline(); });
 
   $('tl-play').addEventListener('click', function () { setPlaying(!playing); });
-  $('tl-board-mask').addEventListener('change', draw);
+  const boardMask = $('tl-board-mask'), boardFade = $('tl-board-fade');
+  const boardFadeKey = 'uteu_board_fade';
+  try { boardFade.checked = localStorage.getItem(boardFadeKey) === 'true'; } catch {}
+  for (const [option, other] of [[boardMask, boardFade], [boardFade, boardMask]]) {
+    option.addEventListener('change', () => {
+      if (option.checked) other.checked = false;
+      try { localStorage.setItem(boardFadeKey, String(boardFade.checked)); } catch {}
+      draw();
+    });
+  }
+  const timelineGhosts = $('tl-ghosts');
+  const timelineGhostsKey = 'uteu_timeline_ghosts';
+  try { timelineGhosts.checked = localStorage.getItem(timelineGhostsKey) !== 'false'; } catch {}
+  timelineGhosts.addEventListener('change', () => {
+    try { localStorage.setItem(timelineGhostsKey, String(timelineGhosts.checked)); } catch {}
+    draw();
+  });
   $('tl-zero').addEventListener('click', function () { setPlaying(false); seek(0); });
 
   /* 精确跳帧：输入帧号回车 */
@@ -10716,7 +11866,7 @@ import { composer } from './composer.js';
   /* ---------------- 导出 ---------------- */
   // The native Begin Step integrates local coordinates before rotating them.
   function instanceField(b, prop) {
-    if (b.follow && ['x', 'y', 'angle', 'hspeed', 'vspeed'].includes(prop)) return '_' + prop;
+    if (b.follow && !presetAnimation.has(b) && ['x', 'y', 'angle', 'hspeed', 'vspeed'].includes(prop)) return '_' + prop;
     return boneMode(b).definition.parameters[prop]?.gmlInstanceProperty || prop;
   }
 
@@ -10727,9 +11877,10 @@ import { composer } from './composer.js';
     const args = gml.arguments.slice(0, gml.editorExportCount).map(function (argument) {
       // Bind instances after all spawns for this frame, including forward references.
       if (argument === 'follow_target') return 'noone';
-      if (argument === 'follow_board') return b.follow && b.follow_board ? 1 : 0;
+      if (argument === 'follow' && presetAnimation.has(b)) return 0;
+      if (argument === 'follow_board') return b.follow && b.follow_board && !presetAnimation.has(b) ? 1 : 0;
       if (argument === 'point' && mode.pair && pairUsesAnchors(b)) return 1;
-      if (argument === 'point_at' && b.follow) return 0;
+      if (argument === 'point_at' && (b.follow || presetAnimation.has(b))) return 0;
       if (['follow_angle', 'follow_x', 'follow_y'].includes(argument) && (!b.follow || b.follow_board || b.follow_target)) {
         return b.kind === 'arrow' ? 0 : 'noone';
       }
@@ -10747,11 +11898,36 @@ import { composer } from './composer.js';
     }).join(', ') + ')';
   }
 
+  // A turn can reference the same curve from multiple spawns, batches and modifiers.
+  // Collect only curves actually emitted, and construct each struct once at time zero.
+  const exportedBeziers = new Map();
+  function exportBezier(tw) {
+    const coords = twBez(tw).map(gmlNumber);
+    const key = coords.join(',');
+    if (!exportedBeziers.has(key)) {
+      exportedBeziers.set(key, { name: '_uteu_bezier_' + exportedBeziers.size, coords });
+    }
+    return exportedBeziers.get(key).name;
+  }
+
+  function bezierInit() {
+    let code = '';
+    for (const { name, coords } of exportedBeziers.values()) {
+      code += '\t' + name + ' = Bezier_CreateStruct(0, 0, 1, 1);\n';
+      for (let i = 0; i < coords.length; i += 2) {
+        code += '\tBezier_AddPoint(' + name + ', ' + coords[i] + ', ' + coords[i + 1] + ');\n';
+      }
+    }
+    return code;
+  }
+
   // UTEU's ELASTIC.IN_OUT tests the wrong half after shifting t. Its separate
   // IN and OUT curves are valid. Two half-duration animations also work for odd lengths.
   function nativeTween(target, prop, start, change, t, number = gmlNumber) {
-    const call = (ease, from, delta, duration, delay) => 'Anim_Create(' + target + ', "' + prop + '", ANIM_TWEEN.' +
-      t.type + ', ANIM_EASE.' + ease + ', ' + from + ', ' + delta + ', ' + number(duration) + ', ' + number(delay) + ');';
+    const curve = ease => t.type === 'CUSTOM' ? 'ANIM_TWEEN.BEZIER, ' + exportBezier(t) :
+      'ANIM_TWEEN.' + t.type + ', ANIM_EASE.' + ease;
+    const call = (ease, from, delta, duration, delay) => 'Anim_Create(' + target + ', "' + prop + '", ' +
+      curve(ease) + ', ' + from + ', ' + delta + ', ' + number(duration) + ', ' + number(delay) + ');';
     if (t.type !== 'ELASTIC' || t.ease !== 'IN_OUT') return call(t.ease, start, change, t.dur, t.delay);
     const half = Math.max(1, t.dur) / 2, delta = '((' + change + ') / 2)';
     return call('IN', start, delta, half, t.delay) + ' ' +
@@ -10761,6 +11937,9 @@ import { composer } from './composer.js';
   function exportBoneAnimations(b, name, number = gmlNumber) {
     const mode = boneMode(b);
     const exclusive = exclusiveProps(b);
+    // A rotating preset can pass through zero on either axis. Keep the same
+    // assignment slots for every firing so the Step rule can vary their values.
+    const periodic = number !== gmlNumber && b.emissionRoot != null;
     let code = '';
     const write = function (target, prop, start, change, t) {
       code += '\t' + nativeTween(target, prop, start, change, t, number) + '\n';
@@ -10769,7 +11948,7 @@ import { composer } from './composer.js';
       code += '\t' + name + '.duration = ' + number(b.duration) + ';\n';
       code += '\t' + name + '.rott = ' + number(boneParam(b, 'phase')) + ';\n';
       for (const prop of ['hspeed', 'vspeed']) {
-        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
+        if ((periodic || b[prop]) && !zeroExportSpeed(b, prop)) code += '\t' + name + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
       }
     }
     if (b.kind === 'bullet') {
@@ -10777,8 +11956,8 @@ import { composer } from './composer.js';
       if (!/^[A-Za-z_]\w*$/.test(sprite)) throw new Error(msg('精灵或函数名无效') + ' #' + b.id);
       const fields = { sprite_index: 'asset_get_index("' + sprite + '")', type: b.type, out: +b.out,
         angle: b.angle, _angle: b.angle, rotate: zeroExportSpeed(b, 'rotate') ? 0 : b.rotate,
-        auto_destroy: +b.auto_destroy, duration: b.duration, follow: +b.follow, follow_board: +b.follow_board,
-        follow_x: b.follow_x, follow_y: b.follow_y, follow_angle: b.follow_angle, point_at: b.follow ? 0 : b.point_at,
+        auto_destroy: +b.auto_destroy, duration: b.duration, follow: +(b.follow && !presetAnimation.has(b)), follow_board: +(b.follow_board && !presetAnimation.has(b)),
+        follow_x: b.follow_x, follow_y: b.follow_y, follow_angle: b.follow_angle, point_at: b.follow || presetAnimation.has(b) ? 0 : b.point_at,
         image_xscale: twBase(b, 'scaleX'), image_yscale: twBase(b, 'scaleY'),
         image_index: twBase(b, 'spriteFrame'), image_speed: twBase(b, 'spriteSpeed') };
       for (const [key, value] of Object.entries(fields)) {
@@ -10792,7 +11971,7 @@ import { composer } from './composer.js';
     if (b.kind === 'arrow') {
       // bone_arrow overrides Draw, so the base bullet's angle code never runs.
       if (!boneParam(b, 'point')) code += '\twith (' + name + ') { for (var _i = 0; _i < 3; _i++) b[_i].point = 0; }\n';
-      if (b.follow || b.point_at || b.rotate || b.tws?.some(t => t.prop === 'rotate') || b.mods?.some(m => m.prop === 'rotate')) {
+      if (!presetAnimation.has(b) && (b.follow || b.point_at || b.rotate || b.tws?.some(t => t.prop === 'rotate') || b.mods?.some(m => m.prop === 'rotate'))) {
         code += '\t' + name + '._last_x = ' + name + '.x; ' + name + '._last_y = ' + name + '.y;\n' +
           '\t' + name + '.path_function = method(' + name + ', function() {\n' +
           '\t\tif (follow) { _angle += rotate; angle = _angle + follow_angle; } else {\n' +
@@ -10814,13 +11993,13 @@ import { composer } from './composer.js';
         code += '\t' + target + '.path_function = method(' + target + ', ' + b.path_function + ');\n';
       }
       if (b.disposable && mode.definition.parameters.disposable) code += '\t' + target + '.disposable = true;\n';
-      if ((mode.edge || mode.pair) && b.emissionAngle) {
-        code += '\t' + target + '.' + instanceField(b, 'angle') + ' += ' + number(b.emissionAngle) + ';\n';
+      if ((mode.edge || mode.pair) && (b.emissionAngle || periodic)) {
+        code += '\t' + target + '.' + instanceField(b, 'angle') + ' += ' + number(b.emissionAngle ?? 0) + ';\n';
       }
       if (mode.pair) {
         const [axis] = mode.pair;
         const prop = axis === 'x' ? 'hspeed' : 'vspeed';
-        if (b[prop] && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
+        if ((periodic || b[prop]) && !zeroExportSpeed(b, prop)) code += '\t' + target + '.' + prop + ' = ' + number(b[prop]) + ' * global.delta_time_factor;\n';
         if (pairUsesAnchors(b)) {
           // Both edge constructors already place point=1 at the board boundary.
           if (b.gapLocked === false) {
@@ -10842,7 +12021,7 @@ import { composer } from './composer.js';
         if (b.kind === 'texture' && t.prop === 'scale') {
           const start = twStart(b, t);
           write(target, 'image_xscale', number(start), number(t.to - start), t);
-          write(target, 'image_yscale', number(start), number(t.to - start), t);
+          write(target, 'image_yscale', number(start * (b.presetImageY ?? 1)), number((t.to - start) * (b.presetImageY ?? 1)), t);
           continue;
         }
         if (t.prop === 'gapPosition') {
@@ -10881,8 +12060,10 @@ import { composer } from './composer.js';
 
   function emitTemplateMotion(init, frames, bone) {
     const motion = bone.templateMotion;
+    const motionEnd = motion.host.mods?.some(m => isMotionProperty(m.prop)) ? timelineTotal() - bone.time :
+      Math.max(...motion.host.tws.map(t => twSpan(t).e));
     const duration = Math.min(bone.duration >= 0 ? Math.max(1, bone.duration) : Infinity,
-      Math.max(...motion.host.tws.map(t => twSpan(t).e)));
+      Math.max(1, motionEnd));
     const steps = Math.min(600, duration);
     const prefix = '_motion_' + bone.id;
     const pair = boneMode(bone).pair;
@@ -10924,7 +12105,7 @@ import { composer } from './composer.js';
   // handle in the turn and expire it on the same timeline as the preview.
   // GB manages its own charge, fire and retreat unless explicitly trimmed.
   function bulletEndFrame(b) {
-    if (specialKinds.has(b.kind) && !['platform', 'boneWall', 'roundWall', 'guardArrow'].includes(b.kind) &&
+    if (specialKinds.has(b.kind) && !isBoardLayer(b) && !['platform', 'boneWall', 'roundWall', 'guardArrow'].includes(b.kind) &&
         !(b.kind === 'blaster' && b.timelineCut)) return null;
     const life = objectLifespan(b);
     return Number.isFinite(life) ? b.time + Math.max(1, life) : null;
@@ -10951,15 +12132,36 @@ import { composer } from './composer.js';
   }
 
   function needsBulletHandle(b) {
-    return bulletEndFrame(b) !== null || exclusiveProps(b).size || b.templateMotion || hasPoseParent(b) ||
+    return b.id === state.camera.target || isBoardLayer(b) || bulletEndFrame(b) !== null || exclusiveProps(b).size || b.templateMotion || hasPoseParent(b) ||
       copyChildAlpha(b) || b.kind === 'guardArrow' || !!b.follow;
   }
 
-  function exportSpecialObject(b, name, firstSoul, textureObject) {
+  function blasterCall(b, number = gmlNumber) {
+    const value = key => twBase(b, key);
+    return 'Battle_MakeGB(' + [b.x, b.y, b.x + value('targetX'), b.y + value('targetY'), b.angle,
+      value('targetAngle'), value('scaleX'), value('scaleY'), b.type, value('pause'), b.duration, value('moveTime')]
+      .map(number).join(', ') + ')';
+  }
+
+  function renderPeriodicShot(b, name, number) {
+    if (b.kind === 'blaster') {
+      const stay = twBase(b, 'releaseStay');
+      const call = blasterCall(b, number);
+      return stay ? 'var ' + name + ' = ' + call + ';\n' + name + '.time_stay = ' + number(stay) + ';' : call + ';';
+    }
+    if (['platform', 'boneWall', 'roundWall'].includes(b.kind)) {
+      const code = exportSpecialObject({ ...b, id: name }, name, false, null, number);
+      return needsBulletHandle(b) ? 'var ' + name + ';\n' + code : code;
+    }
+    return 'var ' + name + ' = ' + boneCall(b, number) + ';\n' + exportBoneAnimations(b, name, number);
+  }
+
+  function exportSpecialObject(b, name, firstSoul, textureObject, number = gmlNumber) {
     const { x, y, kind } = b;
-    const args = (values) => values.map((value) => typeof value === 'number' ? gmlNumber(value) : String(value)).join(', ');
+    const args = (values) => values.map((value) => typeof value === 'number' ? number(value) : String(value)).join(', ');
     if (kind === 'camera') {
-      const pose = cameraPoseData(b);
+      const pose = cameraPoseData(creationHost(b));
+      const target = state.camera.target === 'soul' ? 'battle_soul' : state.camera.target === 'board' ? 'battle_board' : 'noone';
       const centerOffset = (1 - 1 / pose.scale) / 2;
       const assignments = [
         'camera.x = ' + gmlNumber(pose.x + GAME_W * centerOffset) + ';',
@@ -10967,7 +12169,7 @@ import { composer } from './composer.js';
         'camera.angle = ' + gmlNumber(pose.angle) + ';'
       ];
       assignments.push('camera.width = 640;', 'camera.height = 480;',
-        'camera.scale_x = ' + gmlNumber(pose.scale) + ';', 'camera.scale_y = camera.scale_x;', 'camera.target = noone;');
+        'camera.scale_x = ' + gmlNumber(pose.scale) + ';', 'camera.scale_y = camera.scale_x;', 'camera.target = ' + target + ';');
       return '\tif (instance_exists(camera)) {\n' + assignments.map(line => '\t\t' + line + '\n').join('') + '\t}\n';
     }
     if (kind === 'soulGravity') {
@@ -11036,18 +12238,17 @@ import { composer } from './composer.js';
         '\t' + (needsBulletHandle(b) ? name + ' = ' : '') + call + ';\n\tb = _saved_b_' + b.id + ';\n';
     }
     if (kind === 'blaster') {
-      const value = (key) => twBase(b, key);
-      const call = 'Battle_MakeGB(' + args([x, y, x + value('targetX'), y + value('targetY'), b.angle,
-        value('targetAngle'), value('scaleX'), value('scaleY'), b.type, value('pause'), b.duration, value('moveTime')]) + ')';
-      const stay = value('releaseStay');
-      if (!stay && !b.timelineCut && !hasPoseParent(b)) return '\t' + call + ';\n';
-      return '\t' + (b.timelineCut || hasPoseParent(b) ? '' : 'var ') + name + ' = ' + call + ';\n' +
+      const call = blasterCall(b);
+      const stay = twBase(b, 'releaseStay');
+      const keep = b.id === state.camera.target || b.timelineCut || hasPoseParent(b);
+      if (!stay && !keep) return '\t' + call + ';\n';
+      return '\t' + (keep ? '' : 'var ') + name + ' = ' + call + ';\n' +
         (stay ? '\t' + name + '.time_stay = ' + gmlNumber(stay) + ';\n' : '');
     }
     if (kind === 'platform') {
       return '\t' + (needsBulletHandle(b) ? '' : 'var ') + name + ' = Battle_MakePlatform(' +
         args([x, y, b.length, b.angle, zeroExportSpeed(b, 'hspeed') ? 0 : b.hspeed,
-        zeroExportSpeed(b, 'vspeed') ? 0 : b.vspeed, b.sticky, b.bounce, b.duration, !!b.auto_destroy]) + ');\n' + exportBoneAnimations(b, name);
+        zeroExportSpeed(b, 'vspeed') ? 0 : b.vspeed, b.sticky, b.bounce, b.duration, !!b.auto_destroy]) + ');\n' + exportBoneAnimations(b, name, number);
     }
     const asset = name + '_asset';
     const handle = '__animora_media[$ "' + b.id + '"]';
@@ -11066,7 +12267,7 @@ import { composer } from './composer.js';
     code += '\t\tvar ' + name + ' = instance_create_depth(' + args([x, y, 0, helper]) + ');\n';
     code += '\t\t' + name + '.sprite_index = ' + asset + ';\n';
     code += '\t\t' + name + '.image_xscale = ' + gmlNumber(b.scale) + ';\n';
-    code += '\t\t' + name + '.image_yscale = ' + gmlNumber(b.scale) + ';\n';
+    code += '\t\t' + name + '.image_yscale = ' + gmlNumber(b.scale * (b.presetImageY ?? 1)) + ';\n';
     code += '\t\t' + name + '.image_angle = ' + gmlNumber(b.angle) + ';\n';
     code += '\t\t' + handle + ' = ' + name + ';\n';
     if (b.hspeed && !zeroExportSpeed(b, 'hspeed')) code += '\t\t' + name + '.hspeed = ' + gmlNumber(b.hspeed) + ' * global.delta_time_factor;\n';
@@ -11076,11 +12277,26 @@ import { composer } from './composer.js';
   }
 
   function hasPoseParent(host) {
-    return host.kind !== 'audio' && Boolean(host.parentBinding || host.parentFollower || host.outerBindingHost);
+    return host.kind !== 'audio' && Boolean(host.parentBinding || host.parentFollower || host.outerBindingHost || host.presetBlasterMotion);
   }
 
   function exclusiveProps(host) {
-    const props = new Set((host.mods || []).map(mod => mod.prop));
+    const props = new Set((host.mods || []).filter(mod => !spawnMod(host, mod)).map(mod => mod.prop));
+    if (boneMode(host).pair && props.size) {
+      for (const prop of ['x', 'y', 'angle', ...boneMode(host).definition.tweenable]) props.add(prop);
+    }
+    if (presetAnimation.has(host)) {
+      for (const prop of boneMode(host).definition.tweenable) props.add(prop);
+      for (const prop of ['x','y', host.kind === 'solid' ? 'angleZ' : 'angle']) props.add(prop);
+    }
+    // Board structs have no built-in motion or instance animation events.
+    if (isBoardLayer(host)) {
+      for (const tw of host.tws || []) props.add(tw.prop);
+      for (const [prop, speed] of Object.entries(MOD_SPEED)) {
+        if (host[speed] || props.has(speed)) props.add(prop);
+      }
+      if (host.templateMotion) { props.add('x'); props.add('y'); }
+    }
     if (host.kind === 'circle' && (host.ringRotate || props.has('ringRotate') || host.tws?.some(t => t.prop === 'ringRotate'))) props.add('angle');
     if (host.loopEdgeOffset) props.add(boneMode(host).edge[0]);
     if (hasPoseParent(host) && supportsPresetPose(host)) {
@@ -11088,18 +12304,21 @@ import { composer } from './composer.js';
     }
     if (host === state.camera) {
       if (host.tws.some(tw => tw.prop === 'scale')) props.add('scale');
-      if (props.has('scale') || ((host.scale !== 1 || host.cues?.some(cue => cue.scale !== 1)) &&
+      // Native tracking writes back camera.x/y. Restore the authored position
+      // when a tracked instance disappears, including mid-tween destruction.
+      if (Number.isSafeInteger(host.target) || props.has('scale') || ((host.scale !== 1 || host.cues?.some(cue => cue.scale !== 1)) &&
           host.tws.some(tw => tw.prop === 'x' || tw.prop === 'y'))) {
         props.add('x');
         props.add('y');
       }
     }
     for (const mod of host.presetModHost?.mods || []) {
+      if (!['x','y','angle'].includes(mod.prop)) continue;
       props.add(mod.prop);
       if (mod.prop === 'angle') { props.add('x'); props.add('y'); }
     }
     for (const tw of host.tws || []) {
-      if (tw.type === 'CUSTOM' && customAllowed(host, tw.prop)) props.add(tw.prop);
+      if (tw.type === 'POINTS' && customAllowed(host, tw.prop)) props.add(tw.prop);
     }
     return props;
   }
@@ -11136,17 +12355,10 @@ import { composer } from './composer.js';
       const p = tag + '_p';
       lines.push('if (' + dt + ' >= ' + span.s + ' && ' + dt + ' <= ' + span.e + ') {',
         '  ' + active + ' = true;', '  var ' + p + ' = clamp((' + dt + ' - ' + span.s + ') / ' + tw.dur + ', 0, 1);');
-      if (tw.type === 'CUSTOM') {
-        const [x1, y1, x2, y2] = twBez(tw).map(gmlNumber);
-        const lo = tag + '_lo', hi = tag + '_hi', mid = tag + '_mid', u = tag + '_u';
-        const curve = (a, b) => '(3 * ' + u + ' * ' + u + ' * ' + mid + ' * ' + a +
-          ' + 3 * ' + u + ' * ' + mid + ' * ' + mid + ' * ' + b + ' + ' + mid + ' * ' + mid + ' * ' + mid + ')';
-        lines.push('  if (' + p + ' > 0 && ' + p + ' < 1) {',
-          '    var ' + lo + ' = 0, ' + hi + ' = 1, ' + mid + ' = 0, ' + u + ' = 0;',
-          '    repeat (24) {',
-          '      ' + mid + ' = (' + lo + ' + ' + hi + ') / 2; ' + u + ' = 1 - ' + mid + ';',
-          '      if (' + curve(x1, x2) + ' > ' + p + ') ' + hi + ' = ' + mid + '; else ' + lo + ' = ' + mid + ';',
-          '    }', '    ' + p + ' = ' + curve(y1, y2) + ';', '  }');
+      if (tw.type === 'POINTS') {
+        lines.push(...pointCurveGml(tw, p, gmlNumber));
+      } else if (tw.type === 'CUSTOM') {
+        lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.BEZIER, ' + exportBezier(tw) + ', ' + p + ');');
       } else {
         const type = TWQ_TYPES.includes(tw.type) ? tw.type : 'LINEAR';
         const ease = TWQ_EASES.includes(tw.ease) ? tw.ease : 'IN';
@@ -11208,9 +12420,16 @@ import { composer } from './composer.js';
 
   function emitMods(lines, host, prop, dt, dest) {
     for (const mod of host.mods || []) {
-      if (mod.prop !== prop) continue;
-      const duration = modDuration(mod, host);
+      if (mod.prop !== prop || spawnMod(host, mod)) continue;
       const tag = modExportTag(host, mod);
+      if (mod.kind === 'shaker') {
+        if (mod.mirrorSign === -1) {
+          const offset = tag + '_mirror';
+          lines.push('var ' + offset + ' = 0;', ...shakerGml(mod, tag, dt, offset, gmlNumber), dest + ' -= ' + offset + ';');
+        } else lines.push(...shakerGml(mod, tag, dt, dest, gmlNumber));
+        continue;
+      }
+      const duration = modDuration(mod, host);
       const t = tag + '_local';
       lines.push('var ' + t + ' = ' + dt + ' - ' + mod.delay + ';',
         'if (' + t + ' >= 0' + (Number.isFinite(duration) ? ' && ' + t + ' <= ' + duration : '') + ') {');
@@ -11218,11 +12437,14 @@ import { composer } from './composer.js';
       if (mod.kind === 'formula') {
         const references = new Map();
         let temporaryCount = 0;
-        raw = gmlFormula(parseFormula(mod.expr).ast, name => {
+        raw = gmlFormula(parseFormula(mod.expr, host).ast, name => {
           if (name === 't') return t;
           if (name === 'time') return host === state.board ? dt : '(' + dt + ' + ' + host.time + ')';
+          if (name === 'base') return gmlNumber(twBase(host, mod.prop));
           if (name === 'pi') return 'pi';
           if (name === 'e') return gmlNumber(Math.E);
+          const parameter = presetAnimation.key(host, name);
+          if (parameter) return gmlNumber(presetParameters.values(presetAnimation.preset(host))[parameter]);
           if (references.has(name)) return references.get(name);
           if (Object.hasOwn(BOARD_ALIAS, name)) {
             const value = emitTweenBase(lines, state.board, BOARD_ALIAS[name],
@@ -11265,7 +12487,7 @@ import { composer } from './composer.js';
       const fadeIn = mod.fadein ? ' * min(1, ' + t + ' / ' + mod.fadein + ')' : '';
       const fadeOut = mod.fadeout && Number.isFinite(duration) ?
         ' * min(1, (' + duration + ' - ' + t + ') / ' + mod.fadeout + ')' : '';
-      lines.push(dest + ' += (' + gmlNumber(mod.weight) + ') * (' + raw + ')' + fadeIn + fadeOut + ';', '}');
+      lines.push(dest + ' += (' + gmlNumber(mod.weight * (mod.mirrorSign ?? 1)) + ') * (' + raw + ')' + fadeIn + fadeOut + ';', '}');
     }
   }
 
@@ -11283,13 +12505,25 @@ import { composer } from './composer.js';
 
   function initRandomMods(init, host) {
     for (const mod of host.mods || []) {
-      if (mod.kind !== 'random') continue;
+      if (spawnMod(host, mod)) continue;
+      if (mod.kind !== 'random' && !mod.shake_random) continue;
       const tag = modExportTag(host, mod);
-      init.push(tag + '_i = -1; ' + tag + '_p = 0; ' + tag + '_t = 0;');
+      init.push(tag + '_i = -1; ' + tag + '_t = 0;' + (mod.kind === 'random' ? ' ' + tag + '_p = 0;' : ''));
     }
   }
 
   function emitPresetMods(init, frames, parent) {
+    if (presetAnimation.definitions(parent).length) {
+      const table = '__preset_pose_' + parent.id;
+      const last = Math.max(parent.time, Math.min(timelineTotal(), parent.time + objectLifespan(parent)));
+      const samples = [];
+      for (let time = parent.time; time <= last; time++) samples.push('[' + presetPoseAt(parent, time).map(gmlNumber).join(', ') + ']');
+      while (samples.length > 1 && samples.at(-1) === samples.at(-2)) samples.pop();
+      init.push(table + ' = [' + samples.join(', ') + '];');
+      for (const [i, prop] of ['x','y','angle'].entries()) frames.push('var ' + presetExportPose(parent, prop) + ' = time < ' + parent.time + ' ? 0 : ' +
+        table + '[min(' + (samples.length - 1) + ', max(0, time - ' + parent.time + '))][' + i + '];');
+      return;
+    }
     initRandomMods(init, parent);
     const dt = '_mod_preset_dt_' + parent.id;
     for (const prop of ['x', 'y', 'angle']) frames.push('var ' + presetExportPose(parent, prop) + ' = 0;');
@@ -11305,7 +12539,7 @@ import { composer } from './composer.js';
     const transform = hasPoseParent(host) ? '_binding_at_' + host.id : null;
     const cos = 'dcos(' + angle + ')', sin = 'dsin(' + angle + ')';
     for (const [index, handle] of handles.entries()) {
-      frames.push('if (instance_exists(' + handle + ')) {');
+      frames.push('if (' + (isBoardLayer(host) ? 'is_struct' : 'instance_exists') + '(' + handle + ')) {');
       const result = {};
       for (const [prop, entry] of Object.entries(values)) {
         const { field, value } = entry;
@@ -11400,18 +12634,88 @@ import { composer } from './composer.js';
       '}', previous + ' = ' + transform + ';', '}');
   }
 
+  // UTEU's shaker captures a fixed base and leaves its last sample in place.
+  // Only use it directly for a single static field that ends at zero offset.
+  function nativeShaker(host, prop) {
+    if (!['normal', 'bullet', 'top', 'bottom', 'left', 'right'].includes(host.kind) ||
+        !['x', 'y', 'angle', 'length'].includes(prop) || host.templateMotion || host.presetModHost ||
+        hasPoseParent(host) || host.path_function || host.point_at || host.loopEdgeOffset) return null;
+    const speed = exportSpeed(host, prop);
+    if ((speed && host[speed]) || host.tws?.some(t => t.prop === prop || t.prop === speed)) return null;
+    const related = host.mods?.filter(m => m.prop === prop || m.prop === speed);
+    if (related?.length !== 1 || related[0].kind !== 'shaker') return null;
+    const mod = related[0];
+    if (mod.mirrorSign === -1 || !mod.shake_distance || mod.shake_random || (mod.shake_decrease &&
+        (!Number.isSafeInteger(mod.shake_distance) || !Number.isSafeInteger(mod.shake_decrease) ||
+          mod.shake_distance % mod.shake_decrease !== 0))) return null;
+    if (prop === 'length' && host.length - mod.shake_distance < 1) return null;
+    return mod;
+  }
+
+  function exportParameterAnimation(init, frames, host) {
+    if (!supportsPresetPose(host)) throw Error(msg('此对象暂不支持预设属性动画：') + objectLabel(host));
+    const first = host.time;
+    const last = Math.max(first, Math.min(timelineTotal(), first + objectLifespan(host)));
+    const handles = modulationHandles(host);
+    const pair = Boolean(boneMode(host).pair);
+    const angleKey = host.kind === 'solid' ? 'angleZ' : 'angle';
+    const skip = new Set(['x','y',angleKey,'hspeed','vspeed','rotate','rotateZ','ringRotate',
+      'gap','gapPosition','firstLength','secondLength']);
+    const props = [...new Set(['x','y',angleKey, ...(pair ? ['length'] : []),
+      ...boneTweenProps(host).map(([prop]) => prop).filter(prop => !skip.has(prop) && !zeroExportSpeed(host, prop))])];
+    const rows = handles.map(() => []);
+    for (let time = first; time <= last; time++) {
+      const view = boneViewAt(host, time);
+      const parts = pair ? pairViews(view) : [view];
+      for (const [index] of handles.entries()) {
+        const part = pair ? parts.find(p => p.key === PAIR_LENGTH_KEYS[index]) : parts[0];
+        const values = props.map(prop => {
+          if (prop === 'x' || prop === 'y') return part?.pivot?.[prop] ?? part?.[prop] ?? view[prop];
+          if (prop === angleKey) return host.kind === 'solid' ? view.angle : -(part?.angle ?? view.angle);
+          if (prop === 'length') return Math.max(0, part?.length ?? 0);
+          if (prop === 'alpha') return view.alpha;
+          return tweenValue(host, prop, time - first, exportSpeed(host, prop)) + modOffset(host, prop, time - first);
+        });
+        if (values.some(value => !Number.isFinite(value))) throw Error(msg('自定义属性值无效。'));
+        rows[index].push('[' + values.map(gmlNumber).join(', ') + ']');
+      }
+    }
+    if (host.kind !== 'texture') init.push('_bone_' + host.id + ' = noone;');
+    for (const [index, handle] of handles.entries()) {
+      const samples = rows[index];
+      while (samples.length > 1 && samples.at(-1) === samples.at(-2)) samples.pop();
+      const table = '__preset_anim_' + host.id + '_' + index, value = '_preset_sample';
+      init.push(table + ' = [' + samples.join(', ') + '];');
+      const exists = isBoardLayer(host) ? 'is_struct(' + handle + ')' :
+        (pair ? 'is_array(_bone_' + host.id + ') && ' : '') +
+        (host.kind === 'texture' ? '!is_undefined(' + handle + ') && ' : '') + 'instance_exists(' + handle + ')';
+      frames.push('if (time >= ' + first + ' && time <= ' + last + ' && ' + exists + ') {',
+        'var ' + value + ' = ' + table + '[min(' + (samples.length - 1) + ', time - ' + first + ')];');
+      for (const [column, prop] of props.entries()) {
+        const field = instanceField(host, prop);
+        frames.push(handle + '.' + field + ' = ' + value + '[' + column + '];');
+        if (host.kind === 'texture' && prop === 'scale') frames.push(handle + '.image_yscale = ' + value + '[' + column + '] * ' + (host.presetImageY ?? 1) + ';');
+      }
+      frames.push('}');
+    }
+  }
+
   function exportModulation(objects) {
     const init = [], frames = [];
     const bindings = new Map();
     const parents = new Set(objects.map(b => b.presetModHost).filter(Boolean));
     for (const parent of parents) emitPresetMods(init, frames, parent);
     for (const host of [state.board, state.camera, ...objects]) {
+      if (presetAnimation.has(host) || boneMode(host).pair && (host.mods || []).some(mod => !spawnMod(host, mod))) {
+        exportParameterAnimation(init, frames, host);
+        continue;
+      }
       if (hasPoseParent(host) && ['boneWall', 'blaster'].includes(host.kind)) {
         exportSpecialBinding(init, frames, host, bindings);
         continue;
       }
       const props = exclusiveProps(host);
-      if (host.templateMotion) emitTemplateMotion(init, frames, host);
+      if (host.templateMotion && !isBoardLayer(host)) emitTemplateMotion(init, frames, host);
       if (!props.size && !host.templateMotion) continue;
       const isBoard = host === state.board;
       const key = isBoard ? 'ar' : 'b' + host.id;
@@ -11423,12 +12727,21 @@ import { composer } from './composer.js';
       initRandomMods(init, host);
       const poseWrites = {};
       const exists = pair ? 'is_array(_bone_' + host.id + ')' :
+        isBoardLayer(host) ? 'is_struct(' + handles[0] + ')' :
         (host.kind === 'texture' ? '!is_undefined(' + handles[0] + ') && ' : '') + 'instance_exists(' + handles[0] + ')';
       frames.push('if (' + (isBoard ? 'instance_exists(battle_board)' : 'time >= ' + host.time + ' && ' + exists) + ') {',
         'var ' + dt + ' = time - ' + twHostStart(host) + ';');
       if (hasPoseParent(host)) exportBinding(init, frames, host, bindings);
       for (const prop of props) {
         if (zeroExportSpeed(host, prop)) continue;
+        const shake = nativeShaker(host, prop);
+        if (shake) {
+          const args = [handles[0], '"' + instanceField(host, prop) + '"', gmlNumber(shake.shake_distance),
+            shake.shake_speed, 'false', gmlNumber(shake.shake_decrease), shake.delay];
+          // An instance created in Step first receives its normal Step next frame.
+          frames.push('if (' + dt + ' == 0) with (Shake_Create(' + args.join(', ') + ')) event_perform(ev_step, ev_step_normal);');
+          continue;
+        }
         const tag = '_mod_' + key + '_' + prop;
         const base = emitTweenBase(frames, host, prop, dt, tag);
         const speed = exportSpeed(host, prop);
@@ -11471,7 +12784,7 @@ import { composer } from './composer.js';
           prop === 'alpha' ? 'clamp(' + base.value + ', 0, 1)' :
           !host.follow && ['hspeed', 'vspeed'].includes(prop) ? base.value + ' * global.delta_time_factor' : base.value;
         if (host.kind === 'texture' && prop === 'scale') {
-          frames.push(handles[0] + '.image_xscale = ' + value + ';', handles[0] + '.image_yscale = ' + value + ';');
+          frames.push(handles[0] + '.image_xscale = ' + value + ';', handles[0] + '.image_yscale = (' + value + ') * ' + (host.presetImageY ?? 1) + ';');
           continue;
         }
         if (host === state.camera || host.presetModHost || hasPoseParent(host)) poseWrites[prop] = { field, value };
@@ -11498,15 +12811,18 @@ import { composer } from './composer.js';
     for (const host of [state.board, state.camera, ...objects]) {
       for (const mod of host.mods || []) {
         if (mod.kind !== 'formula') continue;
-        const { err } = parseFormula(mod.expr);
+        const { err } = parseFormula(mod.expr, host);
         if (err) throw new Error((host === state.board ? msg('战斗框') : msg('骨头 #') + host.id) + ' · ' + propertyName(host, mod.prop) + '：' + err);
       }
     }
+    if (creationErrors.size) throw Error([...creationErrors.values()][0]);
   }
 
   function projectStem() { return suggestName($('export-name').value); }
 
   function buildScene(stem) {
+    resetCreationValues();
+    exportedBeziers.clear();
     const { texture } = resourceNames(stem);
     syncBoundAudioTimes();
     emissionCache = null;
@@ -11515,9 +12831,9 @@ import { composer } from './composer.js';
       const [id, error] = schedule.errors.entries().next().value;
       throw new Error((OBJECT_LABELS[boneById(id)?.kind] || msg('对象')) + ' #' + id + '：' + error);
     }
-    const a = state.board;
+    const a = creationHost(state.board);
     const embedded = new Map(schedule.soulCues.map(cue => [cue.time, cue]));
-    const allObjects = state.bones.filter(b =>
+    const allObjects = state.bones.map(creationHost).filter(b =>
       !b.repeatEffect && !isEmitter(b) && !['presetInstance', 'parent', 'loop', 'attack'].includes(b.kind) && (!isSoul(b) || !embedded.has(b.time)))
       .concat(schedule.bones.filter(b => !isSoul(b) && b.attackRoot == null), [...embedded.values()], state.camera.cues || []);
     const compact = new Map(), batches = new Map();
@@ -11535,8 +12851,10 @@ import { composer } from './composer.js';
         '    var _shot = ' + boneCall(b, number) + ';\n' + exportBoneAnimations(b, '_shot', number).trimEnd(), gmlNumber);
       if (code) compact.set(id, code);
     }
-    const objects = allObjects.filter(b => !compact.has(b.loopRoot));
+    const objects = allObjects.filter(b => !compact.has(b.loopRoot) && (!isBoardLayer(b) || objectLifespan(b) > 0));
+    const layers = objects.filter(isBoardLayer);
     const emitterIds = new Set(schedule.shots.map(shot => shot.emissionSource));
+    for (const plan of schedule.periodic) emitterIds.add(plan.emitter.id);
     validateMods(objects.concat(state.bones.filter(b => b.kind === 'presetInstance'),
       projectEmitters().filter(emitter => emitterIds.has(emitter.id))));
     const byId = new Map(objects.map(b => [b.id, b]));
@@ -11555,11 +12873,16 @@ import { composer } from './composer.js';
       for (const handle of modulationHandles(b)) links.get(b.time).push(handle + '.follow_target = ' + reference + ';');
     }
     const modulation = exportModulation(objects);
+    if (schedule.errors.size) throw Error([...schedule.errors.values()][0]);
+    const tracked = byId.get(state.camera.target);
+    if (canTargetCameraObject(tracked)) {
+      const handle = '_bone_' + tracked.id;
+      modulation.frames.push('if (instance_exists(camera)) camera.target = instance_exists(' + handle + ') ? ' + handle + ' : noone;');
+    }
     for (const b of objects) exportChildUpdates(b, modulation.frames);
     const media = objects.filter(isMediaObject).map(b => ({ id: b.id, kind: b.kind,
       name: b.gmlAsset || b.assetName?.replace(/\.[^.]+$/, '') || '' }));
     let out = '';
-    out += 'if (time == 0)\n{\n';
     if (objects.some(isMediaObject)) out += '\t__animora_media = {};\n';
     for (const line of modulation.init) out += '\t' + line + '\n';
     for (const b of objects) {
@@ -11581,7 +12904,7 @@ import { composer } from './composer.js';
       out += '\t' + nativeTween('camera', tw.prop, gmlNumber(from), gmlNumber(tw.to - from), tw) + '\n';
     }
     out += '\tBattle_SetBoardSize(' + gmlNumber(a.up) + ', ' + gmlNumber(a.down) + ', ' + gmlNumber(a.left) + ', ' + gmlNumber(a.right) + ', 0);\n';
-    const boardExclusive = exclusiveProps(a);
+    const boardExclusive = exclusiveProps(state.board);
     (a.tws || []).forEach(function (tq) {
       if (boardExclusive.has(tq.prop)) return;
       const st = twStart(a, tq);
@@ -11610,6 +12933,10 @@ import { composer } from './composer.js';
     for (const t of [...new Set([...frames.keys(), ...endings.keys()])].sort((x, y) => x - y)) {
       out += '\nif (time == ' + t + ')\n{\n';
       for (const b of endings.get(t) || []) {
+        if (isBoardLayer(b)) {
+          out += '\t' + removeLayerGml(b) + '\n';
+          continue;
+        }
         if (!isMediaObject(b)) {
           const handle = '_bone_' + b.id;
           if (b.kind === 'boneWall' || boneMode(b).pair) {
@@ -11628,6 +12955,7 @@ import { composer } from './composer.js';
       const groups = new Map();
       function spawn(b) {
         const name = '_bone_' + b.id;
+        if (isBoardLayer(b)) return '\t' + layerStateGml(b, gmlNumber) + '\n';
         if (specialKinds.has(b.kind)) {
           const code = exportSpecialObject(b, name, firstSoul, texture);
           if (isSoul(b)) firstSoul = false;
@@ -11661,16 +12989,38 @@ import { composer } from './composer.js';
     }
     if (objects.some(b => b.kind === 'soulYellow' && b.aimMode)) out += aimedShot;
     out += boardGml(a, gmlNumber);
+    if (layers.length) {
+      // Register after the main board, including on shape-change frames.
+      const starts = new Set((a.shapeKeys || []).map(key => key.time));
+      for (const b of layers) {
+        starts.add(b.time);
+        out += '\n' + layerGml(b, exclusiveProps(b), gmlNumber) + '\n';
+      }
+      out += 'if (' + [...starts].map(t => 'time == ' + t).join(' || ') +
+        ') array_sort(global.boards_array, battle_board.func_boardsort);\n';
+    }
+    for (const plan of schedule.periodic) out += '\n' + periodicGml(plan, renderPeriodicShot, gmlNumber, timelineTotal());
     for (const code of compact.values()) out += '\n' + code;
     for (const host of state.bones) {
-      if (host.kind === 'attack') out += '\n' + attackGml(host, schedule.attacks.get(host.id));
+      if (host.kind === 'attack') out += '\n' + attackGml(creationHost(host), schedule.attacks.get(host.id));
     }
-    const dependencies = new Set();
-    for (const b of allObjects) {
-      if (b.kind === 'bullet' && b.gmlAsset && b.gmlAsset !== 'spr_default') dependencies.add(msg('精灵资源名') + ' ' + b.gmlAsset);
+    const dependencies = new Set(), sprites = new Map();
+    for (const b of allObjects.concat(schedule.periodic.map(plan => plan.sample))) {
+      if (b.kind === 'bullet' && (b.assetId || b.assetName)) {
+        const name = b.gmlAsset || 'spr_default';
+        const key = name + ':' + (b.assetId || b.assetName);
+        if (!sprites.has(key)) {
+          const asset = boundImage(b);
+          sprites.set(key, { name, asset, entry: asset && imageEntry(asset) });
+        }
+      } else if (b.kind === 'bullet' && b.gmlAsset && b.gmlAsset !== 'spr_default') {
+        dependencies.add(msg('精灵资源名') + ' ' + b.gmlAsset);
+      }
       if (b.path_function && supportsPath(b)) dependencies.add(msg('路径函数') + ' ' + b.path_function);
     }
-    return { body: out, total: timelineTotal(), board: a, media, dependencies: [...dependencies] };
+    const body = 'if (time == 0)\n{\n' + bezierInit() + out;
+    return { body, total: timelineTotal(), board: a, boardCleanup: layers.map(b => removeLayerGml(b, true)),
+      media, sprites: [...sprites.values()], dependencies: [...dependencies] };
   }
 
   function buildExport() {
@@ -11678,18 +13028,34 @@ import { composer } from './composer.js';
     const scene = buildScene(stem);
     const helper = scene.media.some(m => m.kind === 'texture')
       ? '/// 贴图需要先从 .yymps 导入 ' + resourceNames(stem).texture + '。\n' : '';
+    const body = scene.body;
     return '/// UTEU-Bullet Editor · 640×480 · Step 片段\n' +
-      '/// 在 battle_turn 子对象中，先检查 start，再执行本段，最后执行 event_inherited()。\n' + helper + scene.body +
+      '/// 替换 battle_turn 子对象 Step 中原有的 event_inherited()，按 global.delta_time_factor 推进逻辑帧。\n' +
+      (scene.sprites.length ? '/// 请先导入同名精灵（中心原点）或使用 YYMPS：' + scene.sprites.map(s => s.name).join('、') + '。\n' : '') +
+      helper +
+      'if (!variable_instance_exists(id, "_uteu_time_accum")) _uteu_time_accum = 0;\n' +
+      '_uteu_time_accum += max(0, global.delta_time_factor);\n' +
+      'var _uteu_steps = floor(_uteu_time_accum);\n' +
+      '_uteu_time_accum -= _uteu_steps;\n' +
+      'for (var _uteu_step = 0; _uteu_step < _uteu_steps; _uteu_step++) {\n' +
+      '    if (!start || time >= ' + scene.total + ') break;\n' +
+      body +
+      '    event_inherited();\n' +
+      '}\n' +
+      (scene.boardCleanup.length ? 'if (time >= ' + scene.total + ') {\n    ' + scene.boardCleanup.join('\n    ') + '\n}\n' : '') +
       (hasShapes(scene.board) ? 'if (time >= ' + scene.total + ') { ' + restoreBoard + ' }\n' : '');
   }
 
   const packageDialog = $('package-dialog');
   const stemInput = $('package-name');
   const turnOption = $('package-turn');
+  const imageOption = $('package-images');
   let packageScene;
   function updatePackageSummary() {
     const valid = stemInput.checkValidity();
     const hasTextures = packageScene.media.some(m => m.kind === 'texture');
+    const sprites = packageScene.sprites.map(s => s.name);
+    $('package-images-label').hidden = !sprites.length;
     $('package-script').disabled = !valid || hasTextures;
     $('package-save').disabled = !valid;
     if (!valid) {
@@ -11701,12 +13067,16 @@ import { composer } from './composer.js';
     const files = [msg('脚本  ') + script + '  ·  ' + packageScene.total + msg(' 帧')];
     if (turnOption.checked) files.push(msg('对象  ') + turn + '  →  battle_turn');
     if (hasTextures) files.push(msg('贴图对象  ') + texture);
+    if (sprites.length && imageOption.checked) {
+      files.push(msg('弹幕精灵') + ' · ' + sprites.join('、'), msg('仅导出 GML 时，请将同名精灵放入目标工程。'));
+    }
     $('package-files').textContent = files.join('\n');
     $('package-usage').textContent = turnOption.checked
       ? msg('导入后，替换敌人的用户事件 8（回合准备）中创建回合的语句。\ninstance_create_depth(0, 0, 0, ') + turn + ');'
-      : msg('将回合对象步事件（Step）中的 event_inherited() 替换为以下调用。\nif (') + script + '()) event_inherited();';
+      : msg('将回合对象步事件（Step）中的 event_inherited() 替换为脚本文件头中的时间倍率循环。');
     const assets = [...new Set(packageScene.media.map(m => (m.kind === 'texture' ? msg('贴图 ') : msg('声音 ')) + (m.name || msg('未命名'))))];
     assets.push(...packageScene.dependencies);
+    if (!imageOption.checked) for (const name of sprites) assets.push(msg('精灵资源名') + ' ' + name);
     $('package-media').hidden = !assets.length;
     $('package-media').textContent = msg('以下素材按名称引用，请确保工程内已有同名资源。\n') + assets.join('、') +
       (hasTextures ? msg('\n贴图需要辅助对象，请使用资源包导出。') : '');
@@ -11720,15 +13090,17 @@ import { composer } from './composer.js';
     packageDialog.showModal();
     stemInput.select();
   };
-  stemInput.oninput = turnOption.onchange = updatePackageSummary;
+  stemInput.oninput = turnOption.onchange = imageOption.onchange = updatePackageSummary;
   $('package-cancel').onclick = () => packageDialog.close();
   packageDialog.querySelector('form').onsubmit = async event => {
     event.preventDefault();
     if (!stemInput.reportValidity()) return;
     try {
       const stem = stemInput.value;
-      const pkg = createPackage(stem, buildScene(stem), turnOption.checked);
       const scriptOnly = event.submitter?.value === 'script';
+      const scene = buildScene(stem);
+      const sprites = !scriptOnly && imageOption.checked ? await packageSprites(scene.sprites) : [];
+      const pkg = createPackage(stem, scene, turnOption.checked, sprites);
       const filename = scriptOnly ? pkg.script + '.gml' : pkg.name + '.yymps';
       const saved = scriptOnly
         ? await desktop.exportFile(filename, new Blob([pkg.source], { type: 'text/plain;charset=utf-8' }))
@@ -11880,7 +13252,7 @@ import { composer } from './composer.js';
     const id = Number($('snap-list').value);
     const snap = readSnaps().find((s) => s.id === id);
     if (!snap) return;
-    if (!confirm(msg('恢复到快照「') + snap.name + msg('」？当前场景可以用撤销回退。'))) return;
+    if (!confirm(msg('恢复到快照「{name}」？当前场景可以用撤销回退。').replace('{name}', () => snap.name))) return;
     try {
       openProjectJson(snap.data);
       flashStage('undo');
@@ -11894,7 +13266,7 @@ import { composer } from './composer.js';
     const snaps = readSnaps();
     const snap = snaps.find((s) => s.id === id);
     if (!snap) return;
-    if (!confirm(msg('删除快照「') + snap.name + '」？')) return;
+    if (!confirm(msg('删除快照「{name}」？').replace('{name}', () => snap.name))) return;
     writeSnaps(snaps.filter((s) => s.id !== id));
     renderSnapList();
   }
@@ -11929,6 +13301,10 @@ import { composer } from './composer.js';
 
   function playEditorSound(file) {
     new Audio(gmAssetRoot + file).play().catch(() => {});
+  }
+
+  function saveWorkspace() {
+    return presetsView ? savePreset() : saveProjectJson();
   }
 
   async function saveProjectJson() {
@@ -11991,9 +13367,12 @@ import { composer } from './composer.js';
 
   /* ---------------- 汇总刷新 ---------------- */
   function renderAll() {
+    if (pausedOnHit) setPlaying(false);
+    if (!playing) resetHitFeedback();
     syncBoundAudioTimes();
     emissionCache = null;
     renderPresets();
+    renderTimelineMarkerList();
     curTime = clamp(curTime, 0, timelineTotal());
     renderList();
     syncInputs(false);
@@ -12054,11 +13433,11 @@ import { composer } from './composer.js';
   }
   const showStagger = staggerEditor({
     base: twBase, label: objectLabel, life: objectLifespan,
-    accepts: (b, t) => twPropAllowed(b, t.prop) && (t.type !== 'CUSTOM' || customAllowed(b, t.prop)),
+    accepts: (b, t) => twPropAllowed(b, t.prop) && (!isCustom(t.type) || customAllowed(b, t.prop)),
     apply(edits) {
       pushUndo();
       for (const { b, tws, end, extend } of edits) {
-        b.tws = tws;
+        replacePresetTracks(b, 'tws', tws);
         if (extend) setTimelineCut(b, end);
       }
       twSel = modSel = null;
@@ -12073,24 +13452,27 @@ import { composer } from './composer.js';
   }
   $('props-stagger').onclick = $('twq-stagger').onclick = openStagger;
   const attackApi = {
-    board: boardView, soul: t => sceneParentPose('soul', t),
+    board: boardView, playableBoard, soul: t => sceneParentPose('soul', t),
     make: (kind, id) => makeBone(0, 0, kind, id),
     curves: curveLabels, copy: copyText, repeat: repeatByFrame, end: boneEnd, stagger: openStagger,
-    draw(target, bullets, frame, soul) {
+    draw(target, bullets, frame, soul, board, clipPreview = false) {
       const canvasContext = ctx;
+      const previousBoard = drawingBoard;
+      drawingBoard = board;
       ctx = target;
       try {
         ctx.imageSmoothingEnabled = false;
-        for (const b of bullets) {
-          if (frame < b.time || frame >= b.time + objectLifespan(b)) continue;
-          const v = boneViewAt(b, frame);
-          drawBoneContents(v, v.alpha);
-        }
-        const actor = soulAtTime(frame), color = soulColors[actor.kind] || '#ff0000';
-        drawSoulExtras(soul, actor, color, frame);
-        ctx.save(); ctx.translate(soul.x, soul.y); ctx.rotate(soulAngle(actor) * Math.PI / 180);
-        drawGmSprite('spr_battle_soul', 0, 1, 1, color); ctx.restore();
-      } finally { ctx = canvasContext; }
+        // In the wave preview the soul stays clipped even when bullets extend outside.
+        if (clipPreview && !boardFade.checked) clipToBoard(board);
+        drawBattleLayers([bullets], frame, drawBoneGroup, () => {
+          const actor = soulAtTime(frame), color = soulColors[actor.kind] || '#ff0000';
+          ctx.save();
+          if (clipPreview && boardFade.checked) clipToBoard(board);
+          drawSoulExtras(soul, actor, color, frame);
+          ctx.translate(soul.x, soul.y); ctx.rotate(soulAngle(actor) * Math.PI / 180);
+          drawGmSprite('spr_battle_soul', 0, 1, 1, color); ctx.restore();
+        });
+      } finally { ctx = canvasContext; drawingBoard = previousBoard; }
     },
     apply(host, clip, bullets, total) {
       pushUndo();
@@ -12129,11 +13511,11 @@ import { composer } from './composer.js';
   }
   const sequenceKinds = Object.keys(boneDefinitions).filter(k => !specialKinds.has(k) || ['platform','blaster','guardArrow','boneWall','roundWall'].includes(k));
   function canSequence(b) {
-    return sequenceKinds.includes(b.kind) && !b.parentBinding && !(b.follow_target > 0) &&
+    return sequenceKinds.includes(b.kind) && b.id !== state.camera.target && !b.parentBinding && !(b.follow_target > 0) &&
       (!b.repeatEffect || b.repeatEffect.sequence) && !state.bones.some(child => child.parentBinding?.id === b.id || followInstance(child) === b);
   }
   const sequenceApi = {
-    pattern: loopPatternData, place: loopPlacement,
+    pattern: loopPatternData, place: loopPlacement, customAllowed,
     ...attackApi, label: objectLabel, life: objectLifespan, props: boneTweenProps, shift: shiftTw,
     base: twBase, random: loopFormulaRandom, evaluate: evalFormulaAst, examples: openAttackEditor,
     fields(b) {
@@ -12185,6 +13567,47 @@ import { composer } from './composer.js';
       openInspector('properties'); renderAll(); save();
     }
   };
+  const presetParameters = presetParameterTools({
+    builtin: name => ['t','time','pi','e', ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(name) || Object.hasOwn(BOARD_ALIAS, name),
+    fields: loopFormulaParameters, parse: (expr, variables) => sequenceApi.parse(expr, variables),
+    parseModifier(expr, variables) {
+      if (!expr.trim() || expr.length > 512) throw Error(msg('请输入有效的公式。'));
+      const ast = parseFormulaSrc(expr);
+      validateFormulaAst(ast, variables);
+      return ast;
+    },
+    evaluate: evalFormulaAst, random: loopFormulaRandom, shift: shiftTw,
+    validate(bone) {
+      if (!Number.isSafeInteger(bone.time) || bone.time < 0 || !Number.isSafeInteger(bone.duration)) {
+        throw Error(msg('自定义属性值无效。'));
+      }
+      if (bone.repeatEffect?.sequence) compileSequence(bone, bone.repeatEffect.sequence, sequenceApi);
+      else if (bone.repeatEffect) validateLoop({ ...bone.repeatEffect, loopTemplate: bone });
+      else if (bone.kind === 'loop') validateLoop(bone);
+      for (const mod of bone.mods || []) if (mod.kind === 'formula') {
+        const parsed = parseFormula(mod.expr);
+        if (parsed.err) throw Error(parsed.err);
+      }
+    }
+  });
+  const presetAnimation = presetAnimationTools({
+    find: presetById, owner: host => {
+      while (creationOrigins.has(host) || creationContexts.has(host)) host = creationOrigins.get(host) || creationContexts.get(host).source;
+      return presetLibrary.find(p => p.bones?.includes(host));
+    }, values: (preset, overrides) => presetParameters.values(preset, overrides),
+    fields: host => boneMode(host).definition.tweenable,
+    builtin: name => ['t','time','pi','e', ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(name) || Object.hasOwn(BOARD_ALIAS, name),
+    tween: tweenValue, offset: modOffset, speed: speedAt, parse: parseFormula, message: msg
+  });
+  const presetParameterUI = presetParameterPanel({
+    tools: presetParameters, active: () => presetById(presetId) || presetLibrary[0], find: presetById,
+    editing: () => presetsView,
+    selection: () => [...selected].map(boneById).filter(Boolean), label: objectLabel,
+    instanceError: instance => emissionSchedule().errors.get(instance.id),
+    preview: (instance, time) => presetAnimation.evaluate(instance, time),
+    configure: configureNumberInput, setValue: setVal, undo: pushUndo,
+    commit() { renderAll(); save(); }
+  });
   const sequencePanel = composer(sequenceApi);
   function openComposer() {
     if (playing) setPlaying(false);
@@ -12258,7 +13681,7 @@ import { composer } from './composer.js';
   $('btn-undo').addEventListener('click', undo);
   $('btn-download').addEventListener('click', downloadGml);
   $('btn-save-json').addEventListener('click', saveProjectJson);
-  $('quick-save').onclick = saveProjectJson;
+  $('quick-save').onclick = saveWorkspace;
   $('quick-export').onclick = downloadGml;
   $('open-library').onclick = () => desktop.openLibrary().catch(error => notify(error.message, true));
   $('open-library').hidden = !desktop.available;
@@ -12311,6 +13734,18 @@ import { composer } from './composer.js';
     draw();
   });
   $('opt-hud').checked = localStorage.getItem('uteu_hud') !== 'off';
+  for (const id of ['opt-hits', 'opt-hit-pause', 'opt-hitboxes']) {
+    const input = $(id), key = 'uteu_' + id;
+    const saved = localStorage.getItem(key);
+    if (saved !== null) input.checked = saved === 'on';
+    input.addEventListener('change', () => {
+      localStorage.setItem(key, input.checked ? 'on' : 'off');
+      $('opt-hit-pause').disabled = !$('opt-hits').checked;
+      if (!$('opt-hits').checked) resetHitFeedback();
+      draw();
+    });
+  }
+  $('opt-hit-pause').disabled = !$('opt-hits').checked;
   $('opt-grid').addEventListener('change', function () {
     settings.grid = this.checked;
     draw();
@@ -12412,6 +13847,7 @@ import { composer } from './composer.js';
     const frame = Math.round(curTime);
     const modHost = modSel && twHostByKey(modSel.key);
     const mod = modHost && modHost === twqHost() && modHost.mods?.find(entry => entry.id === modSel.id);
+    if (mod?.kind === 'shaker') return false;
     const tween = twCurrent();
     const clip = mod ? { host: modHost, item: mod } : tween ? { host: tween.host, item: tween.tw } : null;
     if (clip) {
@@ -12476,7 +13912,7 @@ import { composer } from './composer.js';
         if (document.activeElement?.classList.contains('number-control') || document.activeElement === formulaInput) {
           document.activeElement.blur();
         }
-        saveProjectJson();
+        saveWorkspace();
       }
       return;
     }
@@ -12533,12 +13969,11 @@ import { composer } from './composer.js';
     /* 选中缓动块时：Delete/[ ]/←→ 作用于该缓动 */
     if (deleting && twCurrent()) {
       e.preventDefault();
-      $('tw-pop').style.display = 'none';
       deleteTwSel();
       drawTimeline();
       return;
     }
-    if (twSel && $('tw-pop').style.display !== 'block') {
+    if (twSel) {
       const cur = twCurrent();
       if (cur) {
         const step = e.shiftKey ? 10 : 1;
@@ -12597,9 +14032,10 @@ import { composer } from './composer.js';
   window.addEventListener('blur', () => { soulKeys.clear(); soulPressed.clear(); });
 
   /* ---------------- 启动 ---------------- */
-  initLanguage($('opt-language'), [boneDefinitions, OBJECT_LABELS, RESOURCE_FOLDERS, BEZ_PRESETS,
+  initLanguage($('opt-language'), [boneDefinitions, OBJECT_LABELS, RESOURCE_FOLDERS,
     curveLabels, TWQ_PROPS_BONE, TWQ_PROPS_BOARD, timeUnitLabels, MOD_LABELS, LOOP_PATTERN_FIELDS,
     GB_TARGET_LABELS, GB_OFFSET_LABELS, gutterTips], () => {
+    syncCanvasFonts();
     delete $('bone-extra').dataset.kind;
     formulaCache.clear();
     $('tl-play').querySelector('span').textContent = playing ? msg('暂停') : msg('播放');
@@ -12607,6 +14043,7 @@ import { composer } from './composer.js';
     renderAll();
     syncZoomUI();
   });
+  syncCanvasFonts();
   load();
   renderResources();
   reloadLibrary();
@@ -12626,12 +14063,15 @@ import { composer } from './composer.js';
   renderAll();
   syncZoomUI();
   await loadDiskLibrary();
+  document.fonts.addEventListener('loadingdone', () => { draw(); drawTimeline(); });
   document.fonts.ready.then(() => { draw(); drawTimeline(); });
 
   /* 浏览器回归测试接口 */
   if (!window.__TAURI_INTERNALS__) window.__tlDebug = {
     get state() { return state; },
     get soulPreview() { return soulPreview; },
+    get contacts() { return { count: hitCount, touching, last: lastHit, paused: pausedOnHit }; },
+    get activeEmissions() { return previewEmissions(curTime, curTime).filter(b => b.emissionRoot != null && boneView(b).active); },
     get sequenceChildren() { return emissionSchedule().bones.filter(b => String(b.id).startsWith('sq_')); },
     get attackChildren() { return emissionSchedule().bones.filter(b => b.attackRoot != null); },
     get soulShots() { return soulShots; },
@@ -12646,7 +14086,12 @@ import { composer } from './composer.js';
     select: function (key, index) { twSel = { key: key, index: index }; drawTimeline(); },
     open: function (key) { twOpenState[key] = true; drawTimeline(); },
     view: boneView,
-    boardView: boardView,
+    parts: function (bone) {
+      const parts = [];
+      forEachBonePart(boneView(bone), ({ x, y, angle, length }) => parts.push({ x, y, angle, length }));
+      return parts;
+    },
+    boardView: boardView, playableBoard,
     travel: travel,
     speedAt: speedAt,
     path: tweenPath,

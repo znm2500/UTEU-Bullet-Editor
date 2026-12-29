@@ -1,6 +1,9 @@
 import { msg } from './i18n.js';
 import { boardPathLocal } from './board.js';
-import { sequenceDefaults, compileSequence, curves, ruleModes, cycleMode } from './sequence.js';
+import { drawRegion } from './board-layers.js';
+import { sequenceDefaults, compileSequence, ruleModes, cycleMode } from './sequence.js';
+import { curveTypes, nativeCurves, directions, isCustom, curveData } from './curves.js';
+import { curveButton, editCurve } from './curve-editor.js';
 
 const $ = key => document.getElementById('sq-' + key);
 const numbers = Object.keys(sequenceDefaults).filter(key => typeof sequenceDefaults[key] === 'number');
@@ -10,6 +13,7 @@ const sample = v => Math.round(v * 100) / 100;
 export function composer(api) {
   const dialog = document.getElementById('sequence');
   const g = $('canvas').getContext('2d');
+  const tweenCurves = new WeakMap();
   let scene, sources, draft, frameId;
   const stop = () => { cancelAnimationFrame(frameId); frameId = 0; $('play').textContent = msg('播放'); };
   function row(box, title, key) {
@@ -64,7 +68,8 @@ export function composer(api) {
     const label = new Map(api.props(sources[0])).get(t.prop) || t.prop;
     const item = row('tweens', label, t.prop);
     const grid = input('div', { className: 'sq-grid' });
-    const choices = { type: curves, ease: ['IN', 'OUT', 'IN_OUT'] };
+    const canCustomize = () => sources.every(b => api.customAllowed(b, t.prop));
+    const choices = { type: canCustomize() ? curveTypes : nativeCurves, ease: directions };
     for (const [key, title] of Object.entries({ from: '起点', to: '终点', dur: '时长', delay: '延迟', type: '曲线', ease: '缓动方式' })) {
       const el = input('label', { textContent: msg(title) });
       const field = input(choices[key] ? 'select' : 'input', { name: key });
@@ -73,7 +78,33 @@ export function composer(api) {
       if (key === 'from') field.placeholder = 'base';
       el.append(field); grid.append(el);
     }
-    item.append(grid); return grid.querySelector('[name=to]');
+    const type = grid.querySelector('[name=type]'), ease = grid.querySelector('[name=ease]');
+    const curve = { type: t.type, ease: t.ease, ...curveData(t) };
+    const preview = input('div', {});
+    function sync() {
+      curve.type = type.value;
+      curve.ease = ease.value;
+      Object.assign(curve, curveData(curve));
+      tweenCurves.set(item, curveData(curve));
+      ease.disabled = isCustom(curve.type);
+      preview.innerHTML = curveButton(curve);
+    }
+    type.oninput = ease.oninput = sync;
+    preview.onclick = () => {
+      stop();
+      editCurve(curve, {
+        title: label, canCustomize,
+        apply(data) {
+          Object.assign(curve, data);
+          type.value = data.type;
+          ease.value = data.ease;
+          sync();
+          refresh();
+        }
+      });
+    };
+    sync();
+    item.append(grid, preview); return grid.querySelector('[name=to]');
   }
   function showLayout() {
     const layout = $('layout').value, radial = layout === 'radial';
@@ -123,7 +154,7 @@ export function composer(api) {
     settings.orient = settings.layout === 'radial' && $('orient').checked;
     settings.extend = $('extend').checked;
     settings.rules = [...$('rules').children].map(r => ({ key: r.dataset.key, mode: r.querySelector('select').value, expr: r.querySelector('input').value.trim() }));
-    settings.tweens = [...$('tweens').children].map(r => ({ prop: r.dataset.key,
+    settings.tweens = [...$('tweens').children].map(r => ({ prop: r.dataset.key, ...tweenCurves.get(r),
       ...Object.fromEntries([...r.querySelectorAll('[name]')].map(field => [field.name, field.value.trim()])) }));
     const loops = settings.waves * settings.count;
     if (loops * sources.length + ($('source').value === 'selected' ? scene.used : scene.allUsed) > 5000) throw Error(msg('循环和发射事件合计超过 ') + 5000 + msg(' 个。'));
@@ -185,7 +216,7 @@ export function composer(api) {
     if (!w || !h) return;
     if (g.canvas.width !== w) g.canvas.width = w;
     if (g.canvas.height !== h) g.canvas.height = h;
-    const t = +$('seek').value, board = api.board(t);
+    const t = +$('seek').value, board = api.playableBoard(t);
     $('frame').textContent = t + ' / ' + $('seek').max;
     const close = $('zoom').checked;
     const zoom = close ? Math.min(w / (board.left + board.right + 110), h / (board.up + board.down + 110)) : Math.min(w / 640, h / 480);
@@ -194,9 +225,12 @@ export function composer(api) {
     g.fillStyle = '#111'; g.fillRect(0,0,640,480);
     g.fillStyle = '#666';
     for (let x = 0; x < 640; x += 20) for (let y = 0; y < 480; y += 20) g.fillRect(x,y,1,1);
-    g.save(); g.translate(board.x, board.y); g.rotate(-board.angle * Math.PI / 180); g.translate(-board.x, -board.y);
-    boardPathLocal(g, board); g.restore(); g.lineWidth = 8; g.strokeStyle = '#fff'; g.stroke(); g.fillStyle = '#000'; g.fill();
-    g.save(); api.draw(g, draft.children, t, api.soul(t)); g.restore();
+    if (board.region) drawRegion(g,board.region,'#000');
+    else {
+      g.save(); g.translate(board.x, board.y); g.rotate(-board.angle * Math.PI / 180); g.translate(-board.x, -board.y);
+      boardPathLocal(g, board); g.restore(); g.lineWidth = 8; g.strokeStyle = '#fff'; g.stroke(); g.fillStyle = '#000'; g.fill();
+    }
+    g.save(); api.draw(g, draft.children, t, api.soul(t),board); g.restore();
     const active = draft.children.filter(b => b.time <= t && b.time + api.life(b) > t);
     const b = active.at(-1);
     $('sample').textContent = msg('当前在场 ') + active.length + (b ? '   ·   ' + msg('生成帧') + ' ' + b.time +
