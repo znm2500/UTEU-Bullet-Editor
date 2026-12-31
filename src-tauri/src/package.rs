@@ -36,6 +36,7 @@ fn valid_file(path: &str) -> bool {
                     .rsplit_once('.')
                     .is_some_and(|(stem, ext)| safe(stem) && matches!(ext, "yy" | "gml"))
         }
+        ["animcurves", dir, file] => safe(dir) && file.strip_suffix(".yy") == Some(*dir),
         ["sprites", dir, file] => {
             safe(dir)
                 && (file.strip_suffix(".yy") == Some(*dir)
@@ -195,11 +196,40 @@ mod tests {
     }
 
     #[test]
+    fn archives_animation_curve_assets_with_matching_checksums() {
+        let path = "animcurves/acrv_uteu_wave_0/acrv_uteu_wave_0.yy";
+        let body = r#"{"resourceType":"GMAnimCurve","name":"acrv_uteu_wave_0"}"#;
+        let mut files = sample();
+        files.insert(path.into(), body.into());
+        let bytes = create("uteu_wave", files).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut actual = String::new();
+        zip.by_name(path)
+            .unwrap()
+            .read_to_string(&mut actual)
+            .unwrap();
+        assert_eq!(actual, body);
+        let mut manifest = String::new();
+        zip.by_name("yymanifest.xml")
+            .unwrap()
+            .read_to_string(&mut manifest)
+            .unwrap();
+        assert!(manifest.contains(&format!(
+            "md5=\"{:X}\">{}</file>",
+            md5::compute(body),
+            path.replace('/', "\\")
+        )));
+    }
+
+    #[test]
     fn reject_incomplete_or_unsafe_paths() {
         for p in [
             "../escape.gml",
             "scripts/../x.gml",
             "objects/aa/bb/cc.yy",
+            "animcurves/acrv_x/acrv_y.yy",
+            "animcurves/acrv_x/acrv_x.gml",
+            "animcurves/../escape.yy",
             "sprites/spr_x/spr_y.yy",
             "sprites/spr_x/preview.png",
             "sprites/spr_x/0cedfeb8-d128-44c5-83c8-389836bba81z.png",

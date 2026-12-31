@@ -48,7 +48,7 @@ function assertBezierExport(code, bez) {
   const calls = [...code.matchAll(/Bezier_AddPoint\(_uteu_bezier_0, ([^,]+), ([^)]+)\);/g)];
   assert.deepEqual(calls.flatMap(([, x, y]) => [+x, +y]), bez);
   assert.match(code, /ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/);
-  assert.doesNotMatch(code, /ANIM_TWEEN\.(CUSTOM|POINTS)|undefined|NaN/);
+  assert.doesNotMatch(code, /ANIM_TWEEN\.POINTS|undefined|NaN/);
 }
 
 test('soul mask clears exact tangencies and tests rotated shafts and anchored end caps', async () => {
@@ -127,8 +127,8 @@ test('Bézier curves invert X and evaluate all controls at every degree', async 
   }
 });
 
-test('point curves stay within each segment and their GML agrees with playback', async () => {
-  const { twEaseValue, pointCurveGml, validPoints } = await import('../src/curves.js');
+test('point curve assets preserve the preview at keys, holds, reversals and overshoots', async () => {
+  const { twEaseValue, pointCurveChannel, validPoints } = await import('../src/curves.js');
   const points = [[0.13, -0.2], [0.4, 0.8], [0.5, 0.8], [0.81, 1.3]];
   assert.equal(validPoints([[0.4, 1], [0.4, 2]]), false);
   assert.equal(validPoints([[0.2, null]]), false);
@@ -136,9 +136,10 @@ test('point curves stay within each segment and their GML agrees with playback',
   for (const smooth of [true, false]) {
     for (const keys of [points, []]) {
       const tw = { type: 'POINTS', points: keys, smooth };
-      // These arithmetic statements have the same syntax in JavaScript and GML.
-      const evaluate = new Function('p', pointCurveGml(tw, 'p', String).join('\n') + '\nreturn p;');
+      const channel = pointCurveChannel(tw);
+      assert.equal(channel.function, smooth ? 2 : 0);
       const path = [[0, 0], ...keys, [1, 1]];
+      assert.deepEqual(channel.points.map(p => [p.x, p.y]), path);
       for (let i = 1; i < path.length; i++) {
         const [x, y] = path[i - 1], [end, to] = path[i];
         assert.equal(twEaseValue(tw, end), to);
@@ -146,9 +147,37 @@ test('point curves stay within each segment and their GML agrees with playback',
           const t = x + (end - x) * j / 100;
           const v = twEaseValue(tw, t);
           assert.ok(v >= Math.min(y, to) - 1e-10 && v <= Math.max(y, to) + 1e-10);
-          assert.ok(Math.abs(v - evaluate(t)) < 1e-10);
+          const a = channel.points[i - 1], b = channel.points[i], u = j / 100;
+          const bezier = (start, c1, c2, end) => (1 - u) ** 3 * start +
+            3 * (1 - u) ** 2 * u * c1 + 3 * (1 - u) * u * u * c2 + u ** 3 * end;
+          if (smooth) {
+            assert.ok(Math.abs(t - bezier(a.x, a.x + a.th1, b.x + b.th0, b.x)) < 1e-10);
+            assert.ok(Math.abs(v - bezier(a.y, a.y + a.tv1, b.y + b.tv0, b.y)) < 1e-10);
+          } else {
+            assert.ok(Math.abs(v - (y + (to - y) * u)) < 1e-10);
+          }
         }
       }
+    }
+  }
+});
+
+test('animation curve assets match the native GameMaker field order and interpolation schema', async () => {
+  const { createPackage } = await import('../src/uteu.js');
+  for (const smooth of [true, false]) {
+    const curve = { name: 'acrv_uteu_schema_0', smooth, points: [[0.25,-0.2],[0.5,1.2]] };
+    const pkg = createPackage('schema', { body: '', total: 120, board, media: [], curves: [curve] }, false);
+    const asset = JSON.parse(pkg.files['animcurves/' + curve.name + '/' + curve.name + '.yy']);
+    assert.deepEqual(Object.keys(asset), ['$GMAnimCurve', '%Name', 'channels', 'function', 'name',
+      'parent', 'resourceType', 'resourceVersion']);
+    assert.equal(asset.function, smooth ? 2 : 0);
+    const channel = asset.channels[0];
+    assert.deepEqual(Object.keys(channel), ['$GMAnimCurveChannel', '%Name', 'colour', 'name',
+      'points', 'resourceType', 'resourceVersion', 'visible']);
+    assert.equal(channel.points.length, 4);
+    for (const point of channel.points) {
+      assert.deepEqual(Object.keys(point), ['th0', 'th1', 'tv0', 'tv1', 'x', 'y']);
+      assert.ok(Object.values(point).every(Number.isFinite));
     }
   }
 });
@@ -203,13 +232,33 @@ test('shaker preview and generated Step agree on holds, decay and the last sampl
 
 test('translations cover the English catalog and preserve placeholders', async () => {
   const { default: en } = await import('../src/en.js');
-  const placeholders = s => (s.match(/{w+}/g) || []).sort();
-  for (const code of ['ja', 'ru', 'ko']) {
+  const placeholders = s => (s.match(/\{[A-Za-z][A-Za-z0-9_]*\}/g) || []).sort();
+  for (const code of ['en', 'ja', 'ru', 'ko']) {
     const { default: catalog } = await import('../src/' + code + '.js');
     assert.deepEqual(Object.keys(catalog).sort(), Object.keys(en).sort());
     for (const [key, value] of Object.entries(catalog)) {
       assert.ok(value.trim(), code + ' ' + key);
       assert.deepEqual(placeholders(value), placeholders(key), code + ' ' + key);
+    }
+  }
+});
+
+test('property names and enum labels have translations in every catalog', async () => {
+  const { boneDefinitions } = await import('../src/definitions.js');
+  const sources = new Set();
+  for (const definition of Object.values(boneDefinitions)) {
+    sources.add(definition.name);
+    for (const field of Object.values(definition.parameters)) {
+      sources.add(field.label);
+      for (const label of Object.values(field.options || {})) sources.add(label);
+    }
+  }
+  for (const code of ['en', 'ja', 'ru', 'ko']) {
+    const { default: catalog } = await import('../src/' + code + '.js');
+    for (const source of sources) {
+      if (!source || !/\p{Script=Han}/u.test(source)) continue;
+      assert.ok(Object.hasOwn(catalog, source), code + ' ' + source);
+      if (code === 'en' || code === 'ru') assert.doesNotMatch(catalog[source], /\p{Script=Han}/u);
     }
   }
 });
@@ -413,8 +462,8 @@ test('editor workspace regressions and disk library', async (t) => {
       });
       assert.deepEqual(values, [100,100,110,165,220,190,200,200]);
       const code = await page.evaluate(() => window.__tlDebug.export());
-      assert.match(code, /_mod_b1_x_p <= 0\.5/);
-      assert.doesNotMatch(code, /ANIM_TWEEN\.(CUSTOM|POINTS)|undefined|NaN/);
+      assert.match(code, /Anim_Create\(_bone_1, "x", ANIM_TWEEN\.CUSTOM, \[acrv_uteu_\w+_0, 0\]/);
+      assert.doesNotMatch(code, /_mod_b1_x_p|ANIM_TWEEN\.POINTS|undefined|NaN/);
       await edit.click();
       await page.locator('#curve-reset').click();
       await page.keyboard.press('Escape');
@@ -431,7 +480,74 @@ test('editor workspace regressions and disk library', async (t) => {
       await page.reload();
       await page.waitForFunction(() => window.__tlDebug);
       assert.deepEqual(await tween(), edited);
+      assert.equal(await page.evaluate(() => window.__tlDebug.export()),
+        code.replaceAll('acrv_uteu_bone_layout_', 'acrv_uteu_curve_'));
+    } finally { await page.close(); }
+  });
+
+  await t.test('exports reusable animation curve assets for native tweens and per-frame evaluation', async () => {
+    const tw = { prop: 'x', from: 100, to: 200, delay: 4, dur: 40, type: 'POINTS', ease: 'IN',
+      points: [[0.13,-0.2],[0.4,0.8],[0.5,0.8],[0.81,1.3]], smooth: true };
+    const page = await openPage(project([
+      normal(1, { tws: [tw] }), normal(2, { time: 30, tws: [{ ...tw, ease: 'OUT' }] }),
+      normal(3, { tws: [{ ...tw, smooth: false }],
+        mods: [{ id: 1, kind: 'formula', prop: 'x', expr: 'sin(t)', delay: 0, dur: 60 }] }),
+      layer(4, { tws: [{ ...tw, prop: 'radiusX', from: 45, to: 70 }] })
+    ], { board: { ...board, tws: [{ ...tw, prop: 'right', from: 65, to: 100 }] } }));
+    try {
+      await page.locator('#export-name').fill('curve_assets');
+      const code = await page.evaluate(() => window.__tlDebug.export());
+      assert.match(code, /Anim_Create\(_bone_1, "x", ANIM_TWEEN\.CUSTOM, \[acrv_uteu_curve_assets_\d+, 0\], 100, 100, 40, 4\)/);
+      assert.match(code, /Anim_Create\(_bone_2, "x", ANIM_TWEEN\.CUSTOM,/);
+      assert.match(code, /Anim_Create\(battle_board, "right", ANIM_TWEEN\.CUSTOM,/);
+      assert.match(code, /Anim_GetValue\(ANIM_TWEEN\.CUSTOM,/);
+      assert.doesNotMatch(code, /ANIM_TWEEN\.POINTS|_p <= 0\.13|undefined|NaN/);
+      assert.match(code, /请先从同名 YYMPS 导入动画曲线资产/);
+      await page.locator('#quick-package').click();
+      await page.locator('#package-name').fill('renamed');
+      assert.match(await page.locator('#package-files').textContent(), /acrv_uteu_renamed_0/);
+      await page.locator('#package-save').click();
+      const { files } = await (await page.waitForFunction(() => window.lastPackage)).jsonValue();
+      const paths = Object.keys(files).filter(path => path.startsWith('animcurves/'));
+      assert.equal(paths.length, 2);
+      const resources = paths.map(path => JSON.parse(files[path]));
+      assert.ok(resources.every(curve => curve.resourceType === 'GMAnimCurve' &&
+        curve.channels.length === 1 && curve.channels[0].name === 'curve'));
+      const smooth = resources.find(curve => curve.function === 2);
+      const linear = resources.find(curve => curve.function === 0);
+      assert.ok(smooth && linear);
+      for (const resource of resources) {
+        assert.deepEqual(resource.channels[0].points.map(point => [point.x, point.y]),
+          [[0,0], ...tw.points, [1,1]]);
+      }
+      assert.equal(smooth.channels[0].points[2].tv1, 0);
+      assert.equal(smooth.channels[0].points[3].tv0, 0);
+      const script = files['scripts/scr_uteu_renamed/scr_uteu_renamed.gml'];
+      const refs = [...script.matchAll(/ANIM_TWEEN\.CUSTOM, \[(acrv_\w+), 0\]/g)].map(match => match[1]);
+      assert.deepEqual([...new Set(refs)].sort(), resources.map(curve => curve.name).sort());
+      assert.ok(refs.filter(name => name === smooth.name).length >= 4);
+      assert.doesNotMatch(script, /acrv_uteu_curve_assets/);
+      const yyp = JSON.parse(files['uteu_renamed.yyp']);
+      const order = JSON.parse(files['uteu_renamed.resource_order']);
+      for (const path of paths) {
+        assert.ok(yyp.resources.some(resource => resource.id.path === path));
+        assert.ok(order.ResourceOrderSettings.some(resource => resource.path === path));
+      }
+      assert.ok(yyp.Folders.some(folder => folder.folderPath === smooth.parent.path));
+      await page.locator('#quick-package').click();
+      await page.locator('#package-name').fill('renamed');
+      await page.locator('#package-script').click();
+      const saved = await (await page.waitForFunction(() => window.lastExport)).jsonValue();
+      assert.equal(Buffer.from(saved.base64, 'base64').toString('utf8'), script);
       assert.equal(await page.evaluate(() => window.__tlDebug.export()), code);
+      await page.evaluate(() => {
+        const d = window.__tlDebug;
+        d.state.board.tws = [];
+        d.state.bones.forEach(b => { b.tws = []; b.mods = []; });
+      });
+      await page.locator('#quick-package').click();
+      await page.locator('#package-save').click();
+      await page.waitForFunction(() => Object.keys(window.lastPackage.files).every(path => !path.startsWith('animcurves/')));
     } finally { await page.close(); }
   });
 
@@ -577,7 +693,8 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.deepEqual(before[0], [74,74,74,74,74]);
       assert.deepEqual(before[1], [0.34,1.56,0.64,1,0.82,0.75]);
       assertBezierExport(before[2], before[1]);
-      assert.equal(before[2].match(/ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/g).length, 5);
+      assert.equal(before[2].match(/ANIM_TWEEN\.BEZIER, _uteu_bezier_0,/g).length, 1);
+      assert.match(before[2], /Anim_Create\(_shot, "length", ANIM_TWEEN\.CUSTOM,/);
       await page.reload();
       await page.waitForFunction(() => window.__tlDebug?.sequenceChildren.length === 5);
       assert.deepEqual(await inspect(), before);
@@ -634,7 +751,7 @@ test('editor workspace regressions and disk library', async (t) => {
         window.__tlDebug.state.bones[0].emitOverrides[0].tws[0], window.__tlDebug.export()
       ]);
       assert.deepEqual(tw.bez, [0.42,0,0.58,1]);
-      assert.match(code, /_length_p <= 0\.5/);
+      assert.match(code, /Anim_Create\([^,]+, "length", ANIM_TWEEN\.CUSTOM, \[acrv_uteu_\w+_0, 0\]/);
       assertBezierExport(code, tw.bez);
     } finally { await page.close(); }
   });
@@ -660,7 +777,10 @@ test('editor workspace regressions and disk library', async (t) => {
       await page.locator('#package-save').click();
       const files = (await (await page.waitForFunction(() => window.lastPackage)).jsonValue()).files;
       const code = files['scripts/scr_uteu_curves/scr_uteu_curves.gml'];
-      assert.match(code, /_mod_b2_x_p <= 0\.35/);
+      assert.match(code, /Anim_Create\(_bone_2, "x", ANIM_TWEEN\.CUSTOM, \[acrv_uteu_curves_0, 0\]/);
+      const curve = JSON.parse(files['animcurves/acrv_uteu_curves_0/acrv_uteu_curves_0.yy']);
+      assert.deepEqual(curve.channels[0].points.map(point => [point.x, point.y]),
+        [[0,0], ...JSON.parse(await readFile(resolve(__dirname, '../examples/curves.json'), 'utf8')).bones[1].tws[0].points, [1,1]]);
       assertBezierExport(code, [0.16,-0.3,0.36,1.57,0.64,1.43,0.84,0.9]);
       assert.match(code, /Anim_Create\(_bone_3, "x", ANIM_TWEEN\.BEZIER,/);
     } finally { await page.close(); }
@@ -1491,7 +1611,7 @@ test('editor workspace regressions and disk library', async (t) => {
       assert.notDeepEqual(await pixel(), [255, 255, 0, 255]);
       await page.reload();
       assert.equal(await page.locator('#opt-hud').isChecked(), false);
-      assert.equal(await page.locator('#btn-add').evaluate(e => getComputedStyle(e).fontSize), '16px');
+      assert.equal(await page.locator('#btn-add').evaluate(e => getComputedStyle(e).fontSize), '17px');
     } finally { await page.close(); }
   });
 
@@ -1736,7 +1856,7 @@ test('editor workspace regressions and disk library', async (t) => {
     } finally { await page.close(); }
   });
 
-  await t.test('switches board, tween and asset labels live without changing the project or GML', async () => {
+  await t.test('switches board, tween and asset labels live without changing the project or executable GML', async () => {
     const page = await openPage(project([normal(1, { name: '战斗框' })], {
       board: { ...board, tws: [{ prop: 'right', delay: 0, dur: 60, type: 'SINE', ease: 'IN_OUT', to: 125 }] }
     }), { locale: 'zh-CN' }, null);
@@ -1756,7 +1876,8 @@ test('editor workspace regressions and disk library', async (t) => {
       const curve = page.locator('#twq-list .twq-type option:checked');
       assert.equal(await curve.textContent(), '正弦');
       assert.equal(await page.locator('#twq-list .twq-ease option:checked').textContent(), '缓入缓出');
-      const output = () => page.evaluate(() => [JSON.stringify(window.__tlDebug.state), window.__tlDebug.export()]);
+      const output = () => page.evaluate(() => [JSON.stringify(window.__tlDebug.state),
+        window.__tlDebug.export().split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n')]);
       const before = await output();
       for (const [code, boardName, boneName, sine] of [
         ['en', 'Board', 'Bone', 'Sine'], ['ja', 'バトル枠', '通常の骨', 'サイン'],
@@ -1794,6 +1915,42 @@ test('editor workspace regressions and disk library', async (t) => {
       await page.reload();
       await page.waitForFunction(() => window.__tlDebug);
       assert.equal(await page.locator('#opt-language').inputValue(), 'en');
+    } finally { await page.close(); }
+  });
+
+  await t.test('English and Russian property panels localize labels and enum choices', async () => {
+    const { boneDefinitions } = await import('../src/definitions.js');
+    const data = project(Object.keys(boneDefinitions).map((kind, i) => normal(i + 1, { kind })));
+    const page = await openPage(data);
+    try {
+      const before = await page.evaluate(() => JSON.stringify(window.__tlDebug.state));
+      const read = () => page.locator('#props').evaluate(panel => {
+        const text = [];
+        const walker = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (node.parentElement.checkVisibility()) text.push(node.textContent);
+        }
+        for (const select of panel.querySelectorAll('select')) {
+          if (select.checkVisibility()) text.push(...Array.from(select.options, option => option.textContent));
+        }
+        return text.filter(value => /\p{Script=Han}/u.test(value));
+      });
+      for (const [code, straight] of [['en', 'Straight'], ['ru', 'Прямая'], ['zh-CN', '直线'], ['en', 'Straight']]) {
+        const menu = page.locator('#toolbar > .toolbar-menu > summary');
+        await menu.click();
+        await page.locator('#opt-language').selectOption(code);
+        if (await page.locator('#opt-language').isVisible()) await menu.click();
+        for (const bone of data.bones) {
+          await page.evaluate(id => window.__tlDebug.pick([id]), bone.id);
+          if (code !== 'zh-CN') assert.deepEqual(await read(), [], code + ' ' + bone.kind);
+          if (bone.kind === 'guardArrow') {
+            assert.equal(await page.locator('#i-type option[value="0"]').textContent(), '0 ' + straight);
+            assert.equal(await page.locator('#i-type').inputValue(), '0');
+          }
+        }
+      }
+      assert.equal(await page.evaluate(() => JSON.stringify(window.__tlDebug.state)), before);
     } finally { await page.close(); }
   });
 

@@ -42,7 +42,7 @@
   --active: #000;
   --button-frame: 5px; --selected: #ff0;
   --blue: #fff;
-  --ui-size: 16px;
+  --ui-size: 17px;
   --pixel: FZXS, Galmuri11, 'Microsoft YaHei', sans-serif;
   --digits: FZXS, Galmuri11, 'Cascadia Mono', Consolas, monospace;
 }
@@ -53,19 +53,19 @@
 :root:lang(ja), :root:lang(ja) #app {
   --pixel: Shinonome14, Galmuri11, FZXS, sans-serif;
   --digits: Shinonome14, Galmuri11, FZXS, monospace;
-  --ui-size: 14px;
+  --ui-size: 15px;
 }
 :root:lang(ko), :root:lang(ko) #app {
   --pixel: Galmuri14, Galmuri11, FZXS, sans-serif;
   --digits: Galmuri14, Galmuri11, FZXS, monospace;
-  --ui-size: 15px;
+  --ui-size: 16px;
 }
 :root:lang(ja) { --small-pixel: Shinonome12, Galmuri11, FZXS, sans-serif; }
 :root:lang(ko) { --small-pixel: Galmuri11, FZXS, sans-serif; }
 body { font: var(--ui-size)/1.3 var(--pixel); font-synthesis: none; }
 body * { border-radius: 0 !important; scrollbar-color: #494949 #101010 !important; scrollbar-width: thin; }
 ::selection { background: white; color: black; }
-img, #cv { image-rendering: pixelated; }
+img, #cv, #tl-cv, #tl-ruler { image-rendering: pixelated; }
 #app.dock-mode { flex-direction: column; }
 #app :is(button, summary, h2, h3, label, legend, .hint), body :is(button, select, input, dialog, .toolbar-popover button) {
   font-family: var(--pixel); font-size: var(--ui-size); font-weight: 400;
@@ -183,7 +183,7 @@ kbd { font: var(--ui-size)/18px var(--pixel); height: 20px; min-width: 47px; col
 #hit-status {
   position: absolute; top: 12px; left: 12px; max-width: calc(100% - 24px);
   background: #090909eb; color: white; border-left: 4px solid #ff5353;
-  padding: 6px 9px; font: 15px/20px var(--pixel); white-space: nowrap;
+  padding: 6px 9px; font: var(--ui-size)/1.3 var(--pixel); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; pointer-events: none;
 }
 #hit-status[data-contact] { color: #ff8585; }
@@ -225,7 +225,7 @@ kbd { font: var(--ui-size)/18px var(--pixel); height: 20px; min-width: 47px; col
 @media (max-height: 810px) { .tips { display: none; } }
 
 .preset-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-#app #preset-panel .tween-heading { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#app #preset-panel .tween-heading { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 #app #preset-panel .tween-heading button { padding: 5px 2px; }
 #preset-panel { container-type: inline-size; }
 @container (max-width: 239px) {
@@ -381,7 +381,7 @@ body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #pre
 #app #bone-list .object-track > summary, #app #preset-panel .tween-heading button,
 #app #resources .resource-actions button, #app #resources .resource-entry,
 #app :is(.property-group, .preset-fields) label, #app .inspector-tabs button { font-size: var(--ui-size); }
-#app #tl-head #tl-time { font-size: 15px; width: 15ch; padding-inline: 2px; }
+#app #tl-head #tl-time { font-size: var(--ui-size); width: 13ch; padding-inline: 2px; }
 #app #preset-panel .tween-heading button { padding-inline: 0; white-space: nowrap; }
 #app #panel .inspector-tabs button { white-space: nowrap; }
 #app #tl-head #tl-goto { padding-inline: 3px; }
@@ -401,7 +401,7 @@ body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #pre
 #package-dialog label.inline { display: flex; flex-direction: row; align-items: center; }
 #package-dialog #package-name { padding: 7px 10px; border: 2px solid #fff; }
 #package-dialog #package-name:focus { border-color: #ff0; }
-#package-dialog #package-hint { color: #bbb; font-size: 15px; }
+#package-dialog #package-hint { color: #bbb; font-size: var(--ui-size); }
 #package-dialog #package-files { color: #ff0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 #package-dialog #package-usage, #package-dialog #package-media { color: white; padding: 12px; border: 2px solid #666; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 #package-dialog #package-media { max-height: 116px; overflow: auto; }
@@ -427,7 +427,7 @@ body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #pre
   #app #tl-head { column-gap: 3px; }
   #app #tl-head #tl-unit { width: 45px; }
   #app #tl-head #tl-speed { width: 60px !important; }
-  #app #tl-head #tl-time { font-size: 14px; width: 14ch; }
+  #app #tl-head #tl-time { width: 12ch; }
 }
 #app .language-row { justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid #777; }
 #app #opt-language { width: 120px; color: var(--selected); background: #000; }
@@ -471,5 +471,55 @@ body :is(dialog[open], #code-modal > div, #number-editor, .toolbar-popover, #pre
 #app #panel #shape-keys button[aria-pressed="true"] { background: #ff0; border-color: #ff0; color: #000; }
 #app #panel #a-del-shape, #app #panel #shape-radii { margin-bottom: 8px; }
 :root:is(:lang(ja), :lang(ko)) #app :is(.hint, #tl-tip, #project-status, #canvas-pos, .twq-row label) {
-  font: 12px/1.5 var(--small-pixel);
+  font: 14px/1.5 var(--small-pixel);
+}
+
+/* 字号随语言调整，控件为放大的字形预留空间。 */
+body :is(button, .toolbar-menu > summary, .object-picker > summary, #tl-snap-menu > summary) { line-height: 1.1; }
+body dialog :is(h2, h3, label, legend, .hint, .preset-group-head) { font-size: var(--ui-size); }
+#app.dock-mode #dock-mid aside h2:is(.panel-title, #preset-title), #app.dock-mode #dock-mid aside > h2 {
+  height: auto; min-height: 40px; padding-block: 8px; line-height: 1.2;
+}
+#app kbd { height: auto; min-height: 24px; line-height: 1.2; padding-block: 2px; }
+#app #twq-list:empty::after { font-size: var(--ui-size); }
+#app #tl-head, #app #tl-head label { line-height: 1.2; }
+#app #tl-head :is(button, summary, input, select, .number-control) { line-height: 1; }
+#app #tl-head #tl-time { line-height: 1.1; }
+#app #tl-head #tl-unit { width: 5ch; min-width: 5ch; }
+#app #tl-head #tl-speed { width: 6ch !important; }
+#app #tl-head #tl-total, #app #tl-head #tl-goto { width: 5ch !important; }
+#app #opt-language { width: 140px; }
+#app #file-label { overflow: hidden; }
+#file-label[data-dirty]::before { content: '*'; color: #ff0; margin-right: 3px; }
+#btn-redo .ui-icon { transform: scaleX(-1); }
+#app #toolbar .menu-field #snap-list { width: 100%; max-width: 100%; }
+#app #project-status { overflow-wrap: anywhere; }
+#app #file-label input { min-width: 0; flex-shrink: 1; }
+#app #tl-head .tl-compact-icon { display: none; }
+@media (min-width: 1581px) and (max-width: 2100px) {
+  :root:lang(ru) #app #tl-head :is(#tl-play, #tl-zero, #tl-marker-jump, #tl-beats) span,
+  :root:lang(ru) #app #tl-head .snap-label { display: none; }
+  :root:lang(ru) #app #tl-head :is(#tl-play, #tl-zero, #tl-marker-jump, #tl-beats) .ui-icon { margin: 0; }
+}
+@media (max-width: 1580px) {
+  #app #tl-head #tl-play span, #app #tl-head #tl-zero span, #app #tl-head #tl-marker-jump span,
+  #app #tl-head #tl-beats span, #app #tl-head .snap-label, #app #tl-head #tl-zoom-v { display: none !important; }
+  #app #tl-head :is(#tl-play, #tl-zero, #tl-marker-jump, #tl-beats) .ui-icon { display: inline-block; margin: 0; }
+  #app #tl-head .compact-label { display: inline; }
+  #app #tl-head .wide-label { display: none; }
+  #app #tl-head, :root:not(:lang(zh)) #app #tl-head { column-gap: 4px; }
+}
+@media (max-width: 1280px) {
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) span { display: none; }
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) .ui-icon { margin: 0; }
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) { width: 38px; padding: 0; }
+  #app #tl-head #tl-zoom { width: 32px !important; }
+  #app #tl-head, :root:not(:lang(zh)) #app #tl-head { column-gap: 3px; }
+}
+@media (max-width: 1120px) {
+  #app #tl-head .tl-compact-icon { display: inline-block; margin: 0; }
+  #app #tl-head .tl-field-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  #app #tl-head :is(#tl-goto, #tl-total) { width: 5ch !important; }
 }

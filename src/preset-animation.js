@@ -2,6 +2,7 @@
 export function presetAnimationTools(api) {
   const samplers = new WeakMap(), aliases = new WeakMap();
   let cache = new WeakMap(), valueCache = new WeakMap(), speedCache = new WeakMap();
+  const sharedSpeeds = new Map();
   const preset = host => host?.kind === 'presetInstance' ? api.find(host.presetId) : api.owner(host);
   const definitions = host => preset(host)?.customParameters || [];
   const props = (host, defined = definitions(host)) => {
@@ -118,19 +119,48 @@ export function presetAnimationTools(api) {
     let tracks = speedCache.get(host);
     if (!tracks) speedCache.set(host, tracks = new Map());
     const key = prop + ':' + includeMods;
-    if (!tracks.has(key)) tracks.set(key, [0]);
-    const sums = tracks.get(key);
-    const sum = time => {
-      const frame = Math.floor(Math.max(0, time));
-      while (sums.length <= frame) {
-        const i = sums.length - 1;
-        sums.push(sums[i] + api.speed(host, prop, i, includeMods));
+    // Animated presets share their absolute clock. Ordinary velocity resumes
+    // after a position tween, so start exactly there and preserve summation order.
+    const live = samplers.has(host);
+    const start = live ? 0 : first;
+    let track = tracks.get(key);
+    if (track?.start !== start) {
+      // Batches often reuse the very same velocity curve. Only canonicalize
+      // plain, deterministic tracks once, and bound retention for unique ones.
+      const signature = live ? null : api.speedKey?.(host, prop, start, includeMods);
+      track = signature && sharedSpeeds.get(signature);
+      if (!track) {
+        track = { start, checkpoints: [0], frame: 0, distance: 0 };
+        if (signature && sharedSpeeds.size < 256) sharedSpeeds.set(signature, track);
       }
-      return sums[frame] + (time - frame) * api.speed(host, prop, frame, includeMods);
+      tracks.set(key, track);
+    }
+    // Retain one prefix per 64 frames plus the current cursor. Forward playback
+    // samples each new step once. Revisiting a block needs at most 63 full steps.
+    const stride = 64;
+    const sum = time => {
+      const elapsed = time - start;
+      const frame = Math.floor(Math.max(0, elapsed));
+      const block = Math.min(Math.floor(frame / stride), track.checkpoints.length - 1);
+      if (track.frame > frame || track.frame < block * stride) {
+        track.frame = block * stride;
+        track.distance = track.checkpoints[block];
+      }
+      while (track.frame < frame) {
+        track.distance += api.speed(host, prop, start + track.frame, includeMods);
+        track.frame++;
+        if (track.frame % stride === 0) track.checkpoints[track.frame / stride] = track.distance;
+      }
+      return elapsed === frame ? track.distance : track.distance +
+        (elapsed - frame) * api.speed(host, prop, start + frame, includeMods);
     };
-    return sum(last) - sum(first);
+    const before = first === start ? 0 : sum(first);
+    return sum(last) - before;
   }
-  function reset() { cache = new WeakMap(); valueCache = new WeakMap(); speedCache = new WeakMap(); }
+  function reset() {
+    cache = new WeakMap(); valueCache = new WeakMap(); speedCache = new WeakMap();
+    sharedSpeeds.clear();
+  }
   return { preset, definitions, props, variables, key, animated, values, evaluate, validate, register, transform, at, origin, integral, reset,
     reading: host => !!valueCache.get(host)?.pending.size, has: host => samplers.has(origin(host)) };
 }

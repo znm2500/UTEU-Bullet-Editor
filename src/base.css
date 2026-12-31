@@ -82,7 +82,7 @@ legend { font-size: 14px; color: #a1a1a1; padding: 0 4px; }
 .twq-row input { width: 58px; }
 .twq-row input.twq-from { width: 52px; background: #1f1f1f; color: #c7c7c7; }
 .twq-row .twq-del { margin-left: auto; padding: 0 6px; height: 22px; line-height: 20px; }
-#twq-list:empty::after { content: '暂无额外缓动'; color: #727272; font-size: 14px; }
+#twq-list:empty::after { content: attr(data-empty); color: #727272; font-size: 14px; }
 #twq-heading[hidden], #preset-edit-mods[hidden] { display: none; }
 #btn-twq-add { margin-left: auto; }
 
@@ -168,7 +168,9 @@ canvas {
           background: #1e1e1e; border: 1px solid #3f3f3f; color: #d4d4d4;
           font: 11px/1.6 FZXS, Consolas, "Microsoft YaHei", monospace; padding: 5px 8px;
           border-radius: 5px; white-space: nowrap; box-shadow: 0 4px 12px rgba(0,0,0,.45); }
-#tl-ruler { position: sticky; top: 0; z-index: 1; display: block; height: 23px; margin-bottom: -23px; }
+#tl-tip.marker-tip { max-width: calc(100vw - 16px); white-space: normal; overflow-wrap: anywhere;
+                     font: var(--ui-size) / 1.4 var(--pixel); }
+#tl-ruler { position: sticky; top: 0; z-index: 1; display: block; height: 28px; margin-bottom: -28px; border: 0; }
 #tl-snap-tools { display: inline-flex; align-items: center; gap: 3px; }
 #tl-snap-menu { position: relative; z-index: 5; }
 #tl-snap-menu summary { cursor: pointer; list-style: none; padding: 3px 5px; }
@@ -180,7 +182,7 @@ canvas {
 .timeline-dialog form { display: grid; gap: 10px; }
 .timeline-dialog textarea { min-height: 90px; width: 100%; resize: vertical; }
 .timeline-dialog p { margin: 0; }
-#tl-cv { display: block; cursor: default; border: 0; box-shadow: none; border-radius: 3px; }
+#tl-cv { position: sticky; top: 0; display: block; cursor: default; border: 0; box-shadow: none; border-radius: 3px; }
 
 /* ---------- 缓动块就地编辑弹层 ---------- */
 #mod-form label { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 8px; margin: 6px 0; }

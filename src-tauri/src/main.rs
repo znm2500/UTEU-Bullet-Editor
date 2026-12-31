@@ -15,6 +15,11 @@ async fn list_library(app: AppHandle) -> Result<library::Library, String> {
 }
 
 #[tauri::command]
+async fn read_project(app: AppHandle, name: String) -> Result<serde_json::Value, String> {
+    library::read_project(&root(&app)?, &name)
+}
+
+#[tauri::command]
 async fn save_json(
     app: AppHandle,
     folder: String,
@@ -103,6 +108,7 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_library,
+            read_project,
             save_json,
             store_asset,
             export_file,

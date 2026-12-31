@@ -1,3 +1,5 @@
+import { msg } from './i18n.js';
+
 // Both the clip end and the turn end are exclusive. -1 leaves that limit open.
 export function emissionCount(host, first, end = Infinity, start = host.time) {
   const span = Math.min(host.duration < 0 ? Infinity : host.duration, end - start);
@@ -35,7 +37,7 @@ export function periodicGml(plan, render, number, total) {
       (columns[slot] ??= []).push(value);
       return '@@' + slot++ + '@@';
     });
-    if (i && code !== template) throw Error('发射参数结构发生变化 #' + emitter.id);
+    if (i && code !== template) throw Error(msg('发射参数结构发生变化 #{id}', { id: emitter.id }));
     template = code;
   }
   const expressions = columns.map((values, k) => {

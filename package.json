@@ -1,12 +1,13 @@
 {
   "name": "uteu-bullet-editor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "cargo tauri dev",
     "build": "cargo tauri build",
-    "test": "node --test tests/editor.test.cjs tests/emitter-examples.test.cjs tests/preset-placement.test.cjs tests/modulation-properties.test.cjs"
+    "benchmark": "node scripts/benchmark-editor.cjs",
+    "test": "node --test tests/editor.test.cjs tests/emitter-examples.test.cjs tests/preset-placement.test.cjs tests/modulation-properties.test.cjs tests/tutorial-locales.test.cjs tests/i18n.test.cjs tests/typography.test.cjs tests/sequence-tweens.test.cjs tests/sequence-layout-switch.test.cjs tests/sequence-inputs.test.cjs tests/sequence-rules.test.cjs tests/workspace-regressions.test.cjs"
   },
   "devDependencies": {
     "playwright": "1.65.1"

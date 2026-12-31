@@ -1,5 +1,6 @@
 import { hasShapes, restoreBoard } from './board.js';
 import { msg } from './i18n.js';
+import { pointCurveChannel } from './curves.js';
 
 // Resource layout and event numbering match Undertale Engine Ultra (GameMaker 2026).
 const ideVersion = '2026.0.0.16';
@@ -76,7 +77,7 @@ function objectResource(name, events) {
     spriteId: null, spriteMaskId: null, visible: true };
 }
 
-function buildScript(script, { body, total, media, board, boardCleanup = [] }) {
+function buildScript(script, { body, total, media, board, boardCleanup = [], curves = [] }) {
   if (!Number.isSafeInteger(total) || total < 1) throw new Error(msg('时间轴长度无效'));
   const cleanup = media.map(({ id, kind }) => {
     const item = '__animora_media[$ "' + id + '"]';
@@ -84,8 +85,10 @@ function buildScript(script, { body, total, media, board, boardCleanup = [] }) {
       ? 'audio_stop_sound(' + item + ');' : 'if (instance_exists(' + item + ')) instance_destroy(' + item + ');');
   });
   return [
-    '/// @description Undertale Engine Ultra · ' + total + ' 帧',
-    '/// 在 battle_turn 子对象的 Step 中使用以下逻辑帧循环，替换原有的 event_inherited()。',
+    '/// @description ' + msg('Undertale Engine Ultra · {total} 帧', { total }),
+    ...(curves.length ? ['/// ' + msg('请先从同名 YYMPS 导入动画曲线资产：{names}。',
+      { names: curves.map(curve => curve.name).join(', ') })] : []),
+    '/// ' + msg('在 battle_turn 子对象的 Step 中使用以下逻辑帧循环，替换原有的 event_inherited()。'),
     '/// if (!variable_instance_exists(id, "_uteu_time_accum")) _uteu_time_accum = 0;',
     '/// _uteu_time_accum += max(0, global.delta_time_factor);',
     '/// var _uteu_steps = floor(_uteu_time_accum);',
@@ -147,6 +150,17 @@ function spriteResource(name, sprite, files) {
     textureGroupId: { name: 'Default', path: 'texturegroups/Default' } };
 }
 
+function animationCurveResource(curve) {
+  const channel = pointCurveChannel(curve);
+  // The native reader expects fields in the same order as GameMaker's writer.
+  return { $GMAnimCurve: '', '%Name': curve.name, channels: [
+    { $GMAnimCurveChannel: '', '%Name': 'curve', colour: 4293982463, name: 'curve',
+      points: channel.points.map(({ th0, th1, tv0, tv1, x, y }) => ({ th0, th1, tv0, tv1, x, y })),
+      resourceType: 'GMAnimCurveChannel', resourceVersion: '2.0', visible: true }
+  ], function: channel.function, name: curve.name, parent: folder('Animation Curves'),
+  resourceType: 'GMAnimCurve', resourceVersion: '2.0' };
+}
+
 export function createPackage(stem, scene, includeTurn, sprites = []) {
   const { name, script, turn, texture } = resourceNames(stem);
   const source = buildScript(script, scene);
@@ -170,6 +184,7 @@ export function createPackage(stem, scene, includeTurn, sprites = []) {
   }
   if (scene.media.some(m => m.kind === 'texture')) add('objects', texture, objectResource(texture, {}), {});
   for (const sprite of sprites) add('sprites', sprite.name, spriteResource(sprite.name, sprite, files), {});
+  for (const curve of scene.curves || []) add('animcurves', curve.name, animationCurveResource(curve), {});
   files['metadata.json'] = json({ package_id: name, display_name: name, version, package_type: 'asset', ide_version: ideVersion });
   files[name + '.yyp'] = json({ ...record('GMProject', name, 'v1'),
     AudioGroups: [{ ...record('GMAudioGroup', 'audiogroup_default', 'v1'), exportDir: '', targets: -1 }],

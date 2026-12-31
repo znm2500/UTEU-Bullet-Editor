@@ -6,6 +6,10 @@ export function presetMirror(flipX, flipY, definitions, findObject = () => null)
   const frameKinds = new Set(['emitter', 'parent', 'loop', 'circle', 'solid']);
   const opposite = { left: 'right', right: 'left', top: 'bottom', bottom: 'top' };
   function mapping(kind, key) {
+    if (key === 'sequence.spacingX') return [sx, 0];
+    if (key === 'sequence.spacingY') return [sy, 0];
+    if (key === 'sequence.startAngle') return [turn, flipX ? 180 : 0];
+    if (key === 'sequence.angle' || key === 'sequence.sweep') return [turn, 0];
     if (['x', 'hspeed', 'targetX', 'follow_x'].includes(key)) return [sx, 0];
     if (['y', 'vspeed', 'targetY', 'follow_y'].includes(key)) return [sy, 0];
     if (['angle', 'targetAngle', 'phase', 'approach', 'direction'].includes(key)) {
@@ -65,7 +69,9 @@ export function presetMirror(flipX, flipY, definitions, findObject = () => null)
           expression(kind, rule.key, rule.expr);
         return { ...rule, expr };
       }),
-      tweens: data.tweens.map(tw => ({ ...tw, from: expression(kind, tw.prop, tw.from), to: expression(kind, tw.prop, tw.to) })) };
+      tweens: data.tweens.map(tw => ({ ...tw, from: expression(kind, tw.prop, tw.from), to: expression(kind, tw.prop, tw.to),
+        ...(tw.increments ? { increments: Object.fromEntries(Object.entries(tw.increments).map(([key, rule]) =>
+          [key, { ...rule, value: ['from', 'to'].includes(key) ? value(kind, tw.prop, rule.value, true) : rule.value }])) } : {}) })) };
   }
   function reflect(source, partial = false) {
     if (!source || (!flipX && !flipY)) return source;

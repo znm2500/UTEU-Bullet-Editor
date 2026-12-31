@@ -149,6 +149,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <h2 id="preset-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-blocks"/></svg>预设</h2>
         <button id="preset-add" type="button" class="primary"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"/></svg><span>新建预设</span></button>
         <button id="preset-open" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg><span>载入预设</span></button>
+        <button id="preset-export" type="button" title="将当前预设及依赖导出到自选位置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-output"/></svg><span>导出预设</span></button>
         <button id="preset-manage" type="button"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings-2"/></svg><span>管理预设</span></button>
         <input id="preset-file" type="file" accept=".json,application/json" hidden>
       </div>
@@ -389,7 +390,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <summary>缓动队列 <span id="twq-target"></span></summary>
           <button class="mini" id="btn-twq-add" type="button" title="添加一条缓动">+ 缓动</button>
           <button class="mini" type="button" id="twq-stagger" hidden>错开动画</button>
-          <div id="twq-list"></div>
+          <div id="twq-list" data-empty="暂无额外缓动"></div>
         </details>
         <div class="hint" id="twq-hint"></div>
       </div>
@@ -463,6 +464,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <div class="menu-sep"></div>
             <button id="btn-save-json"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-save"/></svg><span>保存项目 JSON</span></button>
             <button id="btn-open-json"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"/></svg><span>打开项目 JSON</span></button>
+            <button id="btn-redo" title="重做 · Ctrl+Y / Ctrl+Shift+Z" aria-keyshortcuts="Control+Y Control+Shift+Z"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-undo-2"/></svg><span>重做</span></button>
             <button id="open-library" hidden><svg class="ui-icon" aria-hidden="true"><use href="#ui-folder-open"/></svg>打开项目库目录</button>
             <input id="project-file" type="file" accept=".json,application/json" hidden>
             <div id="project-status" class="hint" role="status"></div>
@@ -508,7 +510,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <label class="inline"><span class="unit-label">时间单位</span><select id="tl-unit" aria-label="时间单位">
           <option value="frames">帧</option><option value="seconds">秒</option><option value="beats">节拍</option>
         </select></label>
-        <label class="inline" title="输入帧号后回车，精确跳到该帧">跳到
+        <label class="inline" title="输入帧号后回车，精确跳到该帧"><span class="tl-field-label">跳到</span>
           <input id="tl-goto" type="number" min="0" step="1" style="width:64px">
         </label>
         <label class="inline"><input type="checkbox" id="tl-loop" checked>循环</label>
@@ -530,7 +532,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <button id="tl-clear-ab" title="清除 A/B 区间" disabled>清区间</button>
         </div></details>
         <div id="tl-snap-tools">
-          <label class="inline" title="按住 Alt 临时关闭"><input type="checkbox" id="tl-snap" checked><span class="snap-label">自动</span>吸附</label>
+          <label class="inline" title="按住 Alt 临时关闭"><input type="checkbox" id="tl-snap" checked><svg class="ui-icon tl-compact-icon" aria-hidden="true"><use href="#ui-scan"/></svg><span class="snap-label">自动</span><span class="tl-field-label">吸附</span></label>
           <details id="tl-snap-menu">
             <summary aria-label="设置自动吸附目标" title="设置自动吸附目标">▴</summary>
             <div class="toolbar-popover">
@@ -550,8 +552,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         </div></details>
         <button id="tl-beats" type="button" title="节拍设置" aria-label="节拍设置"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-audio-lines"/></svg><span>节拍</span></button>
 
-        <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel" aria-label="只看选中对象"><span class="wide-label">只看选中</span><span class="compact-label">选中</span></label>
-        <label class="inline" title="时间轴总长（帧）：超出总长的骨头不会自动加长总长">总长
+        <label class="inline" title="时间轴只显示当前选中元素的轨道"><input type="checkbox" id="tl-only-sel" aria-label="只看选中对象"><svg class="ui-icon tl-compact-icon" aria-hidden="true"><use href="#ui-layers"/></svg><span class="tl-field-label"><span class="wide-label">只看选中</span><span class="compact-label">选中</span></span></label>
+        <label class="inline" title="时间轴总长（帧）：超出总长的骨头不会自动加长总长"><span class="tl-field-label">总长</span>
           <input id="tl-total" type="number" min="10" max="60000" step="60" value="600" style="width:72px">
         </label>
         <details id="timeline-settings" class="toolbar-menu"><summary><span class="wide-label">轨道选项 ▴</span><span class="compact-label">轨道 ▴</span></summary><div class="toolbar-popover">
@@ -562,7 +564,12 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
         <label class="inline" title="仅显示选中对象的缓动子轨；关闭时不显示"><input type="checkbox" id="tl-tw-all" checked>缓动子轨</label>
         </div></details>
       </div>
-      <div id="tl-scroll"><canvas id="tl-ruler" aria-label="时间轴刻度"></canvas><canvas id="tl-cv" tabindex="-1" title="中键拖动上下左右平移 · Ctrl / ⌘ + 中键上下调整轨道高度 · 行首眼睛控制显隐，耳机控制独奏 · Q/E 裁剪 · Ctrl+B 分割音频"></canvas></div>
+      <div id="tl-scroll">
+        <div id="tl-content">
+          <canvas id="tl-ruler" aria-label="时间轴刻度"></canvas>
+          <canvas id="tl-cv" tabindex="-1" title="中键拖动上下左右平移 · Ctrl / ⌘ + 中键上下调整轨道高度 · 行首眼睛控制显隐，耳机控制独奏 · Q/E 裁剪 · Ctrl+B 分割音频"></canvas>
+        </div>
+      </div>
 
       <div id="tl-tip"></div>
     </div>
@@ -677,6 +684,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
           <p>按选区递增和循环使用首次编排的选中顺序。每波 1 份、共 1 波时，只调整现有对象。</p>
           <p>i 是波内编号，n 是每波份数，w 是波次，j 是选中对象编号。编号从 0 开始。base 是加上间距后的属性值，time 是生成帧。</p>
           <p>可用 board.x、board.y、sin、cos、lerp 等。属性值、缓动起点、终点、延迟和时长都能填算式。</p>
+          <p>缓动起点、终点、延迟和时长可分别设置逐份、逐波或按选区递增。结果为原值加上编号乘以增量，编号从 0 开始；逐份晚播放继续叠加到最终延迟。</p>
+          <p>缓动菜单中的编排属性可以动画化间距、半径、起始角、张角、角度增量和列数。它们从源对象的生成帧计时，改变已经生成的对象布局；数量和出场安排仍在创建时确定。</p>
           <code>base + 10 * i<br>board.y + 30 * sin(w * pi / 2)<br>base + (j * 2 - 1) * 20</code>
         </details>
       </div>

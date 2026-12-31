@@ -1,0 +1,25 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": { "x": 320, "y": 300, "up": 110, "down": 110, "left": 140, "right": 140, "tws": [] },
+  "bones": [{
+    "id": 1, "kind": "normal", "x": 220, "y": 300, "angle": 90, "rotate": 0,
+    "hspeed": 0, "vspeed": 0, "time": 0, "duration": 100, "length": 24,
+    "type": 0, "out": false, "tws": [],
+    "repeatEffect": {
+      "loopCount": 5,
+      "sequence": {
+        "index": 0, "waves": 1, "count": 5, "interval": 45,
+        "spacingX": 20, "spacingY": 0, "angle": 0,
+        "layout": "linear", "columns": 3, "radius": 50, "startAngle": 0, "sweep": 360, "orient": false,
+        "spawnStep": 0, "tweenStep": 0, "extend": true, "rules": [],
+        "tweens": [
+          { "prop": "sequence.spacingX", "from": "20", "to": "40", "dur": "60", "delay": "0", "type": "LINEAR", "ease": "IN" },
+          { "prop": "x", "from": "", "to": "base + 20", "dur": "20", "delay": "0", "type": "SINE", "ease": "OUT",
+            "increments": { "to": { "mode": "step", "value": 10 }, "delay": { "mode": "step", "value": 3 } } }
+        ]
+      }
+    }
+  }],
+  "presets": [], "nextId": 2, "total": 180
+}

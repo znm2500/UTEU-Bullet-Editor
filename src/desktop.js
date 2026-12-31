@@ -3,7 +3,12 @@ const invoke = window.__TAURI__?.core?.invoke;
 
 async function call(command, args) {
   try { return await invoke(command, args); }
-  catch (error) { throw new Error(msg(String(error))); }
+  catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    const prefix = '无效的文件名 ';
+    throw new Error(text.startsWith(prefix)
+      ? msg('无效的文件名 {name}', { name: text.slice(prefix.length) }) : msg(text));
+  }
 }
 
 function encode(blob) {
@@ -20,6 +25,7 @@ export const desktop = {
   available: Boolean(invoke),
   openLibrary: () => call('open_library'),
   listLibrary: () => call('list_library'),
+  readProject: name => call('read_project', { name }),
   saveJson: (folder, name, data) => call('save_json', { folder, name, data }),
   async storeAsset(project, name, file) {
     return call('store_asset', { project, name, base64: await encode(file) });

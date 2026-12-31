@@ -99,7 +99,28 @@ pub fn decode(data: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn entries(dir: &Path) -> Result<Vec<Entry>> {
+fn read_json(path: &Path, meta: &fs::Metadata) -> Result<Value> {
+    if !meta.is_file() {
+        return Err("项目或预设的名称和格式无效".into());
+    }
+    if meta.len() > MAX_BYTES as u64 {
+        return Err("文件超过 32 MiB".into());
+    }
+    let text = fs::read_to_string(path).map_err(message)?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(message)
+}
+
+pub fn read_project(root: &Path, name: &str) -> Result<Value> {
+    validate(name)?;
+    if !name.to_ascii_lowercase().ends_with(".json") {
+        return Err("项目或预设的名称和格式无效".into());
+    }
+    let path = folder(root, "projects")?.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(message)?;
+    read_json(&path, &meta)
+}
+
+fn entries(dir: &Path, include_data: bool) -> Result<Vec<Entry>> {
     let mut items = Vec::new();
     for entry in fs::read_dir(dir).map_err(message)? {
         let entry = entry.map_err(message)?;
@@ -116,10 +137,8 @@ fn entries(dir: &Path) -> Result<Vec<Entry>> {
             .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default()
             .as_millis();
-        let data = if meta.len() <= MAX_BYTES as u64 {
-            fs::read_to_string(entry.path())
-                .ok()
-                .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        let data = if include_data {
+            read_json(&entry.path(), &meta).ok()
         } else {
             None
         };
@@ -147,8 +166,10 @@ pub fn list(root: &Path) -> Result<Library> {
             .map_err(message)?;
     }
     Ok(Library {
-        projects: entries(&projects)?,
-        presets: entries(&presets)?,
+        // Only one project opens at startup. Its schema is checked by the editor,
+        // which can request the next candidate if the latest one is invalid.
+        projects: entries(&projects, false)?,
+        presets: entries(&presets, true)?,
     })
 }
 
@@ -201,9 +222,29 @@ mod tests {
         fs::write(root.join("projects/broken.json"), "{").unwrap();
         let lib = list(root).unwrap();
         assert_eq!(lib.projects.len(), 2);
-        assert!(lib.projects.iter().any(|e| e.data.is_none()));
-        assert!(lib.projects.iter().any(|e| e.data == Some(json!({"id":2}))));
+        assert!(lib.projects.iter().all(|e| e.data.is_none()));
+        assert!(read_project(root, "broken.json").is_err());
+        assert_eq!(read_project(root, "弹幕.json").unwrap(), json!({"id":2}));
         assert_eq!(lib.presets[0].data, Some(json!({"custom":true})));
+    }
+
+    #[test]
+    fn project_reader_supports_bom_and_limits_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let projects = folder(root, "projects").unwrap();
+        fs::write(projects.join("bom.JSON"), "\u{feff}{}").unwrap();
+        assert_eq!(read_project(root, "bom.JSON").unwrap(), json!({}));
+        let file = fs::File::create(projects.join("big.json")).unwrap();
+        file.set_len(MAX_BYTES as u64 + 1).unwrap();
+        assert_eq!(
+            read_project(root, "big.json").unwrap_err(),
+            "文件超过 32 MiB"
+        );
+        fs::create_dir(projects.join("folder.json")).unwrap();
+        assert!(read_project(root, "folder.json").is_err());
+        assert!(read_project(root, "../test.json").is_err());
+        assert!(read_project(root, "file.txt").is_err());
     }
 
     #[test]

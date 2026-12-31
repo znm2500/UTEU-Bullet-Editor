@@ -57,6 +57,109 @@ test('preset placement transforms', async (t) => {
     await page.locator('#i-y').fill('320');
   }
 
+  await t.test('exports the selected preset with dependencies, parameters and animation through Save As', async () => {
+    const formula = { id: 1, kind: 'formula', prop: 'y', expr: 'param.size * sin(t * 0.1)', delay: 0, dur: 0, weight: 1 };
+    const pattern = { ...preset, name: '导出/预设.json', group: '测试分组',
+      customParameters: [{ key: 'size', label: '尺寸', default: 24, min: 10, max: 60 }],
+      parameterBindings: [{ objectId: 15, path: 'length', expr: 'size' }], bones: [
+        emitter(13, 'preset:16'), emitter(14, 'emitter:2'),
+        normal(15, { x: 10, y: 0, mods: [formula],
+          tws: [{ prop: 'angle', from: 0, to: 90, delay: 0, dur: 30, type: 'LINEAR', ease: 'IN' }] })] };
+    const child = { ...preset, id: 16, name: '依赖预设', bones: [normal(17)] };
+    const unused = { ...preset, id: 20, name: '无关预设', bones: [normal(21)] };
+    const page = await openPage(project([emitter(2, 'normal', { emitTemplate: true }), normal(90)],
+      { presets: [pattern, child, unused] }));
+    let imported;
+    try {
+      assert.deepEqual(await page.locator('#preset-panel .tween-heading button').evaluateAll(buttons => buttons.map(b => b.id)),
+        ['preset-add', 'preset-open', 'preset-export', 'preset-manage']);
+      assert.equal(await page.locator('#preset-panel #preset-delete, #preset-panel #preset-save').count(), 0);
+      await page.locator('#preset-list [data-preset-id="12"]').click();
+      // Let startup persistence finish normalizing the legacy fixture before checking export side effects.
+      await page.waitForFunction(() => Object.hasOwn(JSON.parse(localStorage.getItem('uteu_v1')), 'camera'));
+      const before = await page.evaluate(() => localStorage.getItem('uteu_v1'));
+      await page.locator('#preset-export').click();
+      await page.waitForFunction(() => window.lastExport);
+      const file = await page.evaluate(() => window.lastExport);
+      assert.equal(file.name, '导出预设.json');
+      const data = JSON.parse(Buffer.from(file.base64, 'base64').toString('utf8'));
+      assert.equal(data.format, 'animora-emitter-preset');
+      assert.equal(data.version, 2);
+      assert.deepEqual(data.workspaces.map(p => p.id), [12, 16]);
+      assert.deepEqual(data.dependencies.map(b => b.id), [2]);
+      assert.deepEqual(data.workspaces[0].customParameters, pattern.customParameters);
+      assert.deepEqual(data.workspaces[0].parameterBindings, pattern.parameterBindings);
+      assert.equal(data.workspaces[0].group, '测试分组');
+      assert.deepEqual(data.workspaces[0].bones[2].tws, pattern.bones[2].tws);
+      assert.equal(data.workspaces[0].bones[2].mods[0].expr, formula.expr);
+      assert.equal(await page.evaluate(() => localStorage.getItem('uteu_v1')), before);
+      assert.equal(await page.locator('#tab-scene').getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('#preset-message').textContent(), '已导出 导出预设.json');
+      await assert.rejects(readFile(join(root, 'presets', file.name)), { code: 'ENOENT' });
+
+      imported = await openPage(project([]));
+      await imported.locator('#preset-file').setInputFiles({ name: file.name, mimeType: 'application/json',
+        buffer: Buffer.from(file.base64, 'base64') });
+      await imported.waitForFunction(() => document.querySelector('#preset-message').textContent === '已载入预设。');
+      await imported.locator('#tab-presets').click();
+      const reopened = await imported.evaluate(() => window.__tlDebug.state);
+      assert.equal(reopened.name, pattern.name);
+      assert.equal(reopened.customParameters[0].key, 'size');
+      assert.equal(reopened.bones.length, 4);
+      assert.equal(reopened.parameterBindings[0].objectId, reopened.bones[2].id);
+      assert.equal(reopened.bones[1].emitTarget, 'emitter:' + reopened.bones[3].id);
+      assert.doesNotMatch(await imported.evaluate(() => window.__tlDebug.export()), /NaN|undefined/);
+
+      await page.locator('#tab-presets').click();
+      await page.locator('#preset-name').fill('编辑中的预设');
+      await page.evaluate(() => { window.lastExport = null; });
+      await page.locator('#preset-export').click();
+      await page.waitForFunction(() => window.lastExport);
+      assert.equal(await page.evaluate(() => window.lastExport.name), '编辑中的预设.json');
+      assert.equal(await page.locator('#preset-panel #preset-delete, #preset-panel #preset-save').count(), 0);
+    } finally { await imported?.close(); await page.close(); }
+  });
+
+  await t.test('preset export handles cancellation, write errors and browser downloads', async () => {
+    const page = await openPage(project([], { presets: [preset] }));
+    try {
+      await page.evaluate(async () => {
+        const { desktop } = await import('./desktop.js');
+        window.exportResult = 'cancel';
+        desktop.exportFile = () => {
+          if (window.exportResult === 'cancel') return Promise.resolve(false);
+          return Promise.reject(new Error('Disk full'));
+        };
+      });
+      await page.locator('#preset-export').click();
+      assert.equal(await page.locator('#preset-message').textContent(), '');
+      assert.equal(await page.locator('#toast').isVisible(), false);
+      await page.evaluate(() => { window.exportResult = 'error'; });
+      await page.locator('#preset-export').click();
+      await page.waitForFunction(() => document.querySelector('#preset-message').textContent.includes('Disk full'));
+      assert.equal(await page.locator('#preset-message').textContent(), '导出失败 · Disk full');
+      assert.equal(await page.locator('#toast').getAttribute('class'), 'error');
+    } finally { await page.close(); }
+
+    const browserPage = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    try {
+      await browserPage.addInitScript(data => {
+        localStorage.setItem('uteu_locale', 'zh-CN');
+        localStorage.setItem('uteu_v1', JSON.stringify(data));
+      }, project([], { presets: [preset] }));
+      await browserPage.goto(address);
+      await browserPage.waitForFunction(() => window.__tlDebug);
+      const downloading = browserPage.waitForEvent('download');
+      await browserPage.locator('#preset-export').click();
+      const download = await downloading;
+      assert.equal(download.suggestedFilename(), preset.name + '.json');
+      const data = JSON.parse(await readFile(await download.path(), 'utf8'));
+      assert.equal(data.format, 'animora-emitter-preset');
+      assert.equal(data.workspaces[0].name, preset.name);
+      assert.equal(data.workspaces[0].bones[0].length, 60);
+    } finally { await browserPage.close(); }
+  });
+
   await t.test('animates custom properties, links formulas, mirrors instances and preserves animated exports', async () => {
     const formula = (id, prop, expr) => ({ id, kind: 'formula', prop, expr, delay: 0, dur: 0,
       weight: 1, fadein: 0, fadeout: 0, min: null, max: null });

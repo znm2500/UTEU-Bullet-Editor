@@ -1,0 +1,23 @@
+{
+  "editor": "BoneEditor_Animora",
+  "version": 1,
+  "board": { "x": 320, "y": 300, "up": 110, "down": 110, "left": 140, "right": 140, "tws": [] },
+  "bones": [{
+    "id": 1, "kind": "normal", "x": 320, "y": 300, "angle": 90, "rotate": 0,
+    "hspeed": 0, "vspeed": 0, "time": 0, "duration": 100, "length": 24,
+    "type": 0, "out": false, "tws": [],
+    "repeatEffect": {
+      "loopCount": 10,
+      "sequence": {
+        "index": 0, "waves": 2, "count": 5, "interval": 30,
+        "spacingX": 20, "spacingY": 0, "angle": 0,
+        "layout": "radial", "columns": 3, "radius": 40, "startAngle": 0, "sweep": 180, "orient": false,
+        "spawnStep": 0, "tweenStep": 0, "extend": true,
+        "rules": [{ "key": "sequence.radius", "mode": "waveStep", "expr": "20" }],
+        "tweens": [{ "prop": "sequence.radius", "from": "", "to": "base + 20",
+          "dur": "60", "delay": "0", "type": "LINEAR", "ease": "IN" }]
+      }
+    }
+  }],
+  "presets": [], "nextId": 2, "total": 180
+}

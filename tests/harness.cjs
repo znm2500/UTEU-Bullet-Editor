@@ -27,7 +27,9 @@ async function connectLibrary(page, root) {
     for (const name of await readdir(join(root, folder))) {
       const path = join(root,folder,name);
       let data = null;
-      try { data = JSON.parse(await readFile(path, 'utf8')); } catch {}
+      if (folder === 'presets') {
+        try { data = JSON.parse(await readFile(path, 'utf8')); } catch {}
+      }
       entries.push({ name, modified: (await stat(path)).mtimeMs, data });
     }
     return entries.sort((a,b) => b.modified - a.modified);
@@ -35,6 +37,10 @@ async function connectLibrary(page, root) {
   await page.exposeFunction('testCommand', async (cmd, args) => {
     if (cmd === 'list_library') return { projects: await list('projects'), presets: await list('presets') };
     if (!args || args.name !== basename(args.name) || /^\.+$/.test(args.name)) throw Error('Invalid name');
+    if (cmd === 'read_project') {
+      const data = await readFile(join(root, 'projects', args.name), 'utf8');
+      return JSON.parse(data.replace(/^\uFEFF/, ''));
+    }
     if (cmd === 'save_json' && ['projects','presets'].includes(args.folder)) {
       return writeFile(join(root, args.folder, args.name), JSON.stringify(args.data));
     }

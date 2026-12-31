@@ -14,7 +14,7 @@ import { emissionCount, shotsBetween, periodicGml } from './emitter.js';
 import { composer } from './composer.js';
 import { soulHalfSize, maskBox, boneMask, touchesSoul, harmful, beamAt } from './collision.js';
 import { curveLabels, curveTypes as TWQ_TYPES, directions as TWQ_EASES, nativeCurves, isCustom,
-  curveData, validPoints, twBez, twEaseValue, easeValue, pointCurveGml } from './curves.js';
+  curveData, validPoints, twBez, twEaseValue, easeValue } from './curves.js';
 import { curveButton, drawCurveClip, editCurve } from './curve-editor.js';
 import { shakerFrames, shakerOffset, shakerGml } from './shaker.js';
 import { spriteEntry, spritePixels, spriteRect, packageSprites } from './bullet-sprite.js';
@@ -22,6 +22,7 @@ import { presetMirror } from './preset-transform.js';
 import { presetParameterTools } from './preset-parameters.js';
 import { presetParameterPanel } from './preset-parameter-panel.js';
 import { presetAnimationTools } from './preset-animation.js';
+import { workspaceHistory, writeWorkspace, localDatabase, projectDrafts } from './workspace.js';
 
 /* =========================================================================
    UTEU-Bullet Editor · 桌面弹幕编辑器
@@ -36,15 +37,19 @@ import { presetAnimationTools } from './preset-animation.js';
 
   // Canvas does not inherit CSS fonts. Read the active locale's stack once per switch.
   let canvasFamily = 'FZXS, Galmuri11, sans-serif';
-  let labelFont = '16px ' + canvasFamily;
+  let labelFont = '17px ' + canvasFamily;
+  let smallCanvasSize = 14;
+  let smallCanvasFont = smallCanvasSize + 'px ' + canvasFamily;
   function syncCanvasFonts() {
     const style = getComputedStyle(document.body);
     canvasFamily = style.fontFamily;
     labelFont = style.fontSize + ' ' + canvasFamily;
+    smallCanvasSize = Math.max(14, Math.round(parseFloat(style.fontSize) * .83));
+    smallCanvasFont = smallCanvasSize + 'px ' + canvasFamily;
   }
 
   const GAME_W = 640, GAME_H = 480, GRID = 10, BONE_W = 6, HEAD_H = 10;
-  const TL_TICKS = 23, TL_LABEL_HEIGHT = 17, TL_PAD_R = 8;
+  const TL_TICKS = 28, TL_LABEL_HEIGHT = 24, TL_PAD_R = 8;
   let TL_RULER = TL_TICKS;
   let TL_LANE = 34;
   const STORAGE_KEY = 'uteu_v1';
@@ -236,7 +241,8 @@ import { presetAnimationTools } from './preset-animation.js';
   let selected = new Set();
   let boardSelected = false;
   let nextId = 1;
-  let undoStack = [];
+  const edits = workspaceHistory();
+  let projectFile = null;
   let drag = null;
   let dragRowId = null;
   let clipboard = [];
@@ -278,7 +284,23 @@ import { presetAnimationTools } from './preset-animation.js';
   const pointDir = (x1, y1, x2, y2) => normAngle(Math.atan2(y2 - y1, x2 - x1) * 180 / Math.PI);
   const fmt = (n) => Number.isInteger(n) ? String(n) : String(Math.round(n * 100) / 100);
 
-  function boneById(id) { return id === 'camera' ? state.camera : state.bones.find(b => b.id === id); }
+  let indexedBones, boneIndices;
+  function boneById(id) {
+    if (id === 'camera') return state.camera;
+    if (id == null) return undefined;
+    const list = state.bones;
+    if (indexedBones !== list || boneIndices.size !== list.length) {
+      indexedBones = list;
+      boneIndices = new Map(list.map((b, index) => [b.id, index]));
+    }
+    const index = boneIndices.get(id);
+    if (index !== undefined && list[index]?.id === id) return list[index];
+    // A reorder or a one-for-one replacement can leave the length unchanged.
+    const found = list.findIndex(b => b.id === id);
+    if (found < 0) return undefined;
+    boneIndices.set(id, found);
+    return list[found];
+  }
   function primaryBone() {
     for (const id of selected) { const b = boneById(id); if (b) return b; }
     return null;
@@ -532,8 +554,8 @@ import { presetAnimationTools } from './preset-animation.js';
   // Keep authored values untouched. All consumers share the same creation sample,
   // including seeks, nested presets, repeat expansion and GML/package export.
   function creationHost(host) {
-    if (!host || creationOrigins.has(host)) return host;
-    const mods = (host.mods || []).filter(mod => spawnMod(host, mod));
+    if (!host?.mods?.length || creationOrigins.has(host)) return host;
+    const mods = host.mods.filter(mod => spawnMod(host, mod));
     if (!mods.length) return host;
     if (creationCache.has(host)) return creationCache.get(host);
     if (creationBusy.has(host)) throw Error(msg('生成属性公式存在循环引用。'));
@@ -1005,16 +1027,26 @@ import { presetAnimationTools } from './preset-animation.js';
   function speedAt(b, prop, f, includeMods = true) {
     return tweenValue(b, prop, f) + (includeMods ? modOffset(b, prop, f) : 0);
   }
+  function speedKey(host, prop, start, includeMods) {
+    // These tracks depend only on local age, their initial speed and the
+    // authored tween data. Formulas and transformed presets depend on context.
+    if (host.mods?.length || host.templateMotion) return null;
+    return JSON.stringify([prop, start, includeMods, twBase(host, prop), host.tws.filter(t => t.prop === prop)]);
+  }
   /* 速度按帧积分成位移（与游戏里每步 hspeed/vspeed/rotate 累加一致） */
   function integrateSpeed(b, prop, f0, f1, includeMods = true) {
     if (f1 <= f0) return 0;
     if (presetAnimation.has(b)) return presetAnimation.integral(b, prop, f0, f1, includeMods);
-    if (!presetAnimation.has(b) && !(b.tws || []).some(t => t && t.prop === prop) && (!includeMods || !(b.mods || []).some(m => m.prop === prop))) {
+    if (!(b.tws || []).some(t => t && t.prop === prop) && (!includeMods || !(b.mods || []).some(m => m.prop === prop))) {
       return twBase(b, prop) * (f1 - f0);
     }
     const controlled = (b.mods || []).some(mod => mod.prop === prop || exportSpeed(b, mod.prop) === prop) ||
       (b.tws || []).some(t => isCustom(t.type) && (t.prop === prop || exportSpeed(b, t.prop) === prop));
-    if ((controlled || presetAnimation.has(b)) && includeMods) {
+    if (controlled && includeMods) {
+      // A live formula using Math.random must be resampled on every evaluation.
+      const stochastic = b.mods?.some(mod => mod.prop === prop && mod.kind === 'formula' &&
+        /\b(?:i?random(?:_range)?|choose)\s*\(/i.test(mod.expr));
+      if (!stochastic) return presetAnimation.integral(b, prop, f0, f1, true);
       let sum = 0;
       for (let frame = f0; frame < f1; frame++) sum += speedAt(b, prop, frame) * Math.min(1, f1 - frame);
       return sum;
@@ -1252,7 +1284,8 @@ import { presetAnimationTools } from './preset-animation.js';
   function boneViewAt(b, frame) {
     b = creationHost(b);
     b = creationHost(presetAnimation.at(b, Math.max(b.time, frame)));
-    const dt = clamp(frame - b.time, 0, objectLifespan(b));
+    const life = objectLifespan(b);
+    const dt = clamp(frame - b.time, 0, life);
     return {
       id: b.id,
       ...worldObjectPose(b, b.time + dt, undefined, true),
@@ -1263,7 +1296,7 @@ import { presetAnimationTools } from './preset-animation.js';
       type: b.type,
       out: b.out,
       dt: dt,
-      active: frame >= b.time && frame - b.time < objectLifespan(b) && !previewRemoved.has(b.id),
+      active: frame >= b.time && frame - b.time < life && !previewRemoved.has(b.id),
       src: b
     };
   }
@@ -1321,9 +1354,13 @@ import { presetAnimationTools } from './preset-animation.js';
       /^(board|camera|soul|0|[1-9]\d{0,5})$/.test(key) && typeof name === 'string' && name.trim()
     ).map(([key, name]) => [key, name.trim().slice(0, 64)]));
   }
-  function pushUndo() {
-    undoStack.push(snapshot());
-    if (undoStack.length > 120) undoStack.shift();
+  function historyEntry() {
+    projectFile.name = $('export-name').value;
+    return { file: projectFile, json: snapshot() };
+  }
+  function pushUndo() { edits.record(historyEntry()); }
+  function isDirty(file, json) {
+    return file.clean !== json || file.cleanName !== file.name;
   }
   function restore(json) {
     const s = readBoardSchema(JSON.parse(json));
@@ -1350,24 +1387,77 @@ import { presetAnimationTools } from './preset-animation.js';
     renderAll();
     save();
   }
-  function undo() {
-    if (!undoStack.length) return;
-    restore(undoStack.pop());
+  function applyHistory(redo) {
+    commitFormulaPreview();
+    const current = historyEntry();
+    const entry = edits.step(current, redo);
+    if (!entry) return;
+    if (entry.file !== projectFile) {
+      archiveDraft(current);
+      projectFile = entry.file;
+      $('export-name').value = projectFile.name;
+      renderProjectStatus();
+    }
+    restore(entry.json);
+    setDirty(isDirty(projectFile, entry.json));
     flashStage('undo');
     playEditorSound('snd_hurt.wav');
   }
+  function undo() { applyHistory(false); }
+  function redo() { applyHistory(true); }
+  function setDirty(dirty) {
+    $('file-label').toggleAttribute('data-dirty', dirty);
+  }
+  function renderProjectStatus() {
+    $('project-status').textContent = projectFile.status?.() || '';
+  }
+  function recoveryMessage(name) {
+    return () => msg('已恢复未保存的修改 · {name}', { name });
+  }
+  function beginProject(name, clean, status = null) {
+    projectFile = { name, clean, cleanName: name, status };
+    $('export-name').value = name;
+    renderProjectStatus();
+    setDirty(clean === null);
+  }
   let saveTimer = null;
+  let storageWarning = false;
+  let recoveryVersion = 0;
   function flushScene() {
     if (saveTimer === null) return;
     clearTimeout(saveTimer);
     saveTimer = null;
-    try { localStorage.setItem(STORAGE_KEY, snapshot()); } catch (e) { /* Disk save remains available. */ }
+    const { file, json } = historyEntry();
+    const dirty = isDirty(file, json);
+    const version = ++recoveryVersion;
+    setDirty(dirty);
+    try {
+      writeWorkspace(localStorage, STORAGE_KEY, json, file.name, dirty);
+      storageWarning = false;
+    } catch {
+      if (!dirty) {
+        // A stale dirty copy must not replace a successful disk save on restart.
+        if (desktop.available) {
+          try { localStorage.removeItem(STORAGE_KEY); } catch { /* Storage is disabled. */ }
+        }
+        storageWarning = false;
+        return;
+      }
+      // A large project may exceed the localStorage quota. Once the draft is
+      // durable, a small pointer is enough to recover it automatically.
+      archiveDraft({ file, json }, version);
+      if (!storageWarning) notify(msg('自动保存失败，请按 Ctrl+S 保存项目。'), true);
+      storageWarning = true;
+    }
   }
   function save() {
+    if (!projectFile) return;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flushScene, 250);
   }
   window.addEventListener('pagehide', flushScene);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushScene(); });
+  $('export-name').addEventListener('input', save);
   /* 没有灵魂时默认补一条红色灵魂：灵魂位置缓动永远有地方可挂 */
   function ensureDefaultSoul() {
     if (presetsView) return false;
@@ -1379,11 +1469,18 @@ import { presetAnimationTools } from './preset-animation.js';
     state.bones.push(soul);
     return true;
   }
-  function load() {
+  async function load() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
-      const s = readBoardSchema(JSON.parse(raw));
+      let data = JSON.parse(raw);
+      const info = data?._workspace;
+      if (info?.draft && typeof info.name === 'string') {
+        const saved = await drafts.read(info.name);
+        if (!saved) return;
+        data = JSON.parse(saved.json);
+      }
+      const s = readBoardSchema(data);
       if (s && s.board && Array.isArray(s.bones)) {
         if (Number.isSafeInteger(s.total)) sceneState.total = clamp(s.total, 10, 60000);
         sceneState.timeUnit = s.timeUnit;
@@ -1457,6 +1554,8 @@ import { presetAnimationTools } from './preset-animation.js';
           const moved = new Set(presetLibrary.flatMap((preset) => preset.bones));
           sceneState.bones = sceneState.bones.filter((b) => !moved.has(b));
         }
+        if (typeof info?.name === 'string') return info;
+        return { legacy: true };
       }
     } catch (e) { /* 忽略损坏的存档 */ }
   }
@@ -1800,6 +1899,8 @@ import { presetAnimationTools } from './preset-animation.js';
 
     /* 暂停时的残影始终放在当前帧对象下方。 */
     if (!playing && !pausedOnHit && $('tl-ghosts').checked) visibleBones.forEach(function (b) {
+      // Active objects are sampled by drawBattleLayers below.
+      if (curTime >= b.time && curTime - b.time < objectLifespan(b) && !previewRemoved.has(b.id)) return;
       const v = boneView(b);
       if (!v.active) drawBoneGroup(v, 0.16 * v.alpha);
     });
@@ -3022,23 +3123,7 @@ import { presetAnimationTools } from './preset-animation.js';
       drag = {
         mode: 'move',
         sx: p.x, sy: p.y,
-        items: [...selected].filter(id => id !== 'camera' || state.camera.movable).map(function (id) {
-          const bb = boneById(id);
-          const v = boneView(bb);
-          const xt = xTw(bb), yt = yTw(bb);
-          const bound = bindingTransform(bb, curTime);
-          const follow = followTransform(bb, curTime);
-          // A layer drag translates the entire motion, including explicit tween starts.
-          const transform = bound && follow ? { angle: bound.angle + follow.angle } : bound || follow ||
-            (isBoardLayer(bb) ? { angle: 0 } : null);
-          const followsSelection = transform && (selected.has(bb.parentBinding?.id) || selected.has(followInstance(bb)?.id));
-          return {
-            ...(transform && { transform, followsSelection, tracks: bb.tws.filter(track => ['x', 'y'].includes(track.prop))
-              .map(track => ({ track, from: track.from, to: track.to })) }),
-            id: id, x: v.x, y: v.y, sx: bb.x, sy: bb.y,
-            xt: xt ? xt.to : 0, yt: yt ? yt.to : 0
-          };
-        }),
+        items: moveTargets(true),
         pushed: false
       };
       tlReveal(b.id);
@@ -3052,7 +3137,7 @@ import { presetAnimationTools } from './preset-animation.js';
       if (inspectorView !== 'tweens') openInspector('board');
       drag = {
         mode: 'board-' + hit.part,
-        board: Object.assign({}, state.board),
+        origin: hit.part === 'move' ? moveOrigin(state.board) : null,
         view: boardView(),
         sx: p.x, sy: p.y,
         pushed: false
@@ -3096,39 +3181,12 @@ import { presetAnimationTools } from './preset-animation.js';
 
     if (drag.mode === 'move') {
       const dx = p.x - drag.sx, dy = p.y - drag.sy;
-      if (dx === 0 && dy === 0) return;
+      if (!drag.pushed && (!drag.items.length || (dx === 0 && dy === 0))) return;
       if (!drag.pushed) { pushUndo(); drag.pushed = true; }
-      drag.items.forEach(function (it) {
-        const b = boneById(it.id);
-        if (!b) return;
-        if (it.transform) {
-          if (it.followsSelection) return;
-          const worldX = snapV(it.x + dx, 'x') - it.x;
-          const worldY = snapV(it.y + dy, 'y') - it.y;
-          const delta = rotatePoint(worldX, worldY, -it.transform.angle);
-          b.x = it.sx + delta.x;
-          b.y = it.sy + delta.y;
-          for (const { track, from, to } of it.tracks) {
-            track.to = to + delta[track.prop];
-            if (typeof from === 'number') track.from = from + delta[track.prop];
-          }
-          return;
-        }
-        const dt = viewDt(b);
-        const xt = xTw(b), yt = yTw(b);
-        if (xt || yt) {
-          /* 缓动中：整体平移（生成点与目标点一起移动），预览跟随鼠标 */
-          const mx = snapV(it.x + dx, 'x') - it.x;
-          const my = snapV(it.y + dy, 'y') - it.y;
-          b.x = it.sx + mx;
-          b.y = it.sy + my;
-          if (xt) xt.to = it.xt + mx;
-          if (yt) yt.to = it.yt + my;
-        } else {
-          b.x = snapV(it.x + dx, 'x') - travel(b, 'hspeed', dt);
-          b.y = snapV(it.y + dy, 'y') - travel(b, 'vspeed', dt);
-        }
-      });
+      for (const item of drag.items) {
+        moveTarget(item, dx ? snapV(item.view.x + dx, 'x') - item.view.x : 0,
+          dy ? snapV(item.view.y + dy, 'y') - item.view.y : 0);
+      }
       renderAll();
       return;
     }
@@ -3271,18 +3329,10 @@ import { presetAnimationTools } from './preset-animation.js';
 
     if (drag.mode.indexOf('board-') === 0) {
       if (!drag.pushed) { pushUndo(); drag.pushed = true; }
-      const o = drag.board;
       const dx = p.x - drag.sx, dy = p.y - drag.sy;
       if (drag.mode === 'board-move') {
-        const nx = snapAbs(o.x + dx), ny = snapAbs(o.y + dy);
-        const mx = nx - o.x, my = ny - o.y;
-        state.board.x = nx;
-        state.board.y = ny;
-        (state.board.tws || []).forEach(function (t) {
-          if (!t) return;
-          if (t.prop === 'x') t.to += mx;
-          if (t.prop === 'y') t.to += my;
-        });
+        moveTarget(drag.origin, dx ? snapAbs(drag.view.x + dx) - drag.view.x : 0,
+          dy ? snapAbs(drag.view.y + dy) - drag.view.y : 0);
       } else if (drag.mode === 'board-rotate') {
         const a = drag.view;
         const start = pointDir(a.x, a.y, drag.sx, drag.sy);
@@ -3682,7 +3732,7 @@ import { presetAnimationTools } from './preset-animation.js';
       x: (i % pattern.columns) * pattern.x, y: Math.floor(i / pattern.columns) * pattern.y, angle: i * pattern.angle
     };
     if (pattern.mode === 'radial') {
-      const full = pattern.sweep !== 0 && pattern.sweep % 360 === 0;
+      const full = !pattern.inclusive && pattern.sweep !== 0 && pattern.sweep % 360 === 0;
       const heading = pattern.start + pattern.sweep * i / Math.max(1, full ? n : n - 1);
       return { ...rotatePoint(pattern.radius, 0, heading), angle: i * pattern.angle + (pattern.orient ? heading - (pattern.mirrorAngleOffset ?? 0) : 0) };
     }
@@ -3877,8 +3927,8 @@ import { presetAnimationTools } from './preset-animation.js';
             if (steps + count > EMISSION_LIMIT) throw Error(msg('循环和发射事件合计超过 ') + EMISSION_LIMIT + msg(' 个。'));
             steps += count;
             const children = Array.from({ length: count }, (_, k) => {
-              const child = { ...make(k), id: 'sq_' + loop.id + '_' + k, loopRoot };
-              presetAnimation.transform(child, loop.effectHost, sampled => compileSequence(sampled, loop.sequence, sequenceApi)(k));
+              const child = sequenceApi.sequenceChild(loop.effectHost, make, k, error => errors.set(errorId ?? loopRoot, error.message));
+              Object.assign(child, { id: 'sq_' + loop.id + '_' + k, loopRoot });
               return placeChild(child);
             });
             for (const child of children) onInstance(child);
@@ -4375,24 +4425,7 @@ import { presetAnimationTools } from './preset-animation.js';
   let activeResourceFolder = 'imports';
   let resourceEntries = [];
   const imagesById = new Map(), imagesByName = new Map();
-  let resourceDatabase;
-
-  function libraryRequest(mode, action) {
-    resourceDatabase ||= new Promise(function (resolve, reject) {
-      const opening = indexedDB.open('uteu-resources', 1);
-      opening.onupgradeneeded = function () { opening.result.createObjectStore('entries', { keyPath: 'id' }); };
-      opening.onsuccess = function () { resolve(opening.result); };
-      opening.onerror = function () { reject(opening.error); };
-    });
-    return resourceDatabase.then(function (db) {
-      return new Promise(function (resolve, reject) {
-        const tx = db.transaction('entries', mode);
-        const request = action(tx.objectStore('entries'));
-        tx.oncomplete = function () { resolve(request?.result); };
-        tx.onabort = function () { reject(tx.error); };
-      });
-    });
-  }
+  const libraryRequest = localDatabase('uteu-resources');
 
   async function reloadLibrary() {
     try {
@@ -5090,24 +5123,41 @@ import { presetAnimationTools } from './preset-animation.js';
     save();
   }
 
-  function nudge(dx, dy) {
-    if (!selected.size) return;
-    pushUndo();
-    selected.forEach(function (id) {
+  // Capture authored values once so a drag and a keyboard nudge translate the same path.
+  function moveOrigin(b, view, angle = 0) {
+    return { b, x: b.x, y: b.y, view, angle,
+      tracks: (b.tws || []).filter(t => t.prop === 'x' || t.prop === 'y')
+        .map(track => ({ track, from: track.from, to: track.to })) };
+  }
+
+  function moveTargets(withView = false) {
+    const items = [];
+    for (const id of selected) {
       const b = boneById(id);
-      if (!b) return;
-      const v = boneView(b), dt = viewDt(b);
-      const xt = xTw(b), yt = yTw(b);
-      if (xt || yt) {
-        b.x = Math.round(v.x + dx);
-        b.y = Math.round(v.y + dy);
-        if (xt) xt.to += dx;
-        if (yt) yt.to += dy;
-      } else {
-        b.x = Math.round(v.x + dx) - travel(b, 'hspeed', dt);
-        b.y = Math.round(v.y + dy) - travel(b, 'vspeed', dt);
-      }
-    });
+      if (!b || (b === state.camera && !b.movable)) continue;
+      const bound = bindingTransform(b, curTime), follow = followTransform(b, curTime);
+      if ((bound && selected.has(b.parentBinding?.id)) || (follow && selected.has(followInstance(b)?.id))) continue;
+      items.push(moveOrigin(b, withView ? boneView(b) : null, (bound?.angle || 0) + (follow?.angle || 0)));
+    }
+    return items;
+  }
+
+  function moveTarget(item, dx, dy) {
+    const delta = item.angle ? rotatePoint(dx, dy, -item.angle) : { x: dx, y: dy };
+    for (const axis of ['x', 'y']) {
+      if (typeof item[axis] === 'number') item.b[axis] = item[axis] + delta[axis];
+    }
+    for (const { track, from, to } of item.tracks) {
+      track.to = to + delta[track.prop];
+      if (typeof from === 'number') track.from = from + delta[track.prop];
+    }
+  }
+
+  function nudge(dx, dy) {
+    const items = moveTargets();
+    if (!items.length) return;
+    pushUndo();
+    for (const item of items) moveTarget(item, dx, dy);
     renderAll();
     save();
   }
@@ -5298,6 +5348,7 @@ import { presetAnimationTools } from './preset-animation.js';
     }
     $('quick-save').title = (presetsView ? msg('保存预设') : msg('保存项目 JSON')) + ' · Ctrl+S';
     $('preset-name').disabled = $('preset-group').disabled = !active;
+    $('preset-export').disabled = !active;
     setVal('preset-name', active?.name ?? '');
     setVal('preset-group', active ? presetGroup(active) : '');
   }
@@ -5916,41 +5967,49 @@ import { presetAnimationTools } from './preset-animation.js';
     return workspaces;
   }
 
+  function presetFileData(preset) {
+    const workspaces = new Set([preset]);
+    const dependencies = new Set();
+    const owners = new Map(presetLibrary.flatMap((preset) => preset.bones
+      .filter(isEmitter).map((emitter) => [emitter.id, preset])));
+    const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
+    const pending = [...objectTemplates(preset.bones)].filter(isEmitter);
+    const checked = new Set();
+    while (pending.length) {
+      const emitter = pending.pop();
+      if (checked.has(emitter)) continue;
+      checked.add(emitter);
+      const target = emitter.emitTarget;
+      if (wouldCycle(emitter, target, project)) throw new Error(msg('发射对象存在循环引用。'));
+      if (Object.hasOwn(BONE_MODES, target)) continue;
+      const child = project.get(emitterTargetId(target));
+      const preset = presetById(presetTargetId(target)) || owners.get(child?.id);
+      if (preset) {
+        if (workspaces.has(preset)) continue;
+        workspaces.add(preset);
+        pending.push(...[...objectTemplates(preset.bones)].filter(isEmitter));
+      } else if (child) {
+        dependencies.add(child);
+        pending.push(child);
+      } else {
+        throw new Error(msg('发射对象已删除，无法打包预设。'));
+      }
+    }
+    return { format: presetFileFormat, version: 2, workspaces: [...workspaces], dependencies: [...dependencies] };
+  }
+
+  function presetFilename(preset) {
+    const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || msg('预设');
+    return name.toLowerCase().endsWith('.json') ? name : name + '.json';
+  }
+
   async function savePreset() {
     const preset = presetById(presetId) || presetLibrary[0];
     if (!preset) return;
     const message = $('preset-message');
     try {
-      const workspaces = new Set([preset]);
-      const dependencies = new Set();
-      const owners = new Map(presetLibrary.flatMap((preset) => preset.bones
-        .filter(isEmitter).map((emitter) => [emitter.id, preset])));
-      const project = new Map(projectEmitters().map((emitter) => [emitter.id, emitter]));
-      const pending = [...objectTemplates(preset.bones)].filter(isEmitter);
-      const checked = new Set();
-      while (pending.length) {
-        const emitter = pending.pop();
-        if (checked.has(emitter)) continue;
-        checked.add(emitter);
-        const target = emitter.emitTarget;
-        if (wouldCycle(emitter, target, project)) throw new Error(msg('发射对象存在循环引用。'));
-        if (Object.hasOwn(BONE_MODES, target)) continue;
-        const child = project.get(emitterTargetId(target));
-        const preset = presetById(presetTargetId(target)) || owners.get(child?.id);
-        if (preset) {
-          if (workspaces.has(preset)) continue;
-          workspaces.add(preset);
-          pending.push(...[...objectTemplates(preset.bones)].filter(isEmitter));
-        } else if (child) {
-          dependencies.add(child);
-          pending.push(child);
-        } else {
-          throw new Error(msg('发射对象已删除，无法打包预设。'));
-        }
-      }
-      const data = { format: presetFileFormat, version: 2, workspaces: [...workspaces], dependencies: [...dependencies] };
-      const name = preset.name.trim().replace(/[\\/:*?"<>|]/g, '') || msg('预设');
-      message.textContent = await saveLibraryFile('presets', name + '.json', data);
+      const data = presetFileData(preset);
+      message.textContent = await saveLibraryFile('presets', presetFilename(preset), data);
       notify(message.textContent);
       flashStage('save');
       playEditorSound('snd_save.wav');
@@ -5959,6 +6018,26 @@ import { presetAnimationTools } from './preset-animation.js';
       notify(error.message, true);
     }
   }
+  async function exportPreset() {
+    const preset = presetById(presetId) || presetLibrary[0];
+    if (!preset) return;
+    const message = $('preset-message');
+    try {
+      const data = presetFileData(preset), name = presetFilename(preset);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      if (desktop.available) {
+        if (!await desktop.exportFile(name, blob)) return;
+      } else {
+        await downloadFile(blob, name);
+      }
+      message.textContent = msg('已导出 ') + name;
+      notify(message.textContent);
+    } catch (error) {
+      message.textContent = msg('导出失败 · ') + error.message;
+      notify(message.textContent, true);
+    }
+  }
+
   function addImportedPresets(workspaces) {
     const workspaceIds = new Map(workspaces.map((workspace) => [workspace.id, nextId++]));
     const bones = workspaces.flatMap((workspace) => workspace.bones);
@@ -5998,6 +6077,7 @@ import { presetAnimationTools } from './preset-animation.js';
     return workspaces[0].id;
   }
   $('preset-open').addEventListener('click', () => $('preset-file').click());
+  $('preset-export').addEventListener('click', exportPreset);
   $('preset-file').addEventListener('change', async function () {
     const file = this.files[0];
     this.value = '';
@@ -7198,6 +7278,49 @@ import { presetAnimationTools } from './preset-animation.js';
   }
 
   const nativeInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  const sequenceNumberSelector = '#sq-rules .sq-rule > input, #sq-tweens input:is([name=from], [name=to], [name=dur], [name=delay])';
+  const isSequenceNumberExpression = input => input.matches(sequenceNumberSelector);
+  const numberMeasure = document.createElement('canvas').getContext('2d');
+
+  function sequenceNumberAt(input, clientX) {
+    // A cycle stays a list, even when it currently contains only one value.
+    const mode = input.closest('#sq-rules > .sq-rule')?.querySelector('select')?.value;
+    if (/cycle$/i.test(mode)) return null;
+    const text = input.value, trimmed = text.trim();
+    if (!trimmed) {
+      // Numeric rule modes show zero before a value is entered. Scrub that hint
+      // only after dragging; an ordinary click keeps the field uncommitted.
+      if (['set', 'step', 'waveStep', 'sourceStep'].includes(mode) && input.placeholder === '0')
+        return { value: 0, prefix: '', suffix: '' };
+      return null;
+    }
+    if (text.length > 512) return null;
+    const literal = (start, end) => ({
+      value: Number(text.slice(start, end)), prefix: text.slice(0, start), suffix: text.slice(end)
+    });
+    if (numericLiteral.test(trimmed) && Number.isFinite(Number(trimmed))) {
+      const start = text.indexOf(trimmed);
+      return literal(start, start + trimmed.length);
+    }
+    // Reject incomplete expressions and lists; never evaluate their variables.
+    try { parseFormulaSrc(text); } catch { return null; }
+    const style = getComputedStyle(input), rect = input.getBoundingClientRect();
+    // Computed font shorthand can be empty when tabular-nums is enabled.
+    numberMeasure.font = style.fontStyle + ' ' + style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+    const x = clientX - rect.left - parseFloat(style.borderLeftWidth) - parseFloat(style.paddingLeft) + input.scrollLeft;
+    // Consume identifiers as whole tokens so digits in names cannot be scrubbed.
+    for (const match of text.matchAll(/[A-Za-z_][A-Za-z0-9_.]*|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/gi)) {
+      if (/^[A-Za-z_]/.test(match[0])) continue;
+      let start = match.index;
+      const end = start + match[0].length;
+      // Keep binary signs and the unary sign outside a power in the formula.
+      if (/[+-]/.test(text[start - 1] || '') && /(?:^|[+\-*/%^,(])\s*$/.test(text.slice(0, start - 1)) &&
+          !/^\s*\^/.test(text.slice(end))) start--;
+      if (x >= numberMeasure.measureText(text.slice(0, start)).width &&
+          x <= numberMeasure.measureText(text.slice(0, end)).width) return literal(start, end);
+    }
+    return null;
+  }
 
   function installNumberControl(input) {
     if (input.classList.contains('number-control') || input.closest('.curve-coordinates')) return;
@@ -7205,6 +7328,13 @@ import { presetAnimationTools } from './preset-animation.js';
     input.classList.add('number-control');
     input.autocomplete = 'off';
     input.spellcheck = false;
+    if (isSequenceNumberExpression(input)) {
+      input.title = msg('输入数值或公式 · 上下拖动数字（循环列表除外） · Shift 慢速 · Ctrl 每次 10');
+      input.addEventListener('dragstart', e => {
+        if (numberDrag?.input === input) e.preventDefault();
+      });
+      return; // Keep formula text and numeric precision, including an empty base.
+    }
     if (!input.title) input.title = msg('输入数值或算式 · 上下拖动 · Shift 慢速 · Ctrl 每次 10');
     let value = input.value, display = value;
     Object.defineProperty(input, 'value', {
@@ -7249,9 +7379,11 @@ import { presetAnimationTools } from './preset-animation.js';
     const source = floatingNumberSource;
     if (!source) return;
     const text = floatingNumber.value.trim();
-    const previous = displayNumber(source.value, 4);
+    const expression = isSequenceNumberExpression(source);
+    const previous = expression ? source.value : displayNumber(source.value, 4);
     let next;
-    if (commit && source.isConnected && text !== previous) {
+    if (commit && source.isConnected && expression) next = floatingNumber.value;
+    else if (commit && source.isConnected && text !== previous) {
       const result = text === '' ? null : evaluateNumber(text);
       if (result !== null && !Number.isFinite(result)) {
         numberEditor.setAttribute('aria-invalid', 'true');
@@ -7283,6 +7415,7 @@ import { presetAnimationTools } from './preset-animation.js';
   }, true);
 
   function commitNumberExpression(input, restoreInvalid) {
+    if (isSequenceNumberExpression(input)) return true;
     const text = input.value.trim();
     if (text === '' || numericLiteral.test(text)) return true;
     const result = evaluateNumber(text);
@@ -7303,7 +7436,7 @@ import { presetAnimationTools } from './preset-animation.js';
   }, true);
   document.addEventListener('input', (e) => {
     const input = e.target;
-    if (!isNumberControl(input)) return;
+    if (!isNumberControl(input) || isSequenceNumberExpression(input)) return;
     input.removeAttribute('aria-invalid');
     const value = input.value.trim();
     if (value && !numericLiteral.test(value)) {
@@ -7328,7 +7461,7 @@ import { presetAnimationTools } from './preset-animation.js';
     const input = e.target;
     if (!isNumberControl(input) || input.disabled || input.readOnly) return;
     floatingNumberSource = input;
-    floatingNumber.value = displayNumber(input.value, 4);
+    floatingNumber.value = isSequenceNumberExpression(input) ? input.value : displayNumber(input.value, 4);
     numberEditor.removeAttribute('aria-invalid');
     const rect = input.getBoundingClientRect();
     const host = input.closest('dialog[open]') ?? document.body;
@@ -7347,7 +7480,9 @@ import { presetAnimationTools } from './preset-animation.js';
   document.addEventListener('pointerdown', (e) => {
     const input = e.target;
     if (e.button !== 0 || !isNumberControl(input) || input.disabled || input.readOnly) return;
-    numberDrag = { input, id: e.pointerId, start: e.clientY, y: e.clientY, remainder: 0, mode: '', active: false };
+    const literal = isSequenceNumberExpression(input) ? sequenceNumberAt(input, e.clientX) : null;
+    if (isSequenceNumberExpression(input) && !literal) return;
+    numberDrag = { input, literal, id: e.pointerId, start: e.clientY, y: e.clientY, remainder: 0, mode: '', active: false };
   });
   document.addEventListener('pointermove', (e) => {
     const move = numberDrag;
@@ -7357,8 +7492,11 @@ import { presetAnimationTools } from './preset-animation.js';
       if (Math.abs(e.clientY - move.start) < 3) return;
       move.active = true;
       input.focus();
-      commitNumberExpression(input, true);
-      move.value = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : 0;
+      if (move.literal) move.value = move.literal.value;
+      else {
+        commitNumberExpression(input, true);
+        move.value = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : 0;
+      }
       document.body.classList.add('number-dragging');
       input.setPointerCapture(e.pointerId);
     }
@@ -7373,7 +7511,12 @@ import { presetAnimationTools } from './preset-animation.js';
     if (!ticks) return;
     move.remainder -= ticks;
     move.value = numberControlValue(input, move.value + ticks * step);
-    input.value = String(move.value);
+    if (move.literal) {
+      const { prefix, suffix } = move.literal;
+      const value = move.value < 0 && prefix ? '(' + move.value + ')' : String(move.value);
+      input.value = prefix + value + suffix;
+      input.setSelectionRange(prefix.length, prefix.length + value.length);
+    } else input.value = String(move.value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
   function endNumberDrag(e) {
@@ -7387,8 +7530,9 @@ import { presetAnimationTools } from './preset-animation.js';
   document.addEventListener('pointercancel', endNumberDrag);
 
   function installNumberControls(root) {
-    if (root instanceof HTMLInputElement && root.type === 'number') installNumberControl(root);
-    root.querySelectorAll?.('input[type="number"]').forEach(installNumberControl);
+    const selector = 'input[type="number"], ' + sequenceNumberSelector;
+    if (root instanceof HTMLInputElement && root.matches(selector)) installNumberControl(root);
+    root.querySelectorAll?.(selector).forEach(installNumberControl);
   }
   installNumberControls(document);
   new MutationObserver((records) => {
@@ -7861,7 +8005,7 @@ import { presetAnimationTools } from './preset-animation.js';
     else {
       formulaDrafts.delete(edit.mod);
       if (edit.mod.expr !== text) {
-        edit.before ??= snapshot();
+        edit.before ??= historyEntry();
         edit.mod.expr = text;
         refreshFormulaPreview();
       }
@@ -7873,8 +8017,7 @@ import { presetAnimationTools } from './preset-animation.js';
     const edit = formulaEditor;
     if (!edit?.before) return;
     if (edit.mod.expr !== edit.committed) {
-      undoStack.push(edit.before);
-      if (undoStack.length > 120) undoStack.shift();
+      edits.record(edit.before);
       edit.committed = edit.mod.expr;
       save();
     }
@@ -8364,6 +8507,7 @@ import { presetAnimationTools } from './preset-animation.js';
   /* ---------------- 列表 ---------------- */
   const listEl = $('bone-list');
   const collapsedObjectTracks = new WeakMap();
+  const renderedTracks = [];
 
   function trackLabel(lane) {
     return state.trackNames?.[lane] || { board: msg('战斗框'), camera: msg('摄像机'), soul: msg('灵魂') }[lane] || msg('轨道 ') + (lane + 1);
@@ -8417,18 +8561,24 @@ import { presetAnimationTools } from './preset-animation.js';
       };
       return button;
     }
-    for (const item of control.children) {
-      if (item instanceof HTMLOptionElement) {
-        if (!item.disabled && item.value !== 'mixed') options.append(choice(item));
-        continue;
+    // The target list changes on selection. Only create its visible controls
+    // if the user actually expands the picker, and reuse them on later opens.
+    picker.ontoggle = () => {
+      if (!picker.open || !picker.isConnected || options.childElementCount) return;
+      for (const item of control.children) {
+        if (item instanceof HTMLOptionElement) {
+          if (!item.disabled && item.value !== 'mixed') options.append(choice(item));
+          continue;
+        }
+        const track = document.createElement('details');
+        track.className = 'object-track';
+        const heading = document.createElement('summary');
+        heading.textContent = item.label;
+        track.append(heading, ...Array.from(item.children, choice));
+        options.append(track);
       }
-      const track = document.createElement('details');
-      track.className = 'object-track';
-      const heading = document.createElement('summary');
-      heading.textContent = item.label;
-      track.append(heading, ...Array.from(item.children, choice));
-      options.append(track);
-    }
+      syncGroupedObjectPicker(control);
+    };
     picker.append(summary, options);
     control.after(picker);
   }
@@ -8499,10 +8649,24 @@ import { presetAnimationTools } from './preset-animation.js';
         '<button class="del" title="' + msg('删除') + '" aria-label="' + msg('删除') + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"/></svg></button>' +
         '</li>';
     }
-    listEl.innerHTML = objectTrackGroups().map(([lane, bones]) =>
-      '<li><details class="object-track" data-lane="' + lane + '"' + (collapsed.has(lane) ? '' : ' open') +
-      '><summary>' + escape(trackLabel(lane)) + ' <button type="button" data-rename-track title="' + msg('重命名轨道') + '" ' +
-      'aria-label="' + msg('重命名轨道') + '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button></summary><ul>' + bones.map(item).join('') + '</ul></details></li>').join('');
+    // Reuse unchanged track nodes. A nudge or selection change in a large
+    // scene should not recreate every button, SVG and details element.
+    const groups = objectTrackGroups();
+    groups.forEach(([lane, bones], index) => {
+      const html = '<details class="object-track" data-lane="' + lane + '"><summary>' + escape(trackLabel(lane)) +
+        ' <button type="button" data-rename-track title="' + msg('重命名轨道') + '" aria-label="' + msg('重命名轨道') +
+        '"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"/></svg></button></summary><ul>' +
+        bones.map(item).join('') + '</ul></details>';
+      const row = listEl.children[index] || listEl.appendChild(document.createElement('li'));
+      if (renderedTracks[index] !== html) {
+        row.innerHTML = html;
+        renderedTracks[index] = html;
+      }
+      const group = row.firstElementChild, open = !collapsed.has(lane);
+      if (group.open !== open) group.open = open;
+    });
+    renderedTracks.length = groups.length;
+    while (listEl.childElementCount > groups.length) listEl.lastElementChild.remove();
   }
 
   listEl.addEventListener('dblclick', function (e) {
@@ -8600,6 +8764,7 @@ import { presetAnimationTools } from './preset-animation.js';
   });
   listEl.addEventListener('dragend', function () {
     dragRowId = null;
+    listEl.querySelectorAll('.row.dragover').forEach(row => row.classList.remove('dragover'));
     renderList();
   });
 
@@ -8607,8 +8772,10 @@ import { presetAnimationTools } from './preset-animation.js';
   const tlCv = $('tl-cv');
   const tlCtx = tlCv.getContext('2d');
   const tlScroll = $('tl-scroll');
+  const tlContent = $('tl-content');
   const tlRuler = $('tl-ruler');
   const tlRulerCtx = tlRuler.getContext('2d');
+  let markerLayout = null;
   const tlGrip = $('tl-grip');
   const tlTip = $('tl-tip');
 
@@ -8662,16 +8829,13 @@ import { presetAnimationTools } from './preset-animation.js';
     drawTimeline();
   });
 
+  function timelineContentHeight(laneCount) {
+    return Math.max(TL_RULER + Math.max(1, laneCount) * TL_LANE + 6, tlHeight);
+  }
   function tlMetrics() {
     const total = timelineTotal();
     const w = Math.max(320, tlScroll.clientWidth || 320);
-    let laneCount = twRows().length;
-    if (tlDrag && tlDrag.mode === 'bar' && tlDrag.moved && tlDrag.preview) {
-      laneCount = Math.max(laneCount, twRows(tlDrag.preview).length);
-    }
-    const lanes = Math.max(1, laneCount);
-
-    const h = Math.max(TL_RULER + lanes * TL_LANE + 6, tlHeight);
+    const h = tlContent.offsetHeight || tlHeight;
     const x0 = clamp(Math.round(w * 0.15), 84, 150), x1 = w - TL_PAD_R;
     const span = Math.max(1, x1 - x0);
     const viewSpan = Math.max(1, Math.round(total / tlZoom));
@@ -8751,6 +8915,7 @@ import { presetAnimationTools } from './preset-animation.js';
     return b.kind === 'blaster' ? blasterLifespan(b) : b.duration;
   }
 
+  let packedTimeline = null;
   function twLanePack(list, override) {
     const meta = list.filter((b) => !isSoul(b)).map(function (b) {
       const ov = override ? override.get(b.id) : null;
@@ -8759,8 +8924,16 @@ import { presetAnimationTools } from './preset-animation.js';
       const tr = ov && ov.track !== undefined ? ov.track : b.track;
       return { b: b, t: t, end: d < 0 ? Infinity : t + d, track: typeof tr === 'number' ? tr : null };
     });
-    meta.sort(function (p, q) { return p.t - q.t || p.b.id - q.b.id; });
+    // Compare the effective timing, including audio and generated lifetimes.
+    // A preview has its own temporary layout and must never replace the main one.
+    const previous = !override && packedTimeline;
+    if (previous && previous.meta.length === meta.length && meta.every((item, i) => {
+      const old = previous.meta[i];
+      return old.b === item.b && old.t === item.t && old.end === item.end && old.track === item.track;
+    })) return previous.lanes;
     const lanes = [];
+    if (!override) packedTimeline = { meta: meta.slice(), lanes };
+    meta.sort(function (p, q) { return p.t - q.t || p.b.id - q.b.id; });
     function laneAt(i) {
       while (lanes.length <= i) lanes.push({ items: [] });
       return lanes[i];
@@ -8993,7 +9166,7 @@ import { presetAnimationTools } from './preset-animation.js';
       ? [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 2400, 6000, 12000]
       : [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 4, 8, 16, 30, 60, 120, 240, 600, 1200];
     const step = musical ? beatGridStep(m) :
-      nice.find(value => value * m.span / Math.max(1e-7, last - first) >= 46) ?? nice.at(-1);
+      nice.find(value => value * m.span / Math.max(1e-7, last - first) >= Math.max(52, parseFloat(labelFont) * 3)) ?? nice.at(-1);
     const ticks = [];
     const barPixels = BEATS_PER_BAR * m.span / Math.max(1e-7, last - first);
     const barStride = Math.max(1, step / BEATS_PER_BAR);
@@ -9015,13 +9188,46 @@ import { presetAnimationTools } from './preset-animation.js';
     return ticks;
   }
 
+  // Rows use document coordinates for painting and hit testing. Only the visible
+  // slice is painted, clipped below the pinned ruler, into a viewport-sized bitmap.
+  function paintTimelineRows(g, m, rows, paint) {
+    const first = Math.floor(m.top / TL_LANE);
+    const end = Math.min(rows.length, Math.ceil((m.top + m.h - TL_RULER) / TL_LANE));
+    g.save();
+    g.beginPath();
+    g.rect(0, TL_RULER, m.w, m.h - TL_RULER);
+    g.clip();
+    g.translate(0, -m.top);
+    for (let i = first; i < end; i++) paint(rows[i], i);
+    g.restore();
+  }
+
+  tlScroll.addEventListener('scroll', () => {
+    tlTip.style.display = 'none';
+    drawTimeline();
+  }, { passive: true });
+
   function drawTimeline() {
-    TL_RULER = TL_TICKS + (state.markers?.length ? TL_LABEL_HEIGHT : 0);
-    tlRuler.style.height = TL_RULER + 'px';
-    tlRuler.style.marginBottom = -TL_RULER + 'px';
-    const m = tlMetrics();
-    const pw = Math.max(1, Math.round(m.w * dpr));
-    const ph = Math.max(1, Math.round(m.h * dpr));
+    const rows = twRows();
+    const pv = tlDrag?.mode === 'bar' && tlDrag.moved ? tlDrag.preview : null;
+    const pvRows = pv ? twRows(pv) : null;
+    const count = Math.max(rows.length, pvRows?.length || 0);
+    tlScroll.style.minHeight = state.markers?.length ? (TL_TICKS + TL_LABEL_HEIGHT + 16) + 'px' : '';
+    let metrics = tlMetrics();
+    // Adding a second label row can bring up the scrollbar and change the available width.
+    for (let pass = 0; pass < 2; pass++) {
+      markerLayout = timelineMarkerLayout(metrics);
+      TL_RULER = TL_TICKS + markerLayout.rows * TL_LABEL_HEIGHT;
+      tlRuler.style.height = TL_RULER + 'px';
+      tlRuler.style.marginBottom = -TL_RULER + 'px';
+      tlContent.style.height = timelineContentHeight(count) + 'px';
+      if (Math.max(320, tlScroll.clientWidth) === metrics.w) break;
+      metrics = tlMetrics();
+    }
+    const m = { ...metrics, h: tlScroll.clientHeight || tlHeight, top: tlScroll.scrollTop };
+    const scale = window.devicePixelRatio || 1;
+    const pw = Math.max(1, Math.round(m.w * scale));
+    const ph = Math.max(1, Math.round(m.h * scale));
     if (tlCv.width !== pw || tlCv.height !== ph) {
       tlCv.width = pw;
       tlCv.height = ph;
@@ -9029,17 +9235,14 @@ import { presetAnimationTools } from './preset-animation.js';
       tlCv.style.height = m.h + 'px';
     }
     const g = tlCtx;
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.setTransform(scale, 0, 0, scale, 0, 0);
     g.clearRect(0, 0, m.w, m.h);
     g.fillStyle = '#080808';
     g.fillRect(0, 0, m.w, m.h);
 
     /* 泳道底纹：骨头轨隔行，缓动子轨另用浅一档 */
-    const rows = twRows();
-    const pv = tlDrag && tlDrag.mode === 'bar' && tlDrag.moved ? tlDrag.preview : null;
-    const pvRows = pv ? twRows(pv) : null;
     const soloRows = state.bones.some(function (b) { return !!b.solo; });
-    rows.forEach(function (row, i) {
+    paintTimelineRows(g, m, rows, function (row, i) {
       const y = TL_RULER + i * TL_LANE;
       if (row.kind === 'tw') {
         g.fillStyle = 'rgba(255,255,255,0.015)';
@@ -9084,15 +9287,21 @@ import { presetAnimationTools } from './preset-animation.js';
     g.textBaseline = 'middle';
     g.textAlign = 'left';
     g.strokeStyle = 'rgba(255,255,255,0.3)';
+    const tickLabels = [];
     for (const tick of ticks) {
       const x = Math.round(tlX(tick.frame, m)) + 0.5;
       const markHeight = musical ? [3, 6, 10][tick.level] : 4;
       g.beginPath(); g.moveTo(x, TL_TICKS - markHeight); g.lineTo(x, TL_TICKS); g.stroke();
-      if (tick.label !== null) {
-        g.fillStyle = musical ? '#d9e1ee' : 'rgba(255,255,255,0.73)';
-        g.fillText(String(tick.label), x + 3, musical ? 8 : TL_TICKS / 2 + 0.5);
-      }
+      if (tick.label === null) continue;
+      const text = String(tick.label);
+      const width = Math.ceil(g.measureText(text).width);
+      const left = Math.min(Math.floor(x) + 3, m.w - width - 3);
+      if (left >= (tickLabels.at(-1)?.right ?? m.x0 - 4) + 4) tickLabels.push({ text, left, right: left + width });
     }
+    const px = tlX(clamp(curTime, 0, m.total), m);
+    const hx = tlHover && !tlDrag && tlHoverBoneId == null ? tlX(tlHover.f, m) : null;
+    const hover = hx != null && hx >= m.x0 - 1 && hx <= m.x1 + 1;
+    const crossesText = drawRulerLabels(g, m, tickLabels, musical, px, hover ? hx : null);
 
     /* 发射器子弹存活到发射结束之后的尾段：按发射器 id 汇总最晚消失帧 */
     const bulletTail = new Map();
@@ -9114,7 +9323,7 @@ import { presetAnimationTools } from './preset-animation.js';
     }
 
     /* 骨头轨 + 缓动子轨 */
-    rows.forEach(function (row, i) {
+    paintTimelineRows(g, m, rows, function (row, i) {
       const y = TL_RULER + i * TL_LANE + 1.5;
       const bh = TL_LANE - 3;
 
@@ -9135,7 +9344,7 @@ import { presetAnimationTools } from './preset-animation.js';
           if (hasShapes(host)) {
             const keys = [{ ...shapeAt(host, 0), time: 0 }, ...(host.shapeKeys || [])];
             g.save(); g.globalAlpha = 1;
-            g.font = '14px ' + canvasFamily; g.textAlign = 'left'; g.textBaseline = 'middle';
+            g.font = labelFont; g.textAlign = 'left'; g.textBaseline = 'middle';
             keys.forEach((k, i) => {
               const x = tlX(k.time, m), end = tlX(keys[i + 1]?.time ?? m.total, m);
               if (end < m.x0 || x > m.w || end <= x) return;
@@ -9230,14 +9439,10 @@ import { presetAnimationTools } from './preset-animation.js';
       g.fillText(msg('拖动资源到此处添加弹幕'), (m.w + m.x0) / 2, TL_RULER + rows.length * TL_LANE + 18);
     }
 
-    /* A/B 标记 */
-    if (abA != null) drawAbMark(g, tlX(abA, m), 'A', m);
-    if (abB != null) drawAbMark(g, tlX(abB, m), 'B', m);
-
     /* 框选区域 */
     if (tlDrag && tlDrag.mode === 'marquee' && tlDrag.moved) {
       const x1 = Math.min(tlDrag.x, tlDrag.curX), x2 = Math.max(tlDrag.x, tlDrag.curX);
-      const y1 = Math.min(tlDrag.y, tlDrag.curY), y2 = Math.max(tlDrag.y, tlDrag.curY);
+      const y1 = Math.min(tlDrag.y, tlDrag.curY) - m.top, y2 = Math.max(tlDrag.y, tlDrag.curY) - m.top;
       g.fillStyle = 'rgba(255,255,255,0.12)';
       g.fillRect(x1, y1, x2 - x1, y2 - y1);
       g.strokeStyle = 'rgba(255,255,255,0.75)';
@@ -9246,33 +9451,22 @@ import { presetAnimationTools } from './preset-animation.js';
     }
 
     /* 悬停目标帧辅助线 */
-    if (tlHover != null && tlDrag == null && tlHoverBoneId == null) {
-      const hx = tlX(tlHover.f, m);
-      if (hx >= m.x0 - 1 && hx <= m.x1 + 1) {
-        g.strokeStyle = 'rgba(255,255,255,0.28)';
-        g.setLineDash([3, 3]);
-        g.beginPath();
-        g.moveTo(Math.round(hx) + 0.5, 0);
-        g.lineTo(Math.round(hx) + 0.5, m.h);
-        g.stroke();
-        g.setLineDash([]);
-        g.fillStyle = 'rgba(20,22,28,0.9)';
-        g.fillRect(hx + 3, 1, 38, 15);
-        g.fillStyle = '#cfd4df';
-        g.font = '10px ' + canvasFamily;
-        g.textAlign = 'left';
-        g.textBaseline = 'middle';
-        g.fillText(String(tlHover.f), hx + 6, 9);
-      }
+    if (hover) {
+      g.strokeStyle = 'rgba(255,255,255,0.28)';
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(Math.round(hx) + 0.5, TL_TICKS - 6);
+      g.lineTo(Math.round(hx) + 0.5, m.h);
+      g.stroke();
+      g.setLineDash([]);
     }
 
     /* 播放头 */
-    const px = tlX(clamp(curTime, 0, m.total), m);
     const playheadColor = '#ffffff';
     g.strokeStyle = playheadColor;
     g.lineWidth = 1;
     g.beginPath();
-    g.moveTo(Math.round(px) + 0.5, 0);
+    g.moveTo(Math.round(px) + 0.5, crossesText ? TL_TICKS - 5 : 0);
     g.lineTo(Math.round(px) + 0.5, m.h);
     g.stroke();
     g.fillStyle = playheadColor;
@@ -9296,7 +9490,7 @@ import { presetAnimationTools } from './preset-animation.js';
         g.beginPath(); g.moveTo(Math.round(gx1) + 0.5, TL_RULER); g.lineTo(Math.round(gx1) + 0.5, m.h); g.stroke();
         g.restore();
       }
-      pvRows.forEach(function (row, i) {
+      paintTimelineRows(g, m, pvRows, function (row, i) {
         if (row.kind !== 'lane') return;
         const yy = TL_RULER + i * TL_LANE + 1.5;
         row.items.forEach(function (it) {
@@ -9308,7 +9502,7 @@ import { presetAnimationTools } from './preset-animation.js';
       });
       if (tlDrag.follow) {
         const fh = TL_LANE - 3;
-        const fy = clamp(tlDrag.follow.y - fh / 2, TL_RULER, Math.max(TL_RULER, m.h - fh));
+        const fy = clamp(tlDrag.follow.y - m.top - fh / 2, TL_RULER, Math.max(TL_RULER, m.h - fh));
         tlDrag.items.forEach(function (it) {
           const bb = boneById(it.id);
           if (bb) drawBoneFollow(g, m, bb, fy, fh, it.t + tlDrag.follow.delta, it.d);
@@ -9317,28 +9511,29 @@ import { presetAnimationTools } from './preset-animation.js';
           const label = tlDrag.targetLane === -1 ? trackLabel('soul') + ' · ' + timeText(pa.t) :
             (tlDrag.invalid ? msg('⚠ 重叠 · ') : '') + trackLabel(tlDrag.targetLane ?? 0) + ' · '
               + timeText(pa.t) + ' → ' + (pa.d < 0 ? '∞' : timeText(pa.t + pa.d)) + '  (' + (pa.d < 0 ? '∞' : timeText(pa.d, pa.t)) + ')';
-          g.font = '10px ' + canvasFamily;
+          g.font = smallCanvasFont;
           const lw = g.measureText(label).width + 12;
           const fx = tlX(clamp(tlDrag.t0 + tlDrag.follow.delta, 0, m.total), m);
           const bx = clamp(fx, m.x0 + 2, Math.max(m.x0 + 2, m.w - lw - 2));
-          const by = Math.max(2, fy - 17);
+          const labelHeight = smallCanvasSize + 8;
+          const by = Math.max(2, fy - labelHeight - 2);
           g.fillStyle = 'rgba(16,18,22,0.92)';
-          tlRect(g, bx, by, lw, 15);
+          tlRect(g, bx, by, lw, labelHeight);
           g.fill();
           g.strokeStyle = tlDrag.invalid ? 'rgba(255,120,120,0.8)' : 'rgba(255,255,255,0.55)';
           g.lineWidth = 1;
-          tlRect(g, bx + 0.5, by + 0.5, lw - 1, 14);
+          tlRect(g, bx + 0.5, by + 0.5, lw - 1, labelHeight - 1);
           g.stroke();
           g.fillStyle = tlDrag.invalid ? '#ffb3b3' : '#dce7f5';
           g.textAlign = 'left';
           g.textBaseline = 'middle';
-          g.fillText(label, bx + 6, by + 8);
+          g.fillText(label, bx + 6, by + labelHeight / 2);
         }
       }
     }
 
     if (tlDrag?.mode === 'laneOrder' && tlDrag.moved) {
-      const top = tlDrag.followY - TL_LANE / 2;
+      const top = tlDrag.followY - m.top - TL_LANE / 2;
       const height = TL_LANE - 3;
       for (const { b } of tlDrag.row.items) drawBoneFollow(g, m, b, top, height, b.time, timelineBarDuration(b));
     }
@@ -9347,11 +9542,11 @@ import { presetAnimationTools } from './preset-animation.js';
     if (tlDrag?.mode === 'laneOrder' && tlDrag.moved) {
       const { row, index } = tlDrag.target;
       const after = row.lane > tlDrag.row.lane;
-      const y = TL_RULER + (index + Number(after)) * TL_LANE;
+      const y = TL_RULER + (index + Number(after)) * TL_LANE - m.top;
       g.fillStyle = '#ffffff';
       g.fillRect(0, y - 1, m.w, 2);
     }
-    const rulerHeight = Math.round(TL_RULER * dpr);
+    const rulerHeight = Math.round(TL_RULER * scale);
     if (tlRuler.width !== pw || tlRuler.height !== rulerHeight) {
       tlRuler.width = pw;
       tlRuler.height = rulerHeight;
@@ -9440,14 +9635,14 @@ import { presetAnimationTools } from './preset-animation.js';
     }
     if (b.kind === 'audio') {
       const label = b.name || b.assetName || msg('音频');
-      const header = bh >= 22 ? 13 : 0;
+      const header = bh >= smallCanvasSize + 12 ? smallCanvasSize + 4 : 0;
       drawAudioWaveform(g, m, b, x0, y + header, w, bh - header, t1 - t0);
       if (header && w > 16) {
         g.fillStyle = sel ? '#000' : '#fff';
-        g.font = '10px ' + canvasFamily;
+        g.font = smallCanvasFont;
         g.textAlign = 'left';
         g.textBaseline = 'middle';
-        g.fillText(label, x0 + 6, y + 7, w - 12);
+        g.fillText(label, x0 + 6, y + header / 2, w - 12);
       }
     }
     g.globalAlpha = 1;
@@ -9549,7 +9744,7 @@ import { presetAnimationTools } from './preset-animation.js';
     g.stroke();
     if (w > 40) {
       g.fillStyle = 'rgba(0,0,0,0.66)';
-      g.font = '9px ' + canvasFamily;
+      g.font = smallCanvasFont;
       g.textAlign = 'left';
       g.textBaseline = 'middle';
       g.fillText('#' + b.id, x0 + 4, y + bh / 2 + 0.5);
@@ -9591,8 +9786,8 @@ import { presetAnimationTools } from './preset-animation.js';
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#a9afb9';
-    g.fillText(msg('轨道'), 9, TL_RULER / 2);
-    rows.forEach(function (row, i) {
+    g.fillText(msg('轨道'), 9, TL_TICKS / 2);
+    paintTimelineRows(g, m, rows, function (row, i) {
       const y = TL_RULER + i * TL_LANE;
       if (row.kind === 'mod') {
         g.fillStyle = MOD_COLORS[row.mod.kind];
@@ -9647,54 +9842,127 @@ import { presetAnimationTools } from './preset-animation.js';
     g.fillRect(m.x0 - 1, 0, 1, m.h);
   }
 
-  function drawAbMark(g, x, label, m) {
-    if (x < -12 || x > m.w + 12) return;
-    g.fillStyle = '#ffffff';
-    g.beginPath();
-    g.moveTo(x, TL_RULER - 1);
-    g.lineTo(x + 4, TL_RULER - 6);
-    g.lineTo(x - 4, TL_RULER - 6);
-    g.closePath();
-    g.fill();
-    g.font = '9px ' + canvasFamily;
-    g.textAlign = 'left';
-    g.textBaseline = 'middle';
-    g.fillText(label, x + 5, TL_RULER - 6);
+  function drawRulerLabels(g, m, ticks, musical, px, hx) {
+    const badges = [];
+    const overlaps = (a, b) => a.left < b.right + 2 && a.right + 2 > b.left;
+    g.font = smallCanvasFont;
+    function badge(x, text, hover) {
+      if (x < m.x0 - 1 || x > m.x1 + 1) return;
+      const width = Math.ceil(g.measureText(text).width) + 6;
+      const sides = [Math.round(x) + 2, Math.round(x) - width - 2]
+        .map(left => ({ left, right: left + width, text, hover }))
+        .filter(box => box.left >= m.x0 && box.right <= m.w - 2 && !badges.some(b => overlaps(box, b)));
+      const box = sides.find(side => !ticks.some(tick => overlaps(side, tick))) || sides[0];
+      if (box) badges.push(box);
+      if (!hover) {
+        g.fillStyle = '#fff';
+        g.beginPath();
+        g.moveTo(x, TL_TICKS - 1);
+        g.lineTo(x + 4, TL_TICKS - 6);
+        g.lineTo(x - 4, TL_TICKS - 6);
+        g.fill();
+      }
+    }
+    if (hx != null) badge(hx, String(tlHover.f), true);
+    if (abA != null) badge(tlX(abA, m), 'A', false);
+    if (abB != null) badge(tlX(abB, m), 'B', false);
+    const crosses = box => px >= box.left - 1 && px <= box.right + 1;
+    for (const box of badges) {
+      if (box.hover) {
+        g.fillStyle = '#343d4c';
+        g.fillRect(box.left, 3, box.right - box.left, TL_TICKS - 8);
+      }
+      g.fillStyle = '#fff';
+      g.fillText(box.text, box.left + 3, TL_TICKS / 2);
+    }
+    g.font = labelFont;
+    g.fillStyle = musical ? '#d9e1ee' : '#c8c8c8';
+    for (const tick of ticks) {
+      if (!badges.some(box => overlaps(tick, box))) g.fillText(tick.text, tick.left, TL_TICKS / 2 - (musical ? 2 : 0));
+    }
+    return ticks.some(crosses) || badges.some(crosses);
   }
 
   /* ---------------- 时间轴交互 ---------------- */
   const TL_EDGE = 5;
 
+  function fitMarkerText(label, room) {
+    if (room <= 0) return '';
+    const letters = Array.from(label);
+    let lo = 0, hi = letters.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (tlCtx.measureText(letters.slice(0, mid).join('') + '…').width <= room) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo ? letters.slice(0, lo).join('') + '…' : '';
+  }
+
+  function timelineMarkerLayout(m) {
+    const markers = state.markers;
+    const maxRows = tlHeight >= TL_TICKS + 2 * TL_LABEL_HEIGHT + TL_LANE ? 2 : 1;
+    // Editing a marker replaces the sorted array. Reuse measured boxes during playback and hit testing.
+    if (markerLayout && markerLayout.markers === markers && markerLayout.font === smallCanvasFont &&
+        markerLayout.w === m.w && markerLayout.off === m.off && markerLayout.span === m.viewSpan &&
+        markerLayout.total === m.total && markerLayout.maxRows === maxRows) return markerLayout;
+    const layout = { markers, font: smallCanvasFont, w: m.w, off: m.off, span: m.viewSpan,
+      total: m.total, maxRows, rows: markers?.length ? 1 : 0, entries: [] };
+    if (!markers?.length) return layout;
+    const visible = markers.filter(({ frame }) => frame >= m.off && frame <= m.off + m.viewSpan && frame <= m.total);
+    const edges = Array(maxRows).fill(m.w - 2);
+    tlCtx.save();
+    tlCtx.font = smallCanvasFont;
+    // Work back from the right edge. Keep each diamond at its exact frame and reserve
+    // the preceding diamond in the first row even when the text has to change sides.
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const marker = visible[i], x = tlX(marker.frame, m);
+      const needed = Math.ceil(tlCtx.measureText(marker.label).width);
+      let best = null;
+      for (let row = 0; row < maxRows; row++) {
+        if (row && edges[row] < x + 4) continue;
+        const start = !row && i ? tlX(visible[i - 1].frame, m) + 7 : m.x0;
+        const right = edges[row] - x - 10, left = x - start - 10;
+        const before = right < needed && left > right;
+        const room = before ? left : right;
+        if (!best || room > best.room) best = { row, before, room };
+        if (room >= needed) break;
+      }
+      const { row, before, room } = best;
+      const label = room >= needed ? marker.label : fitMarkerText(marker.label, room);
+      const width = label === marker.label ? needed : Math.ceil(tlCtx.measureText(label).width);
+      const textX = Math.round(before ? x - 6 - width : x + 6);
+      const left = before && label ? textX - 3 : x - 4;
+      const right = !before && label ? textX + width + 3 : x + 4;
+      layout.entries.push({ marker, x, left, right, textX, label, row });
+      layout.rows = Math.max(layout.rows, row + 1);
+      edges[row] = left - 3;
+    }
+    tlCtx.restore();
+    return layout;
+  }
+
   function drawTimelineAnnotations(g, m) {
-    if (TL_RULER === TL_TICKS) return;
+    if (!markerLayout.rows) return;
+    const height = TL_RULER - TL_TICKS;
     g.fillStyle = '#252a34';
-    g.fillRect(0, TL_TICKS, m.w, TL_LABEL_HEIGHT);
-    g.font = '10px ' + canvasFamily;
+    g.fillRect(0, TL_TICKS, m.w, height);
+    g.font = smallCanvasFont;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillStyle = '#b8bfce';
-    g.fillText(msg('标签'), 9, TL_TICKS + TL_LABEL_HEIGHT / 2);
-    g.save();
-    g.beginPath();
-    g.rect(m.x0, TL_TICKS, m.w - m.x0, TL_LABEL_HEIGHT);
-    g.clip();
-    for (const marker of state.markers || []) {
-      if (marker.frame > m.total) break;
-      const x = tlX(marker.frame, m);
-      if (x < m.x0 - 130 || x > m.w) continue;
-      const width = Math.min(125, g.measureText(marker.label).width + 13);
-      g.fillStyle = '#46402e';
-      tlRect(g, x - 4, TL_TICKS + 1, width, TL_LABEL_HEIGHT - 2);
-      g.fill();
-      g.fillStyle = '#ffda8a';
-      diamond(g, x, TL_TICKS + TL_LABEL_HEIGHT / 2, 3, '#ffda8a', '#ffda8a');
-      g.fillText(marker.label, x + 6, TL_TICKS + TL_LABEL_HEIGHT / 2, width - 11);
-    }
-    g.restore();
+    g.fillText(msg('标签'), 9, TL_TICKS + height / 2);
     const playheadX = tlX(curTime, m);
     if (playheadX >= m.x0 && playheadX <= m.x1) {
       g.fillStyle = '#f2f6ff';
-      g.fillRect(Math.round(playheadX), TL_TICKS, 1, TL_LABEL_HEIGHT);
+      g.fillRect(Math.round(playheadX), TL_TICKS, 1, height);
+    }
+    for (const { x, left, right, textX, label, row } of markerLayout.entries) {
+      const y = TL_TICKS + row * TL_LABEL_HEIGHT;
+      g.fillStyle = '#46402e';
+      g.fillRect(left, y + 1, right - left, TL_LABEL_HEIGHT - 2);
+      g.fillStyle = '#ffda8a';
+      diamond(g, x, y + TL_LABEL_HEIGHT / 2, 3, '#ffda8a', '#ffda8a');
+      if (label) g.fillText(label, textX, y + TL_LABEL_HEIGHT / 2);
     }
   }
 
@@ -10004,12 +10272,15 @@ import { presetAnimationTools } from './preset-animation.js';
       }
       return { type: 'laneLabel', row: row };
     }
-    if (p.y >= TL_TICKS && p.y < TL_RULER && p.x >= m.x0) {
-      const marker = (state.markers || []).find(item => {
-        const dx = p.x - tlX(item.frame, m);
-        return item.frame <= m.total && dx >= -5 && dx <= Math.min(121, item.label.length * 9 + 7);
-      });
-      if (marker) return { type: 'timelineMarker', marker };
+    if (p.y >= TL_TICKS && p.y < TL_RULER && p.x >= m.x0 - 4) {
+      const row = Math.floor((p.y - TL_TICKS) / TL_LABEL_HEIGHT);
+      // Adjacent diamonds can share a few pixels when the timeline is zoomed out.
+      let entry;
+      for (const box of markerLayout.entries) {
+        if (box.row !== row || p.x < box.left || p.x > box.right) continue;
+        if (!entry || Math.abs(p.x - box.x) < Math.abs(p.x - entry.x)) entry = box;
+      }
+      if (entry) return { type: 'timelineMarker', marker: entry.marker };
     }
     /* 尺子区域：播放头优先，其余定位 */
     if (p.y < TL_RULER) {
@@ -10114,9 +10385,10 @@ import { presetAnimationTools } from './preset-animation.js';
   const gutterTips = { laneVis: '显示或隐藏整条轨道', laneSolo: '独奏整条轨道', cameraVis: '允许或禁止拖动摄像机' };
   function showTlTip(p, m) {
     const hit = tlHit(p, m);
-    if (gutterTips[hit.type]) {
-      const rect = tlCv.getBoundingClientRect();
-      tlTip.textContent = gutterTips[hit.type];
+    tlTip.classList.toggle('marker-tip', hit.type === 'timelineMarker');
+    if (gutterTips[hit.type] || hit.type === 'timelineMarker') {
+      const rect = (hit.type === 'timelineMarker' ? tlRuler : tlContent).getBoundingClientRect();
+      tlTip.textContent = hit.type === 'timelineMarker' ? hit.marker.label + ' · ' + timeText(hit.marker.frame) : gutterTips[hit.type];
       tlTip.style.display = 'block';
       tlTip.style.left = Math.max(4, Math.min(rect.left + p.x + 14, innerWidth - tlTip.offsetWidth - 8)) + 'px';
       tlTip.style.top = Math.max(4, rect.top + p.y - tlTip.offsetHeight - 8) + 'px';
@@ -10133,7 +10405,7 @@ import { presetAnimationTools } from './preset-animation.js';
       lines.push(curveName(row.tw) + msg(' · 点菱形跳帧 · 拖菱形改起止帧 · 双击编辑'));
       tlTip.innerHTML = lines.join('<br>');
       tlTip.style.display = 'block';
-      const cr = tlCv.getBoundingClientRect();
+      const cr = tlContent.getBoundingClientRect();
       const tw2 = tlTip.offsetWidth, th2 = tlTip.offsetHeight;
       let x = cr.left + p.x + 14;
       let y = cr.top + p.y + 16;
@@ -10182,7 +10454,7 @@ import { presetAnimationTools } from './preset-animation.js';
     }
     tlTip.innerHTML = rows.join('<br>');
     tlTip.style.display = 'block';
-    const cr = tlCv.getBoundingClientRect();
+    const cr = tlContent.getBoundingClientRect();
     const tw = tlTip.offsetWidth, th = tlTip.offsetHeight;
     let x = cr.left + p.x + 14;
     let y = cr.top + p.y + 16;
@@ -10867,7 +11139,7 @@ import { presetAnimationTools } from './preset-animation.js';
 
 
   function tlPoint(e) {
-    const r = (e.target === tlRuler ? tlRuler : tlCv).getBoundingClientRect();
+    const r = (e.target === tlRuler ? tlRuler : tlContent).getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
@@ -11558,7 +11830,7 @@ import { presetAnimationTools } from './preset-animation.js';
         const to = d.target?.row.lane;
         if (d.moved && name === 'pointerup' && from !== to) {
           pushUndo();
-          const lanes = twLanePack(state.bones);
+          const lanes = twLanePack(state.bones).slice();
           const indices = lanes.map((_, index) => index);
           indices.splice(to, 0, indices.splice(from, 1)[0]);
           const names = { ...state.trackNames };
@@ -11921,10 +12193,21 @@ import { presetAnimationTools } from './preset-animation.js';
     return code;
   }
 
+  const exportedCurves = new Map();
+  let exportedCurvePrefix;
+  function exportCurve(tw) {
+    const data = curveData(tw), key = JSON.stringify(data);
+    if (!exportedCurves.has(key)) {
+      exportedCurves.set(key, { name: exportedCurvePrefix + '_' + exportedCurves.size, ...data });
+    }
+    return '[' + exportedCurves.get(key).name + ', 0]';
+  }
+
   // UTEU's ELASTIC.IN_OUT tests the wrong half after shifting t. Its separate
   // IN and OUT curves are valid. Two half-duration animations also work for odd lengths.
   function nativeTween(target, prop, start, change, t, number = gmlNumber) {
-    const curve = ease => t.type === 'CUSTOM' ? 'ANIM_TWEEN.BEZIER, ' + exportBezier(t) :
+    const curve = ease => t.type === 'POINTS' ? 'ANIM_TWEEN.CUSTOM, ' + exportCurve(t) :
+      t.type === 'CUSTOM' ? 'ANIM_TWEEN.BEZIER, ' + exportBezier(t) :
       'ANIM_TWEEN.' + t.type + ', ANIM_EASE.' + ease;
     const call = (ease, from, delta, duration, delay) => 'Anim_Create(' + target + ', "' + prop + '", ' +
       curve(ease) + ', ' + from + ', ' + delta + ', ' + number(duration) + ', ' + number(delay) + ');';
@@ -12317,9 +12600,6 @@ import { presetAnimationTools } from './preset-animation.js';
       props.add(mod.prop);
       if (mod.prop === 'angle') { props.add('x'); props.add('y'); }
     }
-    for (const tw of host.tws || []) {
-      if (tw.type === 'POINTS' && customAllowed(host, tw.prop)) props.add(tw.prop);
-    }
     return props;
   }
 
@@ -12356,7 +12636,7 @@ import { presetAnimationTools } from './preset-animation.js';
       lines.push('if (' + dt + ' >= ' + span.s + ' && ' + dt + ' <= ' + span.e + ') {',
         '  ' + active + ' = true;', '  var ' + p + ' = clamp((' + dt + ' - ' + span.s + ') / ' + tw.dur + ', 0, 1);');
       if (tw.type === 'POINTS') {
-        lines.push(...pointCurveGml(tw, p, gmlNumber));
+        lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.CUSTOM, ' + exportCurve(tw) + ', ' + p + ');');
       } else if (tw.type === 'CUSTOM') {
         lines.push('  ' + p + ' = Anim_GetValue(ANIM_TWEEN.BEZIER, ' + exportBezier(tw) + ', ' + p + ');');
       } else {
@@ -12823,7 +13103,9 @@ import { presetAnimationTools } from './preset-animation.js';
   function buildScene(stem) {
     resetCreationValues();
     exportedBeziers.clear();
-    const { texture } = resourceNames(stem);
+    exportedCurves.clear();
+    const { name, texture } = resourceNames(stem);
+    exportedCurvePrefix = 'acrv_' + name;
     syncBoundAudioTimes();
     emissionCache = null;
     const schedule = emissionSchedule();
@@ -12890,9 +13172,10 @@ import { presetAnimationTools } from './preset-animation.js';
         out += '\t_bone_' + b.id + ' = noone;\n';
       }
     }
-    out += '\t// —— 战斗框 初始化 ——\n';
-    out += '\t// 中心 (' + gmlNumber(a.x) + ', ' + gmlNumber(a.y) + ')，半宽 ' + gmlNumber(a.left) + '/' + gmlNumber(a.right) +
-      '，半高 ' + gmlNumber(a.up) + '/' + gmlNumber(a.down) + '\n';
+    out += '\t// —— ' + msg('战斗框初始化') + ' ——\n';
+    out += '\t// ' + msg('中心 ({x}, {y})，半宽 {left}/{right}，半高 {up}/{down}', {
+      x: gmlNumber(a.x), y: gmlNumber(a.y), left: gmlNumber(a.left), right: gmlNumber(a.right),
+      up: gmlNumber(a.up), down: gmlNumber(a.down) }) + '\n';
     out += '\tbattle_board.x = ' + gmlNumber(a.x) + ';\n';
     out += '\tbattle_board.y = ' + gmlNumber(a.y) + ';\n';
     out += '\tbattle_board.angle = ' + gmlNumber(a.angle) + ';\n';
@@ -12983,8 +13266,8 @@ import { presetAnimationTools } from './preset-animation.js';
     }
 
     if (modulation.frames.length) {
-      out += '\n// —— 逐帧独占写入 ——\n';
-      out += '// 随机调制与随机函数在预览和实机中各自采样。\n';
+      out += '\n// —— ' + msg('逐帧独占写入') + ' ——\n';
+      out += '// ' + msg('随机调制与随机函数在预览和实机中各自采样。') + '\n';
       out += modulation.frames.join('\n') + '\n';
     }
     if (objects.some(b => b.kind === 'soulYellow' && b.aimMode)) out += aimedShot;
@@ -13020,18 +13303,21 @@ import { presetAnimationTools } from './preset-animation.js';
     }
     const body = 'if (time == 0)\n{\n' + bezierInit() + out;
     return { body, total: timelineTotal(), board: a, boardCleanup: layers.map(b => removeLayerGml(b, true)),
-      media, sprites: [...sprites.values()], dependencies: [...dependencies] };
+      media, sprites: [...sprites.values()], dependencies: [...dependencies], curves: [...exportedCurves.values()] };
   }
 
   function buildExport() {
     const stem = projectStem();
     const scene = buildScene(stem);
     const helper = scene.media.some(m => m.kind === 'texture')
-      ? '/// 贴图需要先从 .yymps 导入 ' + resourceNames(stem).texture + '。\n' : '';
+      ? '/// ' + msg('贴图需要先从 .yymps 导入 {name}。', { name: resourceNames(stem).texture }) + '\n' : '';
     const body = scene.body;
-    return '/// UTEU-Bullet Editor · 640×480 · Step 片段\n' +
-      '/// 替换 battle_turn 子对象 Step 中原有的 event_inherited()，按 global.delta_time_factor 推进逻辑帧。\n' +
-      (scene.sprites.length ? '/// 请先导入同名精灵（中心原点）或使用 YYMPS：' + scene.sprites.map(s => s.name).join('、') + '。\n' : '') +
+    return '/// ' + msg('UTEU-Bullet Editor · 640×480 · Step 片段') + '\n' +
+      '/// ' + msg('替换 battle_turn 子对象 Step 中原有的 event_inherited()，按 global.delta_time_factor 推进逻辑帧。') + '\n' +
+      (scene.sprites.length ? '/// ' + msg('请先导入同名精灵 {names}（中心原点），或使用 YYMPS。',
+        { names: scene.sprites.map(s => s.name).join(', ') }) + '\n' : '') +
+      (scene.curves.length ? '/// ' + msg('请先从同名 YYMPS 导入动画曲线资产：{names}。',
+        { names: scene.curves.map(curve => curve.name).join(', ') }) + '\n' : '') +
       helper +
       'if (!variable_instance_exists(id, "_uteu_time_accum")) _uteu_time_accum = 0;\n' +
       '_uteu_time_accum += max(0, global.delta_time_factor);\n' +
@@ -13063,10 +13349,14 @@ import { presetAnimationTools } from './preset-animation.js';
       $('package-usage').textContent = msg('请输入 1 到 48 个英文字母、数字或下划线。');
       return;
     }
-    const { script, turn, texture } = resourceNames(stemInput.value);
+    const { name, script, turn, texture } = resourceNames(stemInput.value);
     const files = [msg('脚本  ') + script + '  ·  ' + packageScene.total + msg(' 帧')];
     if (turnOption.checked) files.push(msg('对象  ') + turn + '  →  battle_turn');
     if (hasTextures) files.push(msg('贴图对象  ') + texture);
+    if (packageScene.curves.length) files.push(msg('动画曲线') + ' · ' +
+      packageScene.curves.map((_, index) => 'acrv_' + name + '_' + index).join('、'),
+      msg('请先从同名 YYMPS 导入动画曲线资产：{names}。',
+        { names: packageScene.curves.map((_, index) => 'acrv_' + name + '_' + index).join(', ') }));
     if (sprites.length && imageOption.checked) {
       files.push(msg('弹幕精灵') + ' · ' + sprites.join('、'), msg('仅导出 GML 时，请将同名精灵放入目标工程。'));
     }
@@ -13137,17 +13427,39 @@ import { presetAnimationTools } from './preset-animation.js';
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
+  function savedFileMessage(folder, name) {
+    return desktop.available ? msg('已保存到 ') + folder + '/' + name : msg('已开始下载 ') + name;
+  }
   async function saveLibraryFile(folder, name, data) {
     if (!desktop.available) {
       await downloadFile(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), name);
-      return msg('已开始下载 ') + name;
-    }
-    await desktop.saveJson(folder, name, data);
-    return msg('已保存到 ') + folder + '/' + name;
+    } else await desktop.saveJson(folder, name, data);
+    return savedFileMessage(folder, name);
   }
 
-  async function loadDiskLibrary() {
+  async function loadDiskLibrary(legacy) {
     if (!desktop.available) return;
+    const bootFile = projectFile;
+    const initial = bootFile.clean ?? snapshot(), initialName = bootFile.name;
+    const unchanged = () => bootFile === projectFile && initialName === $('export-name').value && snapshot() === initial;
+    // A recovered document already includes the user's presets and unsaved
+    // deletions. Keep the saved version available through Undo, if it exists.
+    if (bootFile.clean === null) {
+      try {
+        const disk = await desktop.readProject(projectFilename());
+        if (!unchanged()) return;
+        bootFile.clean = readProjectJson(disk);
+        if (bootFile.clean !== initial) edits.record({ file: bootFile, json: bootFile.clean });
+        else {
+          const filename = projectFilename();
+          bootFile.status = () => msg('已打开 ') + filename;
+          renderProjectStatus();
+          setDirty(false);
+          save();
+        }
+      } catch { /* A new or externally opened project may have no disk copy yet. */ }
+      return;
+    }
     let library;
     try { library = await desktop.listLibrary(); }
     catch (error) {
@@ -13159,13 +13471,21 @@ import { presetAnimationTools } from './preset-animation.js';
     let projectName;
     for (const file of library.projects) {
       try {
-        openProjectJson(file.data, false);
+        const data = await desktop.readProject(file.name);
+        if (!unchanged()) return;
+        openProjectJson(data, { recordUndo: false });
         projectName = file.name;
         $('export-name').value = file.name.replace(/\.json$/i, '');
         break;
       } catch {
         invalidFiles.push(file.name);
       }
+    }
+    if (!projectName && !unchanged()) return;
+    // Older builds stored the entire scene without a file name or dirty flag.
+    // Keep a recoverable copy before a different library file takes its place.
+    if (legacy && projectName && initial !== snapshot()) {
+      archiveDraft({ file: { name: 'recovered_' + Date.now(), clean: null }, json: initial });
     }
     const presetKey = (preset) => preset.diskSourceKey ?? preset.id + ':' + preset.name;
     const savedPresets = new Set(presetLibrary.map(presetKey));
@@ -13182,16 +13502,45 @@ import { presetAnimationTools } from './preset-animation.js';
         invalidFiles.push(file.name);
       }
     }
-    const status = projectName ? msg('已打开 ') + projectName : '';
-    $('project-status').textContent = [status, invalidFiles.length ? msg('跳过无效文件：') + invalidFiles.join('、') : '']
-      .filter(Boolean).join('。');
     renderAll();
+    beginProject($('export-name').value, snapshot(), () => [
+      projectName ? msg('已打开 ') + projectName : '',
+      invalidFiles.length ? msg('跳过无效文件：') + invalidFiles.join('、') : ''
+    ].filter(Boolean).join('。'));
     save();
   }
 
   /* ---------------- 本地快照 ---------------- */
   const SNAP_KEY = 'uteu_snaps';
   const SNAP_LIMIT = 10;
+  const drafts = projectDrafts(localStorage);
+  let draftNames = [];
+
+  async function refreshDrafts() {
+    draftNames = await drafts.names();
+    renderSnapList($('snap-list').value);
+  }
+
+  async function archiveDraft({ file, json }, version) {
+    if (!isDirty(file, json)) return;
+    const id = file.name;
+    file.archived = { id, json };
+    try {
+      await drafts.write(file.archived);
+      if (version === recoveryVersion && projectFile === file) {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ _workspace: { name: id, dirty: true, draft: true } }));
+        } catch { /* Still accessible via the snapshot menu. */ }
+      }
+      await refreshDrafts();
+    } catch { notify(msg('自动保存失败，请按 Ctrl+S 保存项目。'), true); }
+  }
+
+  function removeDraft(id, savedJson, archived) {
+    // Do not discard a different draft if a save completes after switching files.
+    return drafts.remove(id, json => savedJson === undefined || json === savedJson ||
+      (archived?.id === id && json === archived.json)).then(refreshDrafts).catch(error => notify(error.message, true));
+  }
 
   function readSnaps() {
     try {
@@ -13211,7 +13560,7 @@ import { presetAnimationTools } from './preset-animation.js';
   }
 
   function snapLabel(snap) {
-    return snap.name + '（' + snap.bones + msg(' 骨头）');
+    return (snap.projectName ? snap.projectName + ' · ' : '') + snap.name + '（' + snap.bones + msg(' 骨头）');
   }
 
   function renderSnapList(selectId) {
@@ -13224,11 +13573,13 @@ import { presetAnimationTools } from './preset-animation.js';
       opt.textContent = snapLabel(snap);
       sel.appendChild(opt);
     });
+    for (const name of draftNames) sel.add(new Option(msg('草稿 · {name}', { name }), 'draft:' + name));
     if (selectId != null) sel.value = String(selectId);
-    const empty = !snaps.length;
+    if (sel.selectedIndex < 0 && sel.options.length) sel.selectedIndex = 0;
+    const empty = !sel.options.length;
     $('btn-snap-restore').disabled = empty;
     $('btn-snap-del').disabled = empty;
-    if (empty) sel.title = msg('暂无快照');
+    sel.title = empty ? msg('暂无快照') : msg('本地快照（最多保留 10 个）');
   }
 
   function saveSnapshot() {
@@ -13240,6 +13591,7 @@ import { presetAnimationTools } from './preset-animation.js';
     list.unshift({
       id: Date.now(),
       name,
+      projectName: $('export-name').value,
       bones: sceneState.bones.length,
       data: projectObject()
     });
@@ -13248,13 +13600,32 @@ import { presetAnimationTools } from './preset-animation.js';
     renderSnapList(list[0].id);
   }
 
-  function restoreSnapshot() {
-    const id = Number($('snap-list').value);
+  async function restoreSnapshot() {
+    const value = $('snap-list').value;
+    if (value.startsWith('draft:')) {
+      const name = value.slice(6);
+      if (!confirm(msg('恢复到快照「{name}」？当前场景可以用撤销回退。', { name }))) return;
+      try {
+        const previous = historyEntry();
+        const draft = await drafts.read(name);
+        if (previous.file !== projectFile || previous.file.name !== $('export-name').value || previous.json !== snapshot()) return;
+        if (!draft) { await refreshDrafts(); return; }
+        edits.record(previous);
+        archiveDraft(previous);
+        restore(draft.json);
+        beginProject(name, null, recoveryMessage(name));
+        projectFile.archived = draft;
+        flashStage('undo');
+      } catch (error) { notify(msg('快照恢复失败：') + error.message, true); }
+      return;
+    }
+    const id = Number(value);
     const snap = readSnaps().find((s) => s.id === id);
     if (!snap) return;
     if (!confirm(msg('恢复到快照「{name}」？当前场景可以用撤销回退。').replace('{name}', () => snap.name))) return;
     try {
-      openProjectJson(snap.data);
+      const other = typeof snap.projectName === 'string' && snap.projectName !== $('export-name').value;
+      openProjectJson(snap.data, other ? { name: snap.projectName, asDraft: true } : {});
       flashStage('undo');
     } catch (error) {
       alert(msg('快照恢复失败：') + error.message);
@@ -13262,7 +13633,13 @@ import { presetAnimationTools } from './preset-animation.js';
   }
 
   function deleteSnapshot() {
-    const id = Number($('snap-list').value);
+    const value = $('snap-list').value;
+    if (value.startsWith('draft:')) {
+      const name = value.slice(6);
+      if (confirm(msg('删除快照「{name}」？', { name }))) removeDraft(name);
+      return;
+    }
+    const id = Number(value);
     const snaps = readSnaps();
     const snap = snaps.find((s) => s.id === id);
     if (!snap) return;
@@ -13272,21 +13649,21 @@ import { presetAnimationTools } from './preset-animation.js';
   }
 
   /* ---------------- 项目 JSON 存取 ---------------- */
-  function projectObject() {
+  function projectObject(scene = sceneState, presets = presetLibrary, next = nextId) {
     return {
       editor: 'BoneEditor_Animora',
       version: 1,
-      board: sceneState.board,
-      camera: sceneState.camera,
-      soulHidden: !!sceneState.soulHidden,
-      timeUnit: timeUnit(),
-      markers: sceneState.markers || [],
-      tempos: sceneState.tempos || [],
-      trackNames: sceneState.trackNames || {},
-      bones: sceneState.bones,
-      presets: presetLibrary,
-      nextId,
-      total: sceneState.total
+      board: scene.board,
+      camera: scene.camera,
+      soulHidden: !!scene.soulHidden,
+      timeUnit: Object.hasOwn(timeUnitLabels, scene.timeUnit) ? scene.timeUnit : 'frames',
+      markers: scene.markers || [],
+      tempos: scene.tempos || [],
+      trackNames: scene.trackNames || {},
+      bones: scene.bones,
+      presets,
+      nextId: next,
+      total: scene.total
     };
   }
 
@@ -13307,22 +13684,45 @@ import { presetAnimationTools } from './preset-animation.js';
     return presetsView ? savePreset() : saveProjectJson();
   }
 
-  async function saveProjectJson() {
+  function projectFilename() {
     let name = ($('export-name').value || 'bone_project').trim().replace(/[\\/:*?"<>|]/g, '');
     if (!name) name = 'bone_project';
-    if (!/\.json$/i.test(name)) name += '.json';
+    return /\.json$/i.test(name) ? name : name + '.json';
+  }
+
+  let projectWrite = Promise.resolve();
+  async function saveProjectJson() {
+    const name = projectFilename();
+    const { file, json } = historyEntry();
+    const submittedName = file.name, archived = file.archived;
     try {
-      $('project-status').textContent = await saveLibraryFile('projects', name, projectObject());
-      notify($('project-status').textContent);
+      // Keep successive Ctrl+S writes ordered. A slow save must never mark
+      // newer edits or a newly opened project as saved.
+      const write = projectWrite.then(() => saveLibraryFile('projects', name, JSON.parse(json)));
+      projectWrite = write.catch(() => {});
+      await write;
+      file.status = () => savedFileMessage('projects', name);
+      file.clean = json;
+      file.cleanName = submittedName;
+      if (archived?.id === submittedName || draftNames.includes(submittedName)) {
+        removeDraft(submittedName, json, archived);
+        if (file.archived === archived) delete file.archived;
+      }
+      if (projectFile !== file) return;
+      renderProjectStatus();
+      notify(file.status());
+      save();
+      flushScene();
       flashStage('save');
       playEditorSound('snd_save.wav');
     } catch (error) {
-      $('project-status').textContent = error.message;
+      file.status = () => error.message;
+      if (projectFile === file) renderProjectStatus();
       notify(error.message, true);
     }
   }
 
-  function openProjectJson(data, recordUndo = true) {
+  function readProjectJson(data) {
     readBoardSchema(data);
     if (!data || typeof data !== 'object' || !data.board || !Array.isArray(data.bones) ||
       (data.presets !== undefined && !Array.isArray(data.presets)) ||
@@ -13337,14 +13737,23 @@ import { presetAnimationTools } from './preset-animation.js';
     const maxId = [scene, ...presets].reduce((max, workspace) =>
       workspace.bones.reduce((value, bone) => Math.max(value, bone.id), Math.max(max, workspace.id)), 0);
     if (maxId >= Number.MAX_SAFE_INTEGER - 1) throw new Error(msg('项目对象编号超出范围。'));
-    if (recordUndo) pushUndo();
-    restore(JSON.stringify({
-      board: scene.board, camera: scene.camera, soulHidden: scene.soulHidden, bones: scene.bones, presets,
-      markers: scene.markers, tempos: scene.tempos, trackNames: scene.trackNames, timeUnit: data.timeUnit,
-      nextId: Number.isSafeInteger(data.nextId) && data.nextId < Number.MAX_SAFE_INTEGER
-        ? Math.max(data.nextId, maxId + 1) : maxId + 1,
-      total: scene.total
-    }));
+    scene.timeUnit = data.timeUnit;
+    const next = Number.isSafeInteger(data.nextId) && data.nextId < Number.MAX_SAFE_INTEGER
+      ? Math.max(data.nextId, maxId + 1) : maxId + 1;
+    return JSON.stringify(projectObject(scene, presets, next));
+  }
+
+  function openProjectJson(data, { recordUndo = true, name, asDraft = false } = {}) {
+    const json = readProjectJson(data);
+    if (recordUndo) {
+      const previous = historyEntry();
+      edits.record(previous);
+      if (name !== undefined) archiveDraft(previous);
+    }
+    restore(json);
+    if (name !== undefined) {
+      beginProject(name, asDraft ? null : snapshot(), asDraft ? recoveryMessage(name) : () => msg('已打开 ') + name + '.json');
+    }
   }
 
   async function copyText(text) {
@@ -13369,6 +13778,8 @@ import { presetAnimationTools } from './preset-animation.js';
   function renderAll() {
     if (pausedOnHit) setPlaying(false);
     if (!playing) resetHitFeedback();
+    indexedBones = null;
+    presetAnimation.reset();
     syncBoundAudioTimes();
     emissionCache = null;
     renderPresets();
@@ -13516,8 +13927,20 @@ import { presetAnimationTools } from './preset-animation.js';
   }
   const sequenceApi = {
     pattern: loopPatternData, place: loopPlacement, customAllowed,
+    canAnimateSequence: supportsPresetPose,
     ...attackApi, label: objectLabel, life: objectLifespan, props: boneTweenProps, shift: shiftTw,
     base: twBase, random: loopFormulaRandom, evaluate: evalFormulaAst, examples: openAttackEditor,
+    sequenceChild(host, make, index, onError = error => { throw error; }) {
+      const child = make(index);
+      if (make.animated) {
+        presetAnimation.register(child, time => {
+          const current = presetAnimation.has(host)
+            ? compileSequence(presetAnimation.at(host, time), host.repeatEffect.sequence, sequenceApi) : make;
+          return current(index, time);
+        }, onError);
+      } else presetAnimation.transform(child, host, sampled => compileSequence(sampled, host.repeatEffect.sequence, sequenceApi)(index));
+      return child;
+    },
     fields(b) {
       return Object.fromEntries(Object.entries(boneMode(b).definition.parameters).filter(([k, field]) =>
         k !== 'time' && k !== 'follow_target' && field.editable !== false));
@@ -13597,7 +14020,7 @@ import { presetAnimationTools } from './preset-animation.js';
     }, values: (preset, overrides) => presetParameters.values(preset, overrides),
     fields: host => boneMode(host).definition.tweenable,
     builtin: name => ['t','time','pi','e', ...MOD_BONE_PROPS, ...BOARD_PROPS].includes(name) || Object.hasOwn(BOARD_ALIAS, name),
-    tween: tweenValue, offset: modOffset, speed: speedAt, parse: parseFormula, message: msg
+    tween: tweenValue, offset: modOffset, speed: speedAt, speedKey, parse: parseFormula, message: msg
   });
   const presetParameterUI = presetParameterPanel({
     tools: presetParameters, active: () => presetById(presetId) || presetLibrary[0], find: presetById,
@@ -13679,6 +14102,7 @@ import { presetAnimationTools } from './preset-animation.js';
   $('btn-paste').addEventListener('click', pasteCopied);
   $('btn-del').addEventListener('click', deleteSelected);
   $('btn-undo').addEventListener('click', undo);
+  $('btn-redo').addEventListener('click', redo);
   $('btn-download').addEventListener('click', downloadGml);
   $('btn-save-json').addEventListener('click', saveProjectJson);
   $('quick-save').onclick = saveWorkspace;
@@ -13698,6 +14122,7 @@ import { presetAnimationTools } from './preset-animation.js';
   $('btn-snap-restore').addEventListener('click', restoreSnapshot);
   $('btn-snap-del').addEventListener('click', deleteSnapshot);
   renderSnapList();
+  refreshDrafts().catch(error => notify(error.message, true));
   $('btn-open-json').addEventListener('click', function () { $('project-file').click(); });
   $('project-file').addEventListener('change', async function () {
     const file = this.files && this.files[0];
@@ -13706,8 +14131,7 @@ import { presetAnimationTools } from './preset-animation.js';
     try {
       const data = JSON.parse(await file.text());
       if (!confirm(msg('打开项目会替换当前场景和预设（可以用撤销恢复），继续？'))) return;
-      openProjectJson(data);
-      $('export-name').value = file.name.replace(/\.json$/i, '');
+      openProjectJson(data, { name: file.name.replace(/\.json$/i, '') });
     } catch (error) {
       alert(msg('项目 JSON 读取失败：') + error.message);
     }
@@ -13922,6 +14346,10 @@ import { presetAnimationTools } from './preset-animation.js';
       if (!e.repeat && !drag && !tlDrag && !gripDrag && modal.style.display !== 'flex') startPlacement('alt');
       return;
     }
+    // Left Alt alone previews a new object. An arrow turns it into a nudge,
+    // so releasing Alt must not place the preview under the pointer.
+    const altArrow = e.altKey && e.key.startsWith('Arrow');
+    if (altArrow && placement?.mode === 'alt') finishPlacement(null);
     if (placement) {
       if (e.key === 'Escape') { e.preventDefault(); finishPlacement(null); }
       return;
@@ -13931,6 +14359,13 @@ import { presetAnimationTools } from './preset-animation.js';
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
+    if (altArrow && !drag && !tlDrag) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      nudge((Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft')) * step,
+        (Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp')) * step);
+      return;
+    }
     if (playing && !mod && !e.altKey && (e.key.startsWith('Arrow') || e.key === 'Shift' || ['x', 'z', 'enter'].includes(key))) {
       const button = key === 'x' ? key : ['z', 'enter'].includes(key) ? 'fire' : e.key;
       if (!e.repeat) soulPressed.add(button);
@@ -13949,7 +14384,11 @@ import { presetAnimationTools } from './preset-animation.js';
         return;
       }
     }
-    if (mod && key === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+    if (mod && (key === 'z' || key === 'y')) {
+      e.preventDefault();
+      if (!drag && !tlDrag) applyHistory(key === 'y' || e.shiftKey);
+      return;
+    }
     if (e.code === 'Space' && e.target.closest?.('button')) return;
     if (mod && key === 'c') { e.preventDefault(); copySelected(); return; }
     if (mod && key === 'v') { e.preventDefault(); pasteCopied(); return; }
@@ -14006,14 +14445,7 @@ import { presetAnimationTools } from './preset-animation.js';
     if (e.key.indexOf('Arrow') === 0) {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
-      if (e.altKey) {
-        /* Alt + 方向键：微调骨头坐标（原来裸方向键的职责） */
-        if (e.key === 'ArrowLeft') nudge(-step, 0);
-        else if (e.key === 'ArrowRight') nudge(step, 0);
-        else if (e.key === 'ArrowUp') nudge(0, -step);
-        else if (e.key === 'ArrowDown') nudge(0, step);
-        return;
-      }
+      if (e.altKey) return;
       /* ←/→：逐帧；Shift：±10 帧 */
       if (e.key === 'ArrowLeft') { setPlaying(false); seek(curTime - step); }
       else if (e.key === 'ArrowRight') { setPlaying(false); seek(curTime + step); }
@@ -14039,12 +14471,18 @@ import { presetAnimationTools } from './preset-animation.js';
     delete $('bone-extra').dataset.kind;
     formulaCache.clear();
     $('tl-play').querySelector('span').textContent = playing ? msg('暂停') : msg('播放');
+    renderProjectStatus();
+    renderSnapList($('snap-list').value);
     renderResources();
     renderAll();
     syncZoomUI();
   });
   syncCanvasFonts();
-  load();
+  const recovered = await load();
+  const name = recovered?.name ?? $('export-name').value;
+  const recoveryNotice = recovered?.dirty === true ? recoveryMessage(name) : null;
+  beginProject(name, recoveryNotice ? null : snapshot(), recoveryNotice);
+  if (recovered?.draft) projectFile.archived = { id: name, json: snapshot() };
   renderResources();
   reloadLibrary();
   const stage = $('stage');
@@ -14062,9 +14500,15 @@ import { presetAnimationTools } from './preset-animation.js';
   syncCanvasZoomUI();
   renderAll();
   syncZoomUI();
-  await loadDiskLibrary();
-  document.fonts.addEventListener('loadingdone', () => { draw(); drawTimeline(); });
-  document.fonts.ready.then(() => { draw(); drawTimeline(); });
+  await loadDiskLibrary(recovered?.legacy);
+  if (recoveryNotice && projectFile.status === recoveryNotice && isDirty(projectFile, snapshot())) notify(recoveryNotice());
+  function redrawWithFonts() {
+    markerLayout = null;
+    draw();
+    drawTimeline();
+  }
+  document.fonts.addEventListener('loadingdone', redrawWithFonts);
+  document.fonts.ready.then(redrawWithFonts);
 
   /* 浏览器回归测试接口 */
   if (!window.__TAURI_INTERNALS__) window.__tlDebug = {

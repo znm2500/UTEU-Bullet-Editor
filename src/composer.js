@@ -1,7 +1,7 @@
 import { msg } from './i18n.js';
 import { boardPathLocal } from './board.js';
 import { drawRegion } from './board-layers.js';
-import { sequenceDefaults, compileSequence, ruleModes, cycleMode } from './sequence.js';
+import { sequenceDefaults, compileSequence, ruleModes, cycleMode, tweenStepModes, sequenceTweenProps, sequenceRuleFields, isSequenceTween } from './sequence.js';
 import { curveTypes, nativeCurves, directions, isCustom, curveData } from './curves.js';
 import { curveButton, editCurve } from './curve-editor.js';
 
@@ -14,8 +14,9 @@ export function composer(api) {
   const dialog = document.getElementById('sequence');
   const g = $('canvas').getContext('2d');
   const tweenCurves = new WeakMap();
-  let scene, sources, draft, frameId;
+  let scene, sources, draft, frameId, currentLayout;
   const stop = () => { cancelAnimationFrame(frameId); frameId = 0; $('play').textContent = msg('播放'); };
+  const ruleFields = b => ({ ...api.fields(b), ...sequenceRuleFields() });
   function row(box, title, key) {
     const item = input('div', { className: box === 'tweens' ? 'sq-tween' : 'sq-rule' });
     const line = box === 'tweens' ? input('div', { className: 'sq-rule' }) : item;
@@ -28,7 +29,7 @@ export function composer(api) {
     return item;
   }
   function addRule(key, expr, mode = 'formula') {
-    const definition = api.fields(sources[0])[key];
+    const definition = ruleFields(sources[0])[key];
     const title = definition?.label || key;
     const item = row('rules', title, key);
     const picker = input('select', {});
@@ -65,10 +66,11 @@ export function composer(api) {
     return field;
   }
   function addTween(t) {
-    const label = new Map(api.props(sources[0])).get(t.prop) || t.prop;
+    const label = isSequenceTween(t.prop) ? msg('编排属性') + ' · ' + msg(sequenceTweenProps[t.prop.slice(9)]) :
+      new Map(api.props(sources[0])).get(t.prop) || t.prop;
     const item = row('tweens', label, t.prop);
     const grid = input('div', { className: 'sq-grid' });
-    const canCustomize = () => sources.every(b => api.customAllowed(b, t.prop));
+    const canCustomize = () => isSequenceTween(t.prop) || sources.every(b => api.customAllowed(b, t.prop));
     const choices = { type: canCustomize() ? curveTypes : nativeCurves, ease: directions };
     for (const [key, title] of Object.entries({ from: '起点', to: '终点', dur: '时长', delay: '延迟', type: '曲线', ease: '缓动方式' })) {
       const el = input('label', { textContent: msg(title) });
@@ -76,7 +78,27 @@ export function composer(api) {
       for (const v of choices[key] || []) field.add(new Option(api.curves[v] || v, v));
       field.value = t[key]; field.spellcheck = false;
       if (key === 'from') field.placeholder = 'base';
-      el.append(field); grid.append(el);
+      el.append(field);
+      if (choices[key]) grid.append(el);
+      else {
+        const controls = input('div', { className: 'sq-tween-value' });
+        const mode = input('select', {});
+        mode.dataset.tweenMode = key;
+        mode.setAttribute('aria-label', label + ' · ' + msg(title) + ' · ' + msg('取值方式'));
+        mode.add(new Option(msg('固定值 / 公式'), ''));
+        for (const value of tweenStepModes) mode.add(new Option(msg(ruleModes[value]), value));
+        const rule = t.increments?.[key];
+        mode.value = rule?.mode || '';
+        const amount = input('input', { type: 'number', step: 'any', value: rule?.value ?? 0 });
+        const stepLabel = input('label', { textContent: msg('增量'), hidden: !mode.value });
+        stepLabel.append(amount);
+        amount.dataset.tweenIncrement = key;
+        amount.setAttribute('aria-label', label + ' · ' + msg(title) + ' · ' + msg('增量'));
+        amount.title = msg('结果 = 原值 + 编号 × 增量，编号从 0 开始。');
+        mode.oninput = () => { stepLabel.hidden = !mode.value; };
+        controls.append(el, mode, stepLabel);
+        grid.append(controls);
+      }
     }
     const type = grid.querySelector('[name=type]'), ease = grid.querySelector('[name=ease]');
     const curve = { type: t.type, ease: t.ease, ...curveData(t) };
@@ -111,6 +133,33 @@ export function composer(api) {
     for (const k of ['spacingX','spacingY']) $(k).parentElement.hidden = radial;
     $('columns').parentElement.hidden = layout !== 'grid';
     for (const k of ['radius','startAngle','sweep','orient']) $(k).parentElement.hidden = !radial;
+    if (sources?.length) { showRuleOptions(); showTweenOptions(); }
+  }
+  function visibleLayoutKeys() {
+    return $('layout').value === 'radial' ? ['radius', 'startAngle', 'sweep', 'angle'] :
+      ['spacingX', 'spacingY', 'angle', ...($('layout').value === 'grid' ? ['columns'] : [])];
+  }
+  function showRuleOptions() {
+    const fields = sources.map(api.fields);
+    $('field').replaceChildren(new Option(msg('＋ 添加属性'), ''));
+    const objects = input('optgroup', { label: msg('弹幕属性') });
+    for (const [key, field] of Object.entries(fields[0])) if (fields.every(f => Object.hasOwn(f, key))) {
+      objects.append(new Option(field.label, key));
+    }
+    const layout = input('optgroup', { label: msg('编排属性') });
+    for (const key of visibleLayoutKeys()) layout.append(new Option(msg(sequenceTweenProps[key]), 'sequence.' + key));
+    $('field').append(objects, layout);
+  }
+  function showTweenOptions() {
+    const props = sources.map(b => new Map(api.props(b)));
+    $('tween').replaceChildren(new Option(msg('＋ 添加缓动'), ''));
+    const objects = input('optgroup', { label: msg('弹幕属性') });
+    for (const [key, label] of props[0]) if (props.every(p => p.has(key))) objects.append(new Option(label, key));
+    const layout = input('optgroup', { label: msg('编排属性') });
+    layout.disabled = !sources.every(api.canAnimateSequence);
+    if (layout.disabled) layout.title = msg('当前对象类型暂不支持编排属性动画。');
+    for (const key of visibleLayoutKeys()) layout.append(new Option(msg(sequenceTweenProps[key]), 'sequence.' + key));
+    $('tween').append(objects, layout);
   }
   function configure() {
     const selection = $('source').value === 'selected';
@@ -119,22 +168,19 @@ export function composer(api) {
     $('remove').hidden = !selection || !sources.some(b => b.repeatEffect?.sequence);
     $('start').value = Math.min(...sources.map(b => b.time));
     for (const k of numbers) $(k).value = cfg[k] ?? sequenceDefaults[k];
-    $('layout').value = cfg.layout ?? 'linear';
+    $('layout').value = currentLayout = cfg.layout ?? 'linear';
     $('orient').checked = !!cfg.orient;
     showLayout();
     $('extend').checked = cfg.extend;
     $('rules').replaceChildren(); $('tweens').replaceChildren();
-    const fields = sources.map(api.fields), props = sources.map(b => new Map(api.props(b)));
+    const fields = sources.map(api.fields);
     const free = fields.some(f => f.x && f.y);
     $('layout').disabled = !free && $('layout').value === 'linear';
     for (const [id,key] of [['spacingX','x'], ['spacingY','y'], ['angle','angle']]) {
       $(id).disabled = !fields.some(f => f[key]);
     }
-    $('field').replaceChildren(new Option(msg('＋ 添加属性'), ''));
-    for (const [k, f] of Object.entries(fields[0])) if (fields.every(obj => Object.hasOwn(obj, k))) $('field').add(new Option(f.label, k));
-    $('tween').replaceChildren(new Option(msg('＋ 添加缓动'), ''));
-    for (const [k, label] of props[0]) if (props.every(obj => obj.has(k))) $('tween').add(new Option(label, k));
-    $('tween').disabled = $('tween').options.length === 1;
+    showRuleOptions();
+    showTweenOptions();
     for (const r of cfg.rules) addRule(r.key, r.expr, r.mode);
     for (const t of cfg.tweens) addTween(t);
     $('note').textContent = msg('循环取值用逗号分隔。新增缓动会替换同属性轨道，其他动画保留。');
@@ -154,8 +200,14 @@ export function composer(api) {
     settings.orient = settings.layout === 'radial' && $('orient').checked;
     settings.extend = $('extend').checked;
     settings.rules = [...$('rules').children].map(r => ({ key: r.dataset.key, mode: r.querySelector('select').value, expr: r.querySelector('input').value.trim() }));
-    settings.tweens = [...$('tweens').children].map(r => ({ prop: r.dataset.key, ...tweenCurves.get(r),
-      ...Object.fromEntries([...r.querySelectorAll('[name]')].map(field => [field.name, field.value.trim()])) }));
+    settings.tweens = [...$('tweens').children].map(r => {
+      const increments = Object.fromEntries([...r.querySelectorAll('[data-tween-mode]')].filter(field => field.value).map(field =>
+        [field.dataset.tweenMode, { mode: field.value,
+          value: r.querySelector('[data-tween-increment=' + field.dataset.tweenMode + ']').valueAsNumber }]));
+      return { prop: r.dataset.key, ...tweenCurves.get(r),
+        ...Object.fromEntries([...r.querySelectorAll('[name]')].map(field => [field.name, field.value.trim()])),
+        ...(Object.keys(increments).length ? { increments } : {}) };
+    });
     const loops = settings.waves * settings.count;
     if (loops * sources.length + ($('source').value === 'selected' ? scene.used : scene.allUsed) > 5000) throw Error(msg('循环和发射事件合计超过 ') + 5000 + msg(' 个。'));
     const shift = start - Math.min(...sources.map(b => b.time));
@@ -177,7 +229,7 @@ export function composer(api) {
       const make = compileSequence(host, sequence, api);
       hosts.push(host);
       for (let k = 0; k < loops; k++) {
-        const b = make(k);
+        const b = api.sequenceChild(host, make, k);
         end = Math.max(end, b.time + 1, Number.isFinite(api.life(b)) ? api.end(b) : b.time + 60);
         children.push(b);
       }
@@ -199,8 +251,10 @@ export function composer(api) {
       $('status').textContent = settings.waves + msg(' 波') + ' × ' + settings.count + msg(' 份') + ' × ' + sources.length + ' = ' + children.length + msg(' 个对象') +
         (end > total ? ' · ' + msg('尾段超过回合总长') : total > scene.total ? ' · ' + msg('总长延至') + ' ' + total : '');
       $('status').removeAttribute('data-error');
-      $('bake').disabled = children.length > 2000;
-      $('bake').title = msg(children.length > 2000 ? '拆分上限为 2000 个对象。' : '拆成独立对象');
+      const animatedLayout = settings.tweens.some(t => isSequenceTween(t.prop));
+      $('bake').disabled = children.length > 2000 || animatedLayout;
+      $('bake').title = msg(animatedLayout ? '编排属性动画需保留编排，不能拆成独立对象。' :
+        children.length > 2000 ? '拆分上限为 2000 个对象。' : '拆成独立对象');
       for (const k of ['play','seek','apply']) $(k).disabled = false;
       paint();
     } catch (error) {
@@ -239,7 +293,7 @@ export function composer(api) {
   $('field').onchange = e => {
     if (!e.target.value) return;
     const existing = [...$('rules').children].find(r => r.dataset.key === e.target.value);
-    const key = e.target.value, definition = api.fields(sources[0])[key];
+    const key = e.target.value, definition = ruleFields(sources[0])[key];
     const choices = definition.options || definition.type === 'boolean';
     const field = existing?.querySelector('input') || (choices ?
       addRule(key, '', sources.length > 1 ? 'sourceCycle' : 'cycle') : addRule(key, 'base'));
@@ -253,6 +307,22 @@ export function composer(api) {
   $('source').onchange = configure;
   $('form').oninput = e => {
     if (e.target === $('layout')) {
+      if ($('layout').value === currentLayout) return;
+      const rules = [...$('rules').children].filter(r => isSequenceTween(r.dataset.key));
+      const tracks = [...$('tweens').children].filter(r => isSequenceTween(r.dataset.key));
+      if (rules.length || tracks.length) {
+        const names = items => items.map(r => msg(sequenceTweenProps[r.dataset.key.slice(9)])).join('\n');
+        const message = rules.length ? msg('切换排列将删除以下编排设置：\n{items}\n\n是否继续？', {
+          items: msg('属性规则') + ':\n' + names(rules) +
+            (tracks.length ? '\n\n' + msg('缓动') + ':\n' + names(tracks) : '')
+        }) : msg('切换排列将删除以下编排属性缓动：\n{tracks}\n\n是否继续？', { tracks: names(tracks) });
+        if (!confirm(message)) {
+          $('layout').value = currentLayout;
+          return;
+        }
+      }
+      for (const item of [...rules, ...tracks]) item.remove();
+      currentLayout = $('layout').value;
       if ($('layout').value === 'grid' && !$('spacingY').valueAsNumber) $('spacingY').value = 20;
       showLayout(); refresh();
     } else if (e.target === $('seek')) { stop(); paint(); }

@@ -154,7 +154,7 @@ export function curveData(tw) {
   return {};
 }
 
-// Share the same cubic coefficients between the graph, playback and generated GML.
+// Share the same cubic coefficients between the graph, playback and curve assets.
 // Edits replace the points array, so repeated frame samples can reuse these segments.
 const cache = new WeakMap();
 export function pointSegments(tw) {
@@ -195,17 +195,18 @@ export function twEaseValue(tw, p) {
   return easeValue(tw?.type ?? 'LINEAR', tw?.ease ?? 'IN', p);
 }
 
-export function pointCurveGml(tw, p, number) {
+// GameMaker's Bezier channel stores tangent offsets from each key. A third of
+// the segment width makes its X coordinate linear in the curve parameter, so
+// these handles describe the same Hermite polynomial used by the preview.
+export function pointCurveChannel(tw) {
   const segments = pointSegments(tw);
-  if (segments.length === 1) return [];
-  const lines = ['  if (' + p + ' > 0 && ' + p + ' < 1) {'];
+  const smooth = tw.smooth !== false;
+  const points = [{ x: 0, y: 0, th0: 0, tv0: 0, th1: 0, tv1: 0 }];
   for (const [i, s] of segments.entries()) {
-    const condition = i === segments.length - 1 ? '' : 'if (' + p + ' <= ' + number(s.end) + ') ';
-    lines.push('    ' + (i ? 'else ' : '') + condition + '{',
-      '      ' + p + ' = (' + p + ' - ' + number(s.x) + ') / ' + number(s.width) + ';',
-      '      ' + p + ' = ((' + number(s.a) + ' * ' + p + ' + ' + number(s.b) + ') * ' + p +
-      ' + ' + number(s.c) + ') * ' + p + ' + ' + number(s.y) + ';', '    }');
+    points[i].th1 = smooth ? s.width / 3 : 0;
+    points[i].tv1 = smooth ? s.c / 3 : 0;
+    points.push({ x: s.end, y: s.to, th0: smooth ? -s.width / 3 : 0,
+      tv0: smooth ? -s.d / 3 : 0, th1: 0, tv1: 0 });
   }
-  lines.push('  }');
-  return lines;
+  return { function: smooth ? 2 : 0, points };
 }

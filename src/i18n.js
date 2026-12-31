@@ -4,18 +4,20 @@ import russian from './ru.js';
 import korean from './ko.js';
 
 // Chinese source strings are the fallback. Keep saved names, enum values,
-// formulas and file contents independent of the selected display language.
+// formulas and executable code independent of the selected display language.
 const locales = { en: english, 'zh-CN': {}, ja: japanese, ru: russian, ko: korean };
 const preference = 'uteu_locale';
 const defaultLocale = 'en';
 // Controls created before initLanguage must retain their source keys until
 // the initial DOM scan registers them for subsequent language changes.
 let locale = 'zh-CN';
-export function msg(source) {
+export function msg(source, values) {
   const key = source.trim();
   const catalog = locales[locale];
-  if (!Object.hasOwn(catalog, key)) return source;
-  return source.replace(key, () => catalog[key]);
+  const text = Object.hasOwn(catalog, key) ? source.replace(key, () => catalog[key]) : source;
+  if (!values) return text;
+  return text.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (placeholder, name) =>
+    Object.hasOwn(values, name) ? String(values[name]) : placeholder);
 }
 
 export function initLanguage(select, labels, refresh) {
@@ -31,8 +33,9 @@ export function initLanguage(select, labels, refresh) {
     if (node.parentElement.closest('script,style,textarea,[translate=no]')) continue;
     register(node.data, value => { if (node.isConnected) node.data = value; });
   }
-  for (const el of document.querySelectorAll('[title],[aria-label],[placeholder],[alt]')) {
-    for (const attr of ['title', 'aria-label', 'placeholder', 'alt']) {
+  const attributes = ['title', 'aria-label', 'placeholder', 'alt', 'data-empty'];
+  for (const el of document.querySelectorAll(attributes.map(attr => '[' + attr + ']').join(','))) {
+    for (const attr of attributes) {
       if (el.hasAttribute(attr)) register(el.getAttribute(attr), value => el.setAttribute(attr, value));
     }
   }
