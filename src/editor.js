@@ -14109,6 +14109,8 @@ import { workspaceHistory, writeWorkspace, localDatabase, projectDrafts } from '
   $('quick-export').onclick = downloadGml;
   $('open-library').onclick = () => desktop.openLibrary().catch(error => notify(error.message, true));
   $('open-library').hidden = !desktop.available;
+  $('open-tutorial').onclick = () => desktop.openTutorial().catch(error => notify(error.message, true));
+  $('open-tutorial').hidden = !desktop.available;
   $('quick-code').onclick = () => $('btn-code').click();
   cv.addEventListener('pointermove', event => {
     const point = toGame(event);

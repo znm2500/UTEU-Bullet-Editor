@@ -24,6 +24,7 @@ function encode(blob) {
 export const desktop = {
   available: Boolean(invoke),
   openLibrary: () => call('open_library'),
+  openTutorial: () => call('open_tutorial'),
   listLibrary: () => call('list_library'),
   readProject: name => call('read_project', { name }),
   saveJson: (folder, name, data) => call('save_json', { folder, name, data }),

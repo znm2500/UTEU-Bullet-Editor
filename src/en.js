@@ -1,5 +1,8 @@
 // UI strings only. Project names, formulas, resource IDs and GML are never translated.
 export default {
+  "教程": "Tutorial",
+  "打开本地离线教程（默认浏览器）": "Open the local offline tutorial in your default browser",
+  "找不到本地教程，请重新安装或完整解压便携包。": "The local tutorial is missing. Reinstall the app or fully extract the portable ZIP.",
   "草稿 · {name}": "Draft · {name}",
   "重做": "Redo",
   "重做 · Ctrl+Y / Ctrl+Shift+Z": "Redo · Ctrl+Y / Ctrl+Shift+Z",

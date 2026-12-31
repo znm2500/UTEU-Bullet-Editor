@@ -90,6 +90,23 @@ async fn export_package(
 async fn open_library(app: AppHandle) -> Result<(), String> {
     let path = root(&app)?;
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    open_path(&path)
+}
+
+#[tauri::command]
+async fn open_tutorial(app: AppHandle) -> Result<(), String> {
+    let path = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("docs/tutorial.html");
+    if !path.is_file() {
+        return Err("找不到本地教程，请重新安装或完整解压便携包。".into());
+    }
+    open_path(&path)
+}
+
+fn open_path(path: &Path) -> Result<(), String> {
     let opener = if cfg!(windows) {
         "explorer.exe"
     } else if cfg!(target_os = "macos") {
@@ -113,7 +130,8 @@ fn main() {
             store_asset,
             export_file,
             export_package,
-            open_library
+            open_library,
+            open_tutorial
         ])
         .run(tauri::generate_context!())
         .expect("UTEU-Bullet Editor failed to start");

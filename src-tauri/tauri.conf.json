@@ -30,6 +30,9 @@
     "targets": [
       "nsis"
     ],
+    "resources": {
+      "../docs/tutorial.html": "docs/tutorial.html"
+    },
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"

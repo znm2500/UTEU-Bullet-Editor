@@ -510,9 +510,9 @@ body dialog :is(h2, h3, label, legend, .hint, .preset-group-head) { font-size: v
   #app #tl-head, :root:not(:lang(zh)) #app #tl-head { column-gap: 4px; }
 }
 @media (max-width: 1280px) {
-  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) span { display: none; }
-  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) .ui-icon { margin: 0; }
-  #app #toolbar :is(#quick-save, #quick-code, #btn-batch) { width: 38px; padding: 0; }
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch, #open-tutorial) span { display: none; }
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch, #open-tutorial) .ui-icon { margin: 0; }
+  #app #toolbar :is(#quick-save, #quick-code, #btn-batch, #open-tutorial) { width: 38px; padding: 0; }
   #app #tl-head #tl-zoom { width: 32px !important; }
   #app #tl-head, :root:not(:lang(zh)) #app #tl-head { column-gap: 3px; }
 }
